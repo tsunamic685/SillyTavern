@@ -1784,7 +1784,7 @@ router.post('/search', validateAvatarUrlMiddleware, async function (request, res
             // Find group chat files for given group ID
             const groupChatsDir = path.join(request.user.directories.groupChats);
             chatFiles = targetGroup.chats
-                .map(chatId => path.join(groupChatsDir, `${chatId}.jsonl`))
+                .map(chatId => path.join(groupChatsDir, sanitize(`${chatId}.jsonl`)))
                 .filter(fileName => fs.existsSync(fileName));
         } else {
             // Regular character chat directory
@@ -1961,7 +1961,7 @@ router.post('/recent', async function (request, response) {
                     const groupContents = await fs.promises.readFile(groupPath, 'utf8');
                     const groupData = JSON.parse(groupContents);
                     const chats = Array.isArray(groupData.chats) ? groupData.chats : [];
-                    return chats.map(chat => ({ groupId: groupData.id, filePath: path.join(request.user.directories.groupChats, `${chat}.jsonl`) }));
+                    return chats.map(chat => ({ groupId: groupData.id, filePath: path.join(request.user.directories.groupChats, sanitize(`${chat}.jsonl`)) }));
                 } catch {
                     // Skip group files that can't be read or parsed
                     return [];
