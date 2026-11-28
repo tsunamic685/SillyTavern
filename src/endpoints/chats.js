@@ -1,8 +1,8 @@
-import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
 import { StringDecoder } from 'node:string_decoder';
+import zlib from 'node:zlib';
 import process from 'node:process';
 
 import express from 'express';
@@ -12,12 +12,11 @@ import _ from 'lodash';
 import bytes from 'bytes';
 
 import validateAvatarUrlMiddleware from '../middleware/validateFileName.js';
+import { CHAT_BACKUPS_PREFIX, backupChat, getBackupKey, setChatBackupsExiting } from '../chat-backups.js';
 import {
     getConfigValue,
     humanizedDateTime,
     tryParse,
-    generateTimestamp,
-    removeOldBackups,
     formatBytes,
     tryWriteFileSync,
     tryReadFileSync,
@@ -26,61 +25,13 @@ import {
     isPathUnderParent,
 } from '../util.js';
 
-const isBackupEnabled = !!getConfigValue('backups.chat.enabled', true, 'boolean');
-const maxTotalChatBackups = Number(getConfigValue('backups.chat.maxTotalBackups', -1, 'number'));
 const throttleInterval = Number(getConfigValue('backups.chat.throttleInterval', 10_000, 'number'));
 const checkIntegrity = !!getConfigValue('backups.chat.checkIntegrity', true, 'boolean');
 
-export const CHAT_BACKUPS_PREFIX = 'chat_';
+export { CHAT_BACKUPS_PREFIX, getBackupKey };
 
 /** Number of chat files read at the same time when searching */
 const SEARCH_CONCURRENCY = 8;
-
-/**
- * Builds a stable filename key for a chat's backups.
- * Non-ASCII characters are replaced with underscores, so names such as CJK ones
- * would all collapse to the same key and share one backup quota. A short hash of
- * the raw name keeps those keys distinct while ASCII names stay unchanged (#5780).
- * @param {string} name The name of the chat.
- * @returns {string} Sanitized filename key for the backup files.
- */
-export function getBackupKey(name) {
-    const sanitized = sanitize(name).replace(/[^a-z0-9]/gi, '_').toLowerCase();
-    if (/[^\x20-\x7E]/.test(name)) {
-        const hash = crypto.createHash('sha256').update(name).digest('hex').slice(0, 8);
-        return `${sanitized}_${hash}`;
-    }
-    return sanitized;
-}
-
-/**
- * Saves a chat to the backups directory.
- * @param {string} directory The user's backup directory.
- * @param {string} name The name of the chat.
- * @param {string} data The serialized chat to save.
- * @param {string} backupPrefix The file prefix. Typically CHAT_BACKUPS_PREFIX.
- * @returns
- */
-function backupChat(directory, name, data, backupPrefix = CHAT_BACKUPS_PREFIX) {
-    try {
-        if (!isBackupEnabled) { return; }
-        if (!fs.existsSync(directory)) {
-            console.error(`The chat couldn't be backed up because no directory exists at ${directory}!`);
-        }
-        name = getBackupKey(name);
-
-        const backupFile = path.join(directory, `${backupPrefix}${name}_${generateTimestamp()}.jsonl`);
-
-        tryWriteFileSync(backupFile, data);
-        removeOldBackups(directory, `${backupPrefix}${name}_`);
-        if (isNaN(maxTotalChatBackups) || maxTotalChatBackups < 0) {
-            return;
-        }
-        removeOldBackups(directory, backupPrefix, maxTotalChatBackups);
-    } catch (err) {
-        console.error(`Could not backup chat for ${name}`, err);
-    }
-}
 
 /**
  * @type {Map<string, import('lodash').DebouncedFunc<typeof backupChat>>}
@@ -121,6 +72,8 @@ function getPreviewMessage(lastMessage) {
 }
 
 process.on('exit', () => {
+    // Backups are normally written in the background, which can't finish while exiting
+    setChatBackupsExiting();
     for (const func of backupFunctions.values()) {
         func.flush();
     }
@@ -1026,6 +979,8 @@ export async function getChatInfo(pathToFile, additionalData = {}, withMetadata 
     signal?.throwIfAborted();
 
     const parsedPath = path.parse(pathToFile);
+    // Compressed chat backups are read through a decompressing stream
+    const isCompressed = pathToFile.endsWith('.gz');
     const matchFunction = typeof matcher === 'function' ? matcher : null;
     const textQuery = !matchFunction && Array.isArray(matcher?.fragments) ? matcher : null;
     const hasMatcher = !!(matchFunction || textQuery);
@@ -1098,7 +1053,7 @@ export async function getChatInfo(pathToFile, additionalData = {}, withMetadata 
 
     // Without a cached summary, read the file at once and find its lines without splitting all of it.
     // Custom match functions need every line, so they use the line-by-line reader below.
-    if (!cached && !matchFunction && stats.size <= CHAT_READ_AT_ONCE_MAX_SIZE) {
+    if (!cached && !matchFunction && !isCompressed && stats.size <= CHAT_READ_AT_ONCE_MAX_SIZE) {
         try {
             contents = await readChatFile(pathToFile, stats.size, signal);
         } catch (error) {
@@ -1168,7 +1123,7 @@ export async function getChatInfo(pathToFile, additionalData = {}, withMetadata 
     };
 
     // Fast path for searches: with a summary, only the message texts need to be searched
-    const canSearchContents = cached && needsMatch && textQuery && !needsMetadata
+    const canSearchContents = cached && needsMatch && textQuery && !needsMetadata && !isCompressed
         && textQuery.fragments.length > 0
         && stats.size <= CHAT_READ_AT_ONCE_MAX_SIZE;
     if (canSearchContents) {
@@ -1220,8 +1175,9 @@ export async function getChatInfo(pathToFile, additionalData = {}, withMetadata 
     return new Promise((res, rej) => {
         let settled = false;
         const fileStream = fs.createReadStream(pathToFile);
+        const input = isCompressed ? fileStream.pipe(zlib.createGunzip()) : fileStream;
         const rl = readline.createInterface({
-            input: fileStream,
+            input,
             crlfDelay: Infinity,
         });
 
@@ -1238,6 +1194,9 @@ export async function getChatInfo(pathToFile, additionalData = {}, withMetadata 
             signal?.removeEventListener('abort', onAbort);
             rl.close();
             fileStream.destroy();
+            if (input !== fileStream) {
+                input.destroy();
+            }
             settle(value);
         };
 
@@ -1258,6 +1217,10 @@ export async function getChatInfo(pathToFile, additionalData = {}, withMetadata 
         };
 
         fileStream.on('error', onError);
+        // Piping doesn't forward errors, such as invalid compressed data
+        if (input !== fileStream) {
+            input.on('error', onError);
+        }
         // readline re-emits input stream errors; without a listener the emit throws
         rl.on('error', onError);
 

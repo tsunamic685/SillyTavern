@@ -52,3 +52,8 @@
 .chatBackupsListItemActions .right_menu_button {
     font-size: var(--mainFontSize);
 }
+
+.chatBackupsLoadMore {
+    margin: 5px auto;
+    width: fit-content;
+}

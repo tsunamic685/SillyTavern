@@ -1,28 +1,42 @@
 import express from 'express';
 import fs, { promises as fsPromises } from 'node:fs';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import sanitize from 'sanitize-filename';
 import { CHAT_BACKUPS_PREFIX, getChatInfo } from './chats.js';
+import { listChatBackups } from '../chat-backups.js';
 
 export const router = express.Router();
 
+/** Number of backup files read at the same time when listing backups */
+const LIST_CONCURRENCY = 8;
+
 router.post('/chat/get', async (request, response) => {
     try {
-        const backupModels = [];
-        const backupFiles = await fsPromises
-            .readdir(request.user.directories.backups, { withFileTypes: true })
-            .then(d => d.filter(d => d.isFile() && path.extname(d.name) === '.jsonl' && d.name.startsWith(CHAT_BACKUPS_PREFIX)).map(d => d.name));
-
-        for (const name of backupFiles) {
-            const filePath = path.join(request.user.directories.backups, name);
-            const info = await getChatInfo(filePath);
-            if (!info || !info.file_name) {
-                continue;
-            }
-            backupModels.push(info);
+        // The newest backups first. With a limit, only that many are read, starting at the offset.
+        let files = await listChatBackups(request.user.directories.backups, { includeOtherNames: true });
+        const limit = Number(request.body?.limit);
+        if (Number.isSafeInteger(limit) && limit > 0) {
+            const offset = Math.max(0, Number(request.body?.offset) || 0);
+            files = files.slice(offset, offset + limit);
         }
 
-        return response.json(backupModels);
+        /** @type {(import('./chats.js').ChatInfo|null)[]} */
+        const backupModels = new Array(files.length).fill(null);
+        let nextIndex = 0;
+        const readNext = async () => {
+            while (nextIndex < files.length) {
+                const index = nextIndex++;
+                try {
+                    backupModels[index] = await getChatInfo(path.join(request.user.directories.backups, files[index].name));
+                } catch (error) {
+                    console.warn('Could not read chat backup', files[index].name, error);
+                }
+            }
+        };
+        await Promise.all(Array.from({ length: LIST_CONCURRENCY }, readNext));
+
+        return response.json(backupModels.filter(info => info?.file_name));
     } catch (error) {
         console.error(error);
         return response.sendStatus(500);
@@ -63,6 +77,26 @@ router.post('/chat/download', async (request, response) => {
 
         if (!fs.existsSync(filePath)) {
             return response.sendStatus(404);
+        }
+
+        // Compressed backups are sent decompressed, so they can be viewed and restored like any other chat file
+        if (filePath.endsWith('.gz')) {
+            response.attachment(path.basename(filePath, '.gz'));
+            const fileStream = fs.createReadStream(filePath);
+            const gunzipStream = zlib.createGunzip();
+            const onError = (/** @type {Error} */ error) => {
+                console.error('Could not read chat backup', name, error);
+                fileStream.destroy();
+                gunzipStream.destroy();
+                if (!response.headersSent) {
+                    response.sendStatus(500);
+                } else {
+                    response.destroy();
+                }
+            };
+            fileStream.on('error', onError);
+            gunzipStream.on('error', onError);
+            return fileStream.pipe(gunzipStream).pipe(response);
         }
 
         return response.download(filePath);

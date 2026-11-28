@@ -4,6 +4,9 @@ import { getFileExtension, sortMoments, timestampToMoment } from './utils.js';
 import { displayPastChats, getRequestHeaders, importCharacterChat } from '/script.js';
 import { importGroupChat } from './group-chats.js';
 
+/** Number of backups loaded at a time in the backups browser */
+const BACKUPS_PAGE_SIZE = 50;
+
 class BackupsBrowser {
     /** @type {HTMLElement} */
     #buttonElement;
@@ -84,7 +87,8 @@ class BackupsBrowser {
         }
 
         const blob = await response.blob();
-        const file = new File([blob], name, { type: 'application/octet-stream' });
+        // Compressed backups are downloaded decompressed
+        const file = new File([blob], name.replace(/\.gz$/, ''), { type: 'application/octet-stream' });
 
         const extension = getFileExtension(file);
 
@@ -153,21 +157,48 @@ class BackupsBrowser {
 
         this.#backupsListElement.innerHTML = '';
 
-        const response = await fetch('/api/backups/chat/get', {
-            method: 'POST',
-            headers: getRequestHeaders(),
-            signal,
-        });
-
-        if (!response.ok) {
-            console.error('Failed to load chat backups list:', response.statusText);
-            return;
-        }
-
         /** @type {import('../../src/endpoints/chats.js').ChatInfo[]} */
-        const backupsList = await response.json();
+        const backupsList = [];
+        const loadPage = async () => {
+            try {
+                // One more than shown, to know whether there are more
+                const response = await fetch('/api/backups/chat/get', {
+                    method: 'POST',
+                    headers: getRequestHeaders(),
+                    body: JSON.stringify({ limit: BACKUPS_PAGE_SIZE + 1, offset: backupsList.length }),
+                    signal,
+                });
 
-        for (const backup of backupsList.sort((a, b) => sortMoments(timestampToMoment(a.last_mes), timestampToMoment(b.last_mes)))) {
+                if (!response.ok) {
+                    console.error('Failed to load chat backups list:', response.statusText);
+                    return;
+                }
+
+                /** @type {import('../../src/endpoints/chats.js').ChatInfo[]} */
+                const page = await response.json();
+                const hasMore = page.length > BACKUPS_PAGE_SIZE;
+                backupsList.push(...page.slice(0, BACKUPS_PAGE_SIZE));
+                this.renderBackupsListItems(backupsList, hasMore ? loadPage : null);
+            } catch (error) {
+                // Closing the list aborts loading
+                if (error?.name !== 'AbortError') {
+                    console.error('Failed to load chat backups list:', error);
+                }
+            }
+        };
+
+        await loadPage();
+    }
+
+    /**
+     * Renders the list of backups.
+     * @param {import('../../src/endpoints/chats.js').ChatInfo[]} backupsList Backups to show
+     * @param {(() => Promise<void>)|null} loadMore Loads more backups, or null if there are no more
+     */
+    renderBackupsListItems(backupsList, loadMore) {
+        this.#backupsListElement.innerHTML = '';
+
+        for (const backup of [...backupsList].sort((a, b) => sortMoments(timestampToMoment(a.last_mes), timestampToMoment(b.last_mes)))) {
             const listItem = document.createElement('div');
             listItem.classList.add('chatBackupsListItem');
 
@@ -177,7 +208,7 @@ class BackupsBrowser {
 
             const backupInfo = document.createElement('div');
             backupInfo.classList.add('chatBackupsListItemInfo');
-            backupInfo.textContent = `${timestampToMoment(backup.last_mes).format('lll')} (${backup.file_size}, ${backup.chat_items} 💬)`;
+            backupInfo.textContent = `${timestampToMoment(backup.last_mes).format('lll')} (${backup.file_size}, ${backup.chat_items} 💬)`;
 
             const actionsList = document.createElement('div');
             actionsList.classList.add('chatBackupsListItemActions');
@@ -203,6 +234,7 @@ class BackupsBrowser {
                 const isDeleted = await this.deleteBackup(backup.file_name);
                 if (isDeleted) {
                     listItem.remove();
+                    backupsList.splice(backupsList.indexOf(backup), 1);
                 }
             });
 
@@ -215,6 +247,21 @@ class BackupsBrowser {
             listItem.appendChild(actionsList);
 
             this.#backupsListElement.appendChild(listItem);
+        }
+
+        if (loadMore) {
+            const loadMoreButton = document.createElement('div');
+            loadMoreButton.classList.add('menu_button', 'menu_button_icon', 'chatBackupsLoadMore');
+            const icon = document.createElement('i');
+            icon.classList.add('fa-solid', 'fa-angles-down');
+            const text = document.createElement('span');
+            text.textContent = t`Load more backups`;
+            loadMoreButton.append(icon, text);
+            loadMoreButton.addEventListener('click', async () => {
+                loadMoreButton.classList.add('disabled');
+                await loadMore();
+            });
+            this.#backupsListElement.appendChild(loadMoreButton);
         }
     }
 
