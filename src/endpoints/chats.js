@@ -794,8 +794,18 @@ function searchChatContents(contents, fragments, isPartial = false) {
  * @property {number} lastUsed - When the entry was last used
  */
 
-/** Maximum memory used by the chat search index, in bytes */
-const CHAT_SEARCH_INDEX_CAPACITY = bytes.parse(getConfigValue('performance.chatSearchIndexCapacity', '100mb')) ?? 0;
+/** @type {number|null} */
+let chatSearchIndexCapacity = null;
+
+/**
+ * Gets the maximum memory used by the chat search index, in bytes. Read on first use, so that
+ * importing this module doesn't need the config value.
+ * @returns {number}
+ */
+function getSearchIndexCapacity() {
+    chatSearchIndexCapacity ??= bytes.parse(getConfigValue('performance.chatSearchIndexCapacity', '100mb')) ?? 0;
+    return chatSearchIndexCapacity;
+}
 
 /** Estimated memory used by an index entry besides its text */
 const CHAT_SEARCH_INDEX_ENTRY_OVERHEAD = 200;
@@ -874,10 +884,10 @@ function isSearchIndexEntryEvictable(pathToFile, entry, protectedFiles, now) {
  * @returns {boolean} Whether there is room for the entry
  */
 function makeSearchIndexRoom(size, protectedFiles) {
-    if (size > CHAT_SEARCH_INDEX_CAPACITY) {
+    if (size > getSearchIndexCapacity()) {
         return false;
     }
-    const needed = chatSearchIndexSize + size - CHAT_SEARCH_INDEX_CAPACITY;
+    const needed = chatSearchIndexSize + size - getSearchIndexCapacity();
     if (needed <= 0) {
         return true;
     }
@@ -903,10 +913,10 @@ function makeSearchIndexRoom(size, protectedFiles) {
  * @returns {boolean}
  */
 function hasSearchIndexRoom(protectedFiles) {
-    if (CHAT_SEARCH_INDEX_CAPACITY <= 0) {
+    if (getSearchIndexCapacity() <= 0) {
         return false;
     }
-    if (!isChatSearchIndexFull && chatSearchIndexSize < CHAT_SEARCH_INDEX_CAPACITY) {
+    if (!isChatSearchIndexFull && chatSearchIndexSize < getSearchIndexCapacity()) {
         return true;
     }
     const now = Date.now();
@@ -1163,7 +1173,7 @@ export async function getChatInfo(pathToFile, additionalData = {}, withMetadata 
         && stats.size <= CHAT_READ_AT_ONCE_MAX_SIZE;
     if (canSearchContents) {
         // The index stores UTF-8, which can't represent lone surrogates in a fragment
-        const canUseIndex = CHAT_SEARCH_INDEX_CAPACITY > 0 && textQuery.fragments.every(fragment => fragment.isWellFormed());
+        const canUseIndex = getSearchIndexCapacity() > 0 && textQuery.fragments.every(fragment => fragment.isWellFormed());
         const encodedFragments = canUseIndex ? textQuery.fragments.map(fragment => Buffer.from(fragment, 'utf8')) : [];
         let indexEntry = canUseIndex ? getSearchIndexEntry(pathToFile, stats) : null;
         if (indexEntry) {
