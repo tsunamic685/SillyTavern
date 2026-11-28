@@ -31,6 +31,9 @@ const checkIntegrity = !!getConfigValue('backups.chat.checkIntegrity', true, 'bo
 
 export const CHAT_BACKUPS_PREFIX = 'chat_';
 
+/** Number of chat files read at the same time when searching */
+const SEARCH_CONCURRENCY = 8;
+
 /**
  * Builds a stable filename key for a chat's backups.
  * Non-ASCII characters are replaced with underscores, so names such as CJK ones
@@ -381,18 +384,137 @@ async function checkChatIntegrity(filePath, integritySlug) {
  */
 
 /**
+ * Search terms that must all be found in the messages of a chat.
+ * @typedef {object} ChatTextQuery
+ * @property {string[]} fragments - Lowercase search fragments. A chat matches when every fragment
+ * is contained in the text of at least one of its messages (not counting the header line).
+ */
+
+/**
+ * Cached summary of a chat file, valid for as long as the file's size and modification times are unchanged.
+ * @typedef {object} ChatInfoCacheEntry
+ * @property {number} size - File size in bytes
+ * @property {number} mtimeMs - Modification time
+ * @property {number} ctimeMs - Status change time
+ * @property {number} chat_items - Number of chat items
+ * @property {string} mes - The last message
+ * @property {number|string} last_mes - The timestamp of the last message
+ * @property {boolean} hasLastLine - Whether the file ended with a non-empty line
+ */
+
+/** @type {Map<string, ChatInfoCacheEntry>} */
+const chatInfoCache = new Map();
+const CHAT_INFO_CACHE_MAX_ENTRIES = 10_000;
+const CHAT_INFO_CACHE_MAX_MESSAGE_LENGTH = 32 * 1024;
+
+/**
+ * Gets the cached summary of a chat file if the file hasn't changed since it was cached.
+ * @param {string} pathToFile Path to the chat file
+ * @param {fs.Stats} stats Current file stats
+ * @returns {ChatInfoCacheEntry|null}
+ */
+function getCachedChatInfo(pathToFile, stats) {
+    const entry = chatInfoCache.get(pathToFile);
+    if (!entry) {
+        return null;
+    }
+    if (entry.size !== stats.size || entry.mtimeMs !== stats.mtimeMs || entry.ctimeMs !== stats.ctimeMs) {
+        chatInfoCache.delete(pathToFile);
+        return null;
+    }
+    // Refresh the entry's position for least-recently-used eviction
+    chatInfoCache.delete(pathToFile);
+    chatInfoCache.set(pathToFile, entry);
+    return entry;
+}
+
+/**
+ * Stores the summary of a chat file in the cache.
+ * @param {string} pathToFile Path to the chat file
+ * @param {ChatInfoCacheEntry} entry Summary to store
+ */
+function setCachedChatInfo(pathToFile, entry) {
+    chatInfoCache.delete(pathToFile);
+    if (typeof entry.mes === 'string' && entry.mes.length > CHAT_INFO_CACHE_MAX_MESSAGE_LENGTH) {
+        return;
+    }
+    chatInfoCache.set(pathToFile, entry);
+    while (chatInfoCache.size > CHAT_INFO_CACHE_MAX_ENTRIES) {
+        chatInfoCache.delete(chatInfoCache.keys().next().value);
+    }
+}
+
+/** Matches a "mes" key and the first character of its value in a raw JSON line */
+const MES_KEY_REGEX = /"mes"\s*:\s*./g;
+
+/**
+ * Checks whether a lowercase search fragment can be looked up in a raw JSON line without parsing it.
+ * Such a fragment is printable ASCII without characters that JSON may escape, so if a message contains it,
+ * the raw line contains it too (unless the line uses \u escapes, which is checked separately).
+ * @param {string} fragment Search fragment
+ * @returns {boolean}
+ */
+function isRawSearchable(fragment) {
+    return /^[\x20-\x7E]+$/.test(fragment) && !/["\\/]/.test(fragment);
+}
+
+/** Maximum size of a chat file that is read into memory at once when searching */
+const CHAT_SEARCH_MAX_FILE_SIZE = 32 * 1024 * 1024;
+
+/** Size of the start of a chat file that is searched line by line before checking the whole file */
+const CHAT_SEARCH_PROBE_SIZE = 64 * 1024;
+
+/** Line endings recognized by readline with crlfDelay: Infinity */
+const LINE_ENDING_REGEX = /\r?\n|\r(?!\n)/;
+
+/** Non-ASCII characters that become ASCII when lowercased: U+0130 (İ) and U+212A (Kelvin sign) in UTF-8 */
+const LOWERCASE_TO_ASCII_SEQUENCES = [Buffer.from([0xC4, 0xB0]), Buffer.from([0xE2, 0x84, 0xAA])];
+
+/** Matches a "mes" key whose value isn't a string */
+const NON_STRING_MES_REGEX = /"mes"\s*:\s*[^"\s]/;
+
+/**
+ * Checks whether the messages in raw chat file contents may contain all the given search fragments.
+ * Never returns false for a file that the line-by-line search would match, as long as every fragment
+ * passes {@link isRawSearchable}.
+ * @param {Buffer} contents Raw file contents
+ * @param {string[]} fragments Lowercase search fragments
+ * @returns {boolean} False if the file certainly doesn't match
+ */
+function mayContainFragments(contents, fragments) {
+    // Escaped characters and non-string messages can only be checked by parsing the lines
+    if (contents.includes('\\u') || LOWERCASE_TO_ASCII_SEQUENCES.some(seq => contents.includes(seq))) {
+        return true;
+    }
+    // Latin-1 maps each byte to one character, and lowercasing it only changes ASCII letters into
+    // ASCII, so this is an ASCII case-insensitive search over the raw bytes.
+    const text = contents.toString('latin1');
+    if (NON_STRING_MES_REGEX.test(text)) {
+        return true;
+    }
+    const lowerText = text.toLowerCase();
+    return fragments.every(fragment => lowerText.includes(fragment));
+}
+
+/**
  * Reads the information from a chat file.
  * @param {string} pathToFile - Path to the chat file
  * @param {object} additionalData - Additional data to include in the result
  * @param {boolean} withMetadata - Whether to read chat metadata
- * @param {ChatMatchFunction|null} matcher - Optional function to match messages
+ * @param {ChatMatchFunction|ChatTextQuery|null} matcher - Optional function or text query to match messages
+ * @param {object} [options] - Additional options
+ * @param {AbortSignal} [options.signal] - Aborts reading the file. The returned promise is then rejected.
  * @returns {Promise<ChatInfo>}
  *
  * @typedef {(textArray: string[]) => boolean} ChatMatchFunction
  */
-export async function getChatInfo(pathToFile, additionalData = {}, withMetadata = false, matcher = null) {
+export async function getChatInfo(pathToFile, additionalData = {}, withMetadata = false, matcher = null, { signal } = {}) {
+    signal?.throwIfAborted();
+
     const parsedPath = path.parse(pathToFile);
-    const hasMatcher = (typeof matcher === 'function');
+    const matchFunction = typeof matcher === 'function' ? matcher : null;
+    const textQuery = !matchFunction && Array.isArray(matcher?.fragments) ? matcher : null;
+    const hasMatcher = !!(matchFunction || textQuery);
 
     // A chat that is deleted while a scan is running is not an error: treat it like a corrupted chat and move on.
     const chatVanished = () => {
@@ -410,6 +532,8 @@ export async function getChatInfo(pathToFile, additionalData = {}, withMetadata 
         throw error;
     }
 
+    signal?.throwIfAborted();
+
     const chatData = {
         match: false,
         file_id: parsedPath.name,
@@ -425,37 +549,155 @@ export async function getChatInfo(pathToFile, additionalData = {}, withMetadata 
         return chatData;
     }
 
-    return new Promise((res, rej) => {
-        const fileStream = fs.createReadStream(pathToFile);
+    /**
+     * Fills the chat data from a file summary.
+     * @param {ChatInfoCacheEntry} summary File summary
+     * @param {boolean} hasAnyMatch Whether the matcher found a match
+     * @returns {ChatInfo}
+     */
+    const applySummary = (summary, hasAnyMatch) => {
+        // A file without a final non-empty line is treated like an empty chat
+        if (summary.hasLastLine) {
+            chatData.chat_items = summary.chat_items;
+            chatData.mes = summary.mes;
+            chatData.last_mes = summary.last_mes;
+            chatData.match = hasMatcher ? hasAnyMatch : true;
+        }
+        return chatData;
+    };
 
-        // The file can still disappear between the stat above and the stream opening
-        fileStream.on('error', (error) => {
-            if (error.code === 'ENOENT') {
-                res(chatVanished());
-                return;
+    // With a cached summary, the file only needs to be read for the metadata or until the matcher finds a match
+    const cached = getCachedChatInfo(pathToFile, stats);
+    const needsMatch = hasMatcher && (!cached || cached.hasLastLine);
+    if (cached && !withMetadata && !needsMatch) {
+        return applySummary(cached, false);
+    }
+
+    /** @type {Set<string>} Fragments that can't be looked up in a raw line */
+    const rawUnsearchable = new Set(textQuery ? textQuery.fragments.filter(f => !isRawSearchable(f)) : []);
+    /** @type {string[]} Fragments of a text query that weren't found yet */
+    let remainingFragments = textQuery ? [...textQuery.fragments] : [];
+    let hasAnyMatch = false;
+
+    /**
+     * Checks a message line against the text query.
+     * @param {string} line Raw line
+     */
+    const matchTextQuery = (line) => {
+        // Only parse lines whose raw text may contain one of the remaining fragments.
+        // The raw check is only reliable when the message is a plain JSON string (non-string values are
+        // matched by their string conversion) and the line has no \u escapes, otherwise the line is parsed.
+        // A single "mes" key in the line is the top-level one, if the message has any.
+        const mesKeys = line.match(MES_KEY_REGEX);
+        const hasStringMessage = mesKeys?.length === 1 && mesKeys[0].endsWith('"');
+        let mayMatch = remainingFragments.length === 0
+            || !hasStringMessage
+            || line.includes('\\u')
+            || remainingFragments.some(f => rawUnsearchable.has(f));
+        if (!mayMatch) {
+            const lowerLine = line.toLowerCase();
+            mayMatch = remainingFragments.some(fragment => lowerLine.includes(fragment));
+        }
+        if (!mayMatch) {
+            return;
+        }
+        const jsonData = tryParse(line);
+        if (jsonData) {
+            const text = String(jsonData.mes || '').toLowerCase();
+            remainingFragments = remainingFragments.filter(fragment => !text.includes(fragment));
+            if (remainingFragments.length === 0) {
+                hasAnyMatch = true;
             }
-            rej(error);
-        });
+        }
+    };
 
+    // Fast path for searches: when the summary is cached, a file that doesn't contain one of the
+    // search fragments anywhere can't match, so its lines don't need to be split and parsed.
+    const canSkipByContents = cached && needsMatch && textQuery && !withMetadata
+        && textQuery.fragments.length > 0
+        && rawUnsearchable.size === 0
+        && stats.size <= CHAT_SEARCH_MAX_FILE_SIZE;
+    if (canSkipByContents) {
+        let contents;
+        try {
+            contents = await fs.promises.readFile(pathToFile, { signal });
+        } catch (error) {
+            if (error.code === 'ENOENT') {
+                return chatVanished();
+            }
+            throw error;
+        }
+
+        // Otherwise the file changed after the stat and the cached summary can't be trusted
+        if (contents.length === stats.size) {
+            // Chats often match early, so check the complete lines at the start of the file first,
+            // splitting them like readline does. The header line is never matched.
+            const probeLines = contents.subarray(0, CHAT_SEARCH_PROBE_SIZE).toString('utf8').split(LINE_ENDING_REGEX);
+            probeLines.pop(); // The last part may be an incomplete line
+            for (let i = 1; i < probeLines.length && !hasAnyMatch; i++) {
+                matchTextQuery(probeLines[i]);
+            }
+            if (hasAnyMatch) {
+                return applySummary(cached, true);
+            }
+            if (!mayContainFragments(contents, textQuery.fragments)) {
+                return applySummary(cached, false);
+            }
+        }
+    }
+
+    return new Promise((res, rej) => {
+        let settled = false;
+        const fileStream = fs.createReadStream(pathToFile);
         const rl = readline.createInterface({
             input: fileStream,
             crlfDelay: Infinity,
         });
 
-        // readline re-emits input stream errors; without a listener the emit throws
-        rl.on('error', (error) => {
-            if (error.code === 'ENOENT') {
-                res(chatVanished());
+        /**
+         * Stops reading the file and settles the promise.
+         * @param {(value: any) => void} settle Function to settle the promise with
+         * @param {any} value Value to settle with
+         */
+        const finish = (settle, value) => {
+            if (settled) {
                 return;
             }
-            rej(error);
-        });
+            settled = true;
+            signal?.removeEventListener('abort', onAbort);
+            rl.close();
+            fileStream.destroy();
+            settle(value);
+        };
+
+        const onAbort = () => finish(rej, signal.reason);
+        signal?.addEventListener('abort', onAbort, { once: true });
+
+        /**
+         * Handles errors from the file stream or readline.
+         * @param {NodeJS.ErrnoException} error Error
+         */
+        const onError = (error) => {
+            // The file can still disappear between the stat above and the stream opening
+            if (error.code === 'ENOENT') {
+                finish(res, chatVanished());
+                return;
+            }
+            finish(rej, error);
+        };
+
+        fileStream.on('error', onError);
+        // readline re-emits input stream errors; without a listener the emit throws
+        rl.on('error', onError);
 
         let lastLine;
         let itemCounter = 0;
-        let hasAnyMatch = false;
         let matchBuffer = [];
+
         rl.on('line', (line) => {
+            if (settled) {
+                return;
+            }
             if (withMetadata && itemCounter === 0) {
                 const jsonData = tryParse(line);
                 if (jsonData && _.isObjectLike(jsonData.chat_metadata)) {
@@ -464,43 +706,64 @@ export async function getChatInfo(pathToFile, additionalData = {}, withMetadata 
             }
             // Skip matching if any match was already found
             if (hasMatcher && !hasAnyMatch && itemCounter > 0) {
-                const jsonData = tryParse(line);
-                if (jsonData) {
-                    matchBuffer.push(jsonData.mes || '');
-                    if (matcher(matchBuffer)) {
-                        hasAnyMatch = true;
-                        matchBuffer = [];
+                if (textQuery) {
+                    matchTextQuery(line);
+                } else {
+                    const jsonData = tryParse(line);
+                    if (jsonData) {
+                        matchBuffer.push(jsonData.mes || '');
+                        if (matchFunction(matchBuffer)) {
+                            hasAnyMatch = true;
+                            matchBuffer = [];
+                        }
                     }
                 }
             }
             itemCounter++;
             lastLine = line;
+
+            // Everything else is already known from the cache
+            if (cached && (!needsMatch || hasAnyMatch)) {
+                finish(res, applySummary(cached, hasAnyMatch));
+            }
         });
+
         rl.on('close', () => {
+            if (settled) {
+                return;
+            }
+
+            /** @type {ChatInfoCacheEntry} */
+            const summary = {
+                size: stats.size,
+                mtimeMs: stats.mtimeMs,
+                ctimeMs: stats.ctimeMs,
+                chat_items: 0,
+                mes: chatData.mes,
+                last_mes: chatData.last_mes,
+                hasLastLine: !!lastLine,
+            };
+
             if (lastLine) {
                 const jsonData = tryParse(lastLine);
                 if (jsonData && (jsonData.name || jsonData.character_name || jsonData.chat_metadata)) {
-                    chatData.chat_items = (itemCounter - 1);
-                    chatData.mes = jsonData.mes || '[The message is empty]';
-                    chatData.last_mes = jsonData.send_date || new Date(Math.round(stats.mtimeMs)).toISOString();
-                    chatData.match = hasMatcher ? hasAnyMatch : true;
-
-                    res(chatData);
+                    summary.chat_items = (itemCounter - 1);
+                    summary.mes = jsonData.mes || '[The message is empty]';
+                    summary.last_mes = jsonData.send_date || new Date(Math.round(stats.mtimeMs)).toISOString();
                 } else {
                     // The last line is unparseable or lacks known fields (e.g. a truncated write or an external edit).
                     // Resolve a degraded preview from the stat data instead of hiding an otherwise intact chat
                     // from the chat list, search and recents.
                     console.warn('Found an invalid or corrupted last line in a chat file:', pathToFile);
                     // Exclude both the metadata line and the unreadable trailing line.
-                    chatData.chat_items = Math.max(itemCounter - 2, 0);
-                    chatData.mes = '[The message is empty]';
-                    chatData.match = hasMatcher ? hasAnyMatch : true;
-                    res(chatData);
+                    summary.chat_items = Math.max(itemCounter - 2, 0);
+                    summary.mes = '[The message is empty]';
                 }
-            } else {
-                // The file was truncated after the stat reported a non-zero size; treat it like an empty chat
-                res(chatData);
             }
+            // Otherwise the file was truncated after the stat reported a non-zero size; treat it like an empty chat
+
+            setCachedChatInfo(pathToFile, summary);
+            finish(res, applySummary(summary, hasAnyMatch));
         });
     });
 }
@@ -1041,35 +1304,72 @@ router.post('/search', validateAvatarUrlMiddleware, async function (request, res
             }
         }
 
-        for (const chatFile of chatFiles) {
-            if (hasLimit && results.length >= limit) {
-                break;
-            }
+        // Stop scanning when the client goes away, e.g. when a newer search replaces this one
+        const scanController = new AbortController();
+        response.on('close', () => scanController.abort());
 
-            const matcher = query ? hasTextMatch : null;
-            const chatInfo = await getChatInfo(chatFile, {}, false, matcher);
-            const hasMatch = chatInfo.match || hasTextMatch([chatInfo.file_id ?? '']);
+        /** @type {ChatTextQuery|null} */
+        const matcher = query ? { fragments } : null;
 
-            // Skip corrupted or invalid chat files
-            if (!chatInfo.file_name) {
-                continue;
+        // Read several files at once, so that waiting for the disk overlaps with processing.
+        // Results are still collected in the scan order.
+        /** @type {Map<number, Promise<{ value?: ChatInfo, error?: any }>>} */
+        const pending = new Map();
+        let nextFileIndex = 0;
+        const fillQueue = () => {
+            while (pending.size < SEARCH_CONCURRENCY && nextFileIndex < chatFiles.length) {
+                const index = nextFileIndex++;
+                const promise = getChatInfo(chatFiles[index], {}, false, matcher, { signal: scanController.signal })
+                    .then(value => ({ value }), error => ({ error }));
+                pending.set(index, promise);
             }
+        };
 
-            // Empty chats without a file name match are skipped when searching with a query
-            if (query && chatInfo.chat_items === 0 && !hasMatch) {
-                continue;
-            }
+        try {
+            for (let index = 0; index < chatFiles.length; index++) {
+                if (hasLimit && results.length >= limit) {
+                    break;
+                }
 
-            // If no search query or a match was found, include the chat in results
-            if (!query || hasMatch) {
-                results.push({
-                    file_name: chatInfo.file_id,
-                    file_size: chatInfo.file_size,
-                    message_count: chatInfo.chat_items,
-                    last_mes: chatInfo.last_mes,
-                    preview_message: getPreviewMessage(chatInfo.mes),
-                });
+                fillQueue();
+                const { value: chatInfo, error } = await pending.get(index);
+                pending.delete(index);
+
+                if (scanController.signal.aborted) {
+                    // Nobody is waiting for the results anymore
+                    return;
+                }
+
+                if (error) {
+                    throw error;
+                }
+
+                const hasMatch = chatInfo.match || hasTextMatch([chatInfo.file_id ?? '']);
+
+                // Skip corrupted or invalid chat files
+                if (!chatInfo.file_name) {
+                    continue;
+                }
+
+                // Empty chats without a file name match are skipped when searching with a query
+                if (query && chatInfo.chat_items === 0 && !hasMatch) {
+                    continue;
+                }
+
+                // If no search query or a match was found, include the chat in results
+                if (!query || hasMatch) {
+                    results.push({
+                        file_name: chatInfo.file_id,
+                        file_size: chatInfo.file_size,
+                        message_count: chatInfo.chat_items,
+                        last_mes: chatInfo.last_mes,
+                        preview_message: getPreviewMessage(chatInfo.mes),
+                    });
+                }
             }
+        } finally {
+            // Cancel reads that are no longer needed (e.g. after reaching the limit)
+            scanController.abort();
         }
 
         return response.send(results);
