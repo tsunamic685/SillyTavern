@@ -5609,6 +5609,47 @@ body:has(#character_popup.open) #top-settings-holder:has(.drawer-content.openDra
     }
 }
 
+/*
+ * Browsers without calc-size() (such as Firefox) can't animate the height to auto: the drawer opens
+ * without an animation, and when closing it is held open for half of the transition and then snaps shut.
+ * Reveal and hide the drawer with a clip instead, which is relative to the drawer's own size.
+ */
+@supports not (height: calc-size(auto, size)) {
+    #top-settings-holder .drawer-content:is(.openDrawer, .closedDrawer):not(.fillLeft, .fillRight) {
+        /* Keep the size while closing, so that the closing animation is visible */
+        height: auto;
+        transition-property: display;
+    }
+
+    #top-settings-holder .drawer-content.openDrawer:not(.fillLeft, .fillRight) {
+        animation: drawer-reveal var(--animation-duration-2x) ease-in-out;
+    }
+
+    #top-settings-holder .drawer-content.closedDrawer:not(.fillLeft, .fillRight) {
+        animation: drawer-conceal var(--animation-duration-2x) ease-in-out forwards;
+    }
+
+    @keyframes drawer-reveal {
+        from {
+            clip-path: inset(0 0 100% 0);
+        }
+
+        to {
+            clip-path: inset(0);
+        }
+    }
+
+    @keyframes drawer-conceal {
+        from {
+            clip-path: inset(0);
+        }
+
+        to {
+            clip-path: inset(0 0 100% 0);
+        }
+    }
+}
+
 body.movingUI .inline-drawer-maximize {
     display: none;
 }
