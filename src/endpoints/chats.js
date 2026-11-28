@@ -9,6 +9,7 @@ import express from 'express';
 import sanitize from 'sanitize-filename';
 import { sync as writeFileAtomicSync } from 'write-file-atomic';
 import _ from 'lodash';
+import bytes from 'bytes';
 
 import validateAvatarUrlMiddleware from '../middleware/validateFileName.js';
 import {
@@ -630,6 +631,66 @@ const BACKSLASH = 0x5C;
 const LOWERCASE_TO_ASCII_LATIN1 = ['\u00C4\u00B0', '\u00E2\u0084\u00AA'];
 
 /**
+ * A "mes" key found in raw chat file contents.
+ * @typedef {object} MessageKey
+ * @property {number} keyStart - Position of the key
+ * @property {number} valueStart - Start of the string value after its opening quote, or -1 if the key isn't written as "mes":"..."
+ * @property {number} valueEnd - Position of the value's closing quote, or -1 like valueStart
+ */
+
+/**
+ * Finds the "mes" keys and their string values in raw chat file contents.
+ * Values whose closing quote can't be found are skipped, since they can't be part of a valid line.
+ * @param {Buffer} contents Raw file contents
+ * @yields {MessageKey}
+ */
+function* findMessageKeys(contents) {
+    for (let at = contents.indexOf(MES_KEY); at !== -1; at = contents.indexOf(MES_KEY, at + 1)) {
+        if (contents[at + 5] !== COLON || contents[at + 6] !== QUOTE) {
+            yield { keyStart: at, valueStart: -1, valueEnd: -1 };
+            continue;
+        }
+
+        // Find the closing quote of the value: one that isn't escaped by an odd number of backslashes
+        const valueStart = at + 7;
+        let valueEnd = contents.indexOf(QUOTE, valueStart);
+        while (valueEnd !== -1) {
+            let backslashes = 0;
+            for (let i = valueEnd - 1; i >= valueStart && contents[i] === BACKSLASH; i--) {
+                backslashes++;
+            }
+            if (backslashes % 2 === 0) {
+                break;
+            }
+            valueEnd = contents.indexOf(QUOTE, valueEnd + 1);
+        }
+        if (valueEnd !== -1) {
+            yield { keyStart: at, valueStart, valueEnd };
+        }
+    }
+}
+
+/**
+ * Decodes a JSON string value in raw chat file contents exactly like parsing its line would.
+ * @param {Buffer} contents Raw file contents
+ * @param {number} valueStart Start of the value, after its opening quote
+ * @param {number} valueEnd Position of the value's closing quote
+ * @returns {string|null} The value, or null if it isn't a valid string (so its line can't be valid either)
+ */
+function decodeStringValue(contents, valueStart, valueEnd) {
+    // The value starts and ends next to an ASCII quote, so it decodes like it does as part of its line
+    const decodedValue = decodeLinePart(contents.subarray(valueStart, valueEnd + 1)).slice(0, -1);
+    if (!decodedValue.includes('\\')) {
+        return decodedValue;
+    }
+    try {
+        return JSON.parse(`"${decodedValue}"`);
+    } catch {
+        return null;
+    }
+}
+
+/**
  * Checks whether a JSON string value in raw chat file contents may contain one of the search fragments.
  * May return true for a value that doesn't contain one, but never false for one that does.
  * The contents must not contain \u escapes.
@@ -652,16 +713,9 @@ function valueMayContain(contents, valueStart, valueEnd, fragments, isRawQuery) 
         }
     }
 
-    // The value starts and ends next to an ASCII quote, so it decodes like it does as part of its line
-    const decodedValue = decodeLinePart(contents.subarray(valueStart, valueEnd + 1)).slice(0, -1);
-    let value = decodedValue;
-    if (decodedValue.includes('\\')) {
-        try {
-            value = JSON.parse(`"${decodedValue}"`);
-        } catch {
-            // An invalid string can't be part of a valid line
-            return false;
-        }
+    const value = decodeStringValue(contents, valueStart, valueEnd);
+    if (value === null) {
+        return false;
     }
     const lowerValue = value.toLowerCase();
     return fragments.some(fragment => lowerValue.includes(fragment));
@@ -684,28 +738,10 @@ function searchChatContents(contents, fragments, isPartial = false) {
     let lastParsedLineStart = -1;
     const isRawQuery = fragments.every(isRawSearchable);
 
-    for (let at = contents.indexOf(MES_KEY); at !== -1; at = contents.indexOf(MES_KEY, at + 1)) {
+    for (const { keyStart, valueStart, valueEnd } of findMessageKeys(contents)) {
         // Values of "mes" keys written any other way than "mes":"..." aren't searched here
-        if (contents[at + 5] !== COLON || contents[at + 6] !== QUOTE) {
+        if (valueStart === -1) {
             hasIrregularKeys = true;
-            continue;
-        }
-
-        // Find the closing quote of the value: one that isn't escaped by an odd number of backslashes
-        const valueStart = at + 7;
-        let valueEnd = contents.indexOf(QUOTE, valueStart);
-        while (valueEnd !== -1) {
-            let backslashes = 0;
-            for (let i = valueEnd - 1; i >= valueStart && contents[i] === BACKSLASH; i--) {
-                backslashes++;
-            }
-            if (backslashes % 2 === 0) {
-                break;
-            }
-            valueEnd = contents.indexOf(QUOTE, valueEnd + 1);
-        }
-        // An unterminated string can't be part of a valid line
-        if (valueEnd === -1) {
             continue;
         }
 
@@ -714,7 +750,7 @@ function searchChatContents(contents, fragments, isPartial = false) {
         }
 
         // Confirm the hit by parsing the line, which could also be nested data or an invalid line
-        const lineStart = Math.max(contents.lastIndexOf(LF, at), contents.lastIndexOf(CR, at)) + 1;
+        const lineStart = Math.max(contents.lastIndexOf(LF, keyStart), contents.lastIndexOf(CR, keyStart)) + 1;
         // The header line is never matched, and a line is only parsed once
         if (lineStart === 0 || lineStart === lastParsedLineStart) {
             continue;
@@ -747,6 +783,223 @@ function searchChatContents(contents, fragments, isPartial = false) {
 }
 
 /**
+ * The lowercase message texts of a chat file, used to search it without reading the file.
+ * @typedef {object} ChatSearchIndexEntry
+ * @property {number} size - File size in bytes
+ * @property {number} mtimeMs - Modification time
+ * @property {number} ctimeMs - Status change time
+ * @property {Buffer} text - Lowercase message texts as UTF-8, separated by line feeds
+ * @property {boolean} isExact - Whether the text has exactly the messages that a line-by-line search checks.
+ * Otherwise it may also have other texts, so a hit has to be confirmed by searching the file.
+ * @property {number} lastUsed - When the entry was last used
+ */
+
+/** Maximum memory used by the chat search index, in bytes */
+const CHAT_SEARCH_INDEX_CAPACITY = bytes.parse(getConfigValue('performance.chatSearchIndexCapacity', '100mb')) ?? 0;
+
+/** Estimated memory used by an index entry besides its text */
+const CHAT_SEARCH_INDEX_ENTRY_OVERHEAD = 200;
+
+/** Index entries used more recently than this aren't evicted to make room for others, which would otherwise happen on every search once the index is full */
+const CHAT_SEARCH_INDEX_MIN_AGE_TO_EVICT = 60_000;
+
+/** @type {Map<string, ChatSearchIndexEntry>} In least recently used order */
+const chatSearchIndex = new Map();
+let chatSearchIndexSize = 0;
+/** Whether an entry didn't fit since the last entry was removed, so indexing more files would be wasted */
+let isChatSearchIndexFull = false;
+
+/**
+ * Gets the memory used by an index entry.
+ * @param {ChatSearchIndexEntry} entry Index entry
+ * @returns {number}
+ */
+function getSearchIndexEntrySize(entry) {
+    return entry.text.length + CHAT_SEARCH_INDEX_ENTRY_OVERHEAD;
+}
+
+/**
+ * Removes an entry from the chat search index.
+ * @param {string} pathToFile Path to the chat file
+ */
+function deleteSearchIndexEntry(pathToFile) {
+    const entry = chatSearchIndex.get(pathToFile);
+    if (entry) {
+        chatSearchIndex.delete(pathToFile);
+        chatSearchIndexSize -= getSearchIndexEntrySize(entry);
+        isChatSearchIndexFull = false;
+    }
+}
+
+/**
+ * Gets the index entry of a chat file if the file hasn't changed since it was indexed.
+ * @param {string} pathToFile Path to the chat file
+ * @param {fs.Stats} stats Current file stats
+ * @returns {ChatSearchIndexEntry|null}
+ */
+function getSearchIndexEntry(pathToFile, stats) {
+    const entry = chatSearchIndex.get(pathToFile);
+    if (!entry) {
+        return null;
+    }
+    if (entry.size !== stats.size || entry.mtimeMs !== stats.mtimeMs || entry.ctimeMs !== stats.ctimeMs) {
+        deleteSearchIndexEntry(pathToFile);
+        return null;
+    }
+    // Move the entry to the end of the least recently used order
+    entry.lastUsed = Date.now();
+    chatSearchIndex.delete(pathToFile);
+    chatSearchIndex.set(pathToFile, entry);
+    return entry;
+}
+
+/**
+ * Checks whether an index entry may be evicted to make room for another one.
+ * @param {string} pathToFile Path to the chat file of the entry
+ * @param {ChatSearchIndexEntry} entry Index entry
+ * @param {Set<string>} protectedFiles Files whose entries must be kept, usually those of the current search.
+ * Evicting them for other files of the same search would make every search rebuild entries once the index is full.
+ * @param {number} now Current time
+ * @returns {boolean}
+ */
+function isSearchIndexEntryEvictable(pathToFile, entry, protectedFiles, now) {
+    return !protectedFiles.has(pathToFile) && now - entry.lastUsed >= CHAT_SEARCH_INDEX_MIN_AGE_TO_EVICT;
+}
+
+/**
+ * Makes room in the chat search index for a new entry by evicting old entries, if possible.
+ * Nothing is evicted if there can't be enough room.
+ * @param {number} size Memory the entry needs
+ * @param {Set<string>} protectedFiles Files whose entries must be kept
+ * @returns {boolean} Whether there is room for the entry
+ */
+function makeSearchIndexRoom(size, protectedFiles) {
+    if (size > CHAT_SEARCH_INDEX_CAPACITY) {
+        return false;
+    }
+    const needed = chatSearchIndexSize + size - CHAT_SEARCH_INDEX_CAPACITY;
+    if (needed <= 0) {
+        return true;
+    }
+    const now = Date.now();
+    const evicted = [];
+    let freed = 0;
+    for (const [pathToFile, entry] of chatSearchIndex) {
+        if (isSearchIndexEntryEvictable(pathToFile, entry, protectedFiles, now)) {
+            evicted.push(pathToFile);
+            freed += getSearchIndexEntrySize(entry);
+            if (freed >= needed) {
+                evicted.forEach(deleteSearchIndexEntry);
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/**
+ * Checks whether it's worth indexing another file.
+ * @param {Set<string>} protectedFiles Files whose entries must be kept
+ * @returns {boolean}
+ */
+function hasSearchIndexRoom(protectedFiles) {
+    if (CHAT_SEARCH_INDEX_CAPACITY <= 0) {
+        return false;
+    }
+    if (!isChatSearchIndexFull && chatSearchIndexSize < CHAT_SEARCH_INDEX_CAPACITY) {
+        return true;
+    }
+    const now = Date.now();
+    for (const [pathToFile, entry] of chatSearchIndex) {
+        if (isSearchIndexEntryEvictable(pathToFile, entry, protectedFiles, now)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/**
+ * Creates the search index entry of a chat file and adds it to the index if there is room.
+ * @param {string} pathToFile Path to the chat file
+ * @param {fs.Stats} stats File stats
+ * @param {Buffer} contents File contents
+ * @param {Set<string>} protectedFiles Files whose entries must be kept
+ * @returns {ChatSearchIndexEntry|null} The entry, or null if the file can't be indexed
+ */
+function indexChatFile(pathToFile, stats, contents, protectedFiles) {
+    /** @type {string[]|null} */
+    let texts = null;
+    let isExact = false;
+
+    // Usually only the message values need to be decoded, but they can include values from nested data,
+    // the header line or invalid lines. Escaped or irregular keys could be missed, so such files are parsed instead.
+    if (!contents.includes('\\u')) {
+        texts = [];
+        for (const { valueStart, valueEnd } of findMessageKeys(contents)) {
+            if (valueStart === -1) {
+                texts = null;
+                break;
+            }
+            const value = decodeStringValue(contents, valueStart, valueEnd);
+            if (value !== null) {
+                texts.push(value.toLowerCase());
+            }
+        }
+    }
+
+    if (!texts) {
+        // Split the lines like readline does, which skips a trailing empty line. The header line is never matched.
+        const lines = decodeLinePart(contents).split(/\r?\n|\r(?!\n)/);
+        if (lines[lines.length - 1] === '') {
+            lines.pop();
+        }
+        texts = [];
+        for (const line of lines.slice(1)) {
+            const jsonData = tryParse(line);
+            if (jsonData) {
+                texts.push(String(jsonData.mes || '').toLowerCase());
+            }
+        }
+        isExact = true;
+    }
+
+    // Search fragments never contain whitespace, so they can't match across the line feeds between texts
+    const joinedText = texts.join('\n');
+    // Lone surrogates would be replaced in UTF-8, which could cause false matches
+    if (!joinedText.isWellFormed()) {
+        return null;
+    }
+    // Copy small texts out of the shared buffer pool so that they don't keep a larger pool slab in memory
+    const encodedText = Buffer.from(joinedText, 'utf8');
+    const text = Buffer.allocUnsafeSlow(encodedText.length);
+    encodedText.copy(text);
+
+    /** @type {ChatSearchIndexEntry} */
+    const entry = { size: stats.size, mtimeMs: stats.mtimeMs, ctimeMs: stats.ctimeMs, text, isExact, lastUsed: Date.now() };
+    deleteSearchIndexEntry(pathToFile);
+    if (makeSearchIndexRoom(getSearchIndexEntrySize(entry), protectedFiles)) {
+        chatSearchIndex.set(pathToFile, entry);
+        chatSearchIndexSize += getSearchIndexEntrySize(entry);
+    } else {
+        isChatSearchIndexFull = true;
+    }
+    return entry;
+}
+
+/**
+ * Checks a search index entry for text query fragments.
+ * @param {ChatSearchIndexEntry} entry Index entry
+ * @param {Buffer[]} fragments Lowercase search fragments as UTF-8
+ * @returns {boolean|null} Whether the chat matches, or null if a hit has to be confirmed
+ */
+function searchIndexEntry(entry, fragments) {
+    if (!fragments.every(fragment => entry.text.includes(fragment))) {
+        return false;
+    }
+    return entry.isExact ? true : null;
+}
+
+/**
  * Reads the information from a chat file.
  * @param {string} pathToFile - Path to the chat file
  * @param {object} additionalData - Additional data to include in the result
@@ -754,11 +1007,12 @@ function searchChatContents(contents, fragments, isPartial = false) {
  * @param {ChatMatchFunction|ChatTextQuery|null} matcher - Optional function or text query to match messages
  * @param {object} [options] - Additional options
  * @param {AbortSignal} [options.signal] - Aborts reading the file. The returned promise is then rejected.
+ * @param {Set<string>} [options.searchedFiles] - All files of the current search, whose search index entries are kept
  * @returns {Promise<ChatInfo>}
  *
  * @typedef {(textArray: string[]) => boolean} ChatMatchFunction
  */
-export async function getChatInfo(pathToFile, additionalData = {}, withMetadata = false, matcher = null, { signal } = {}) {
+export async function getChatInfo(pathToFile, additionalData = {}, withMetadata = false, matcher = null, { signal, searchedFiles = new Set() } = {}) {
     signal?.throwIfAborted();
 
     const parsedPath = path.parse(pathToFile);
@@ -908,10 +1162,24 @@ export async function getChatInfo(pathToFile, additionalData = {}, withMetadata 
         && textQuery.fragments.length > 0
         && stats.size <= CHAT_READ_AT_ONCE_MAX_SIZE;
     if (canSearchContents) {
+        // The index stores UTF-8, which can't represent lone surrogates in a fragment
+        const canUseIndex = CHAT_SEARCH_INDEX_CAPACITY > 0 && textQuery.fragments.every(fragment => fragment.isWellFormed());
+        const encodedFragments = canUseIndex ? textQuery.fragments.map(fragment => Buffer.from(fragment, 'utf8')) : [];
+        let indexEntry = canUseIndex ? getSearchIndexEntry(pathToFile, stats) : null;
+        if (indexEntry) {
+            const isMatch = searchIndexEntry(indexEntry, encodedFragments);
+            if (isMatch !== null) {
+                return applySummary(cached, isMatch);
+            }
+        }
+        // Indexing a file needs all of it
+        const shouldIndex = canUseIndex && !indexEntry && hasSearchIndexRoom(searchedFiles);
+
         try {
             if (!contents) {
                 // Chats often match early, so the start of a large file is searched before the rest is read
-                contents = await readChatFile(pathToFile, stats.size, signal, head => searchChatContents(head, textQuery.fragments, true) === true);
+                const checkHead = shouldIndex ? undefined : (/** @type {Buffer} */ head) => searchChatContents(head, textQuery.fragments, true) === true;
+                contents = await readChatFile(pathToFile, stats.size, signal, checkHead);
                 if (!contents) {
                     return applySummary(cached, true);
                 }
@@ -925,6 +1193,13 @@ export async function getChatInfo(pathToFile, additionalData = {}, withMetadata 
 
         // Otherwise the file changed after the stat and the summary can't be trusted
         if (contents.length === stats.size) {
+            if (shouldIndex) {
+                indexEntry = indexChatFile(pathToFile, stats, contents, searchedFiles);
+                const isMatch = indexEntry ? searchIndexEntry(indexEntry, encodedFragments) : null;
+                if (isMatch !== null) {
+                    return applySummary(cached, isMatch);
+                }
+            }
             const isMatch = searchChatContents(contents, textQuery.fragments);
             if (isMatch !== null) {
                 return applySummary(cached, isMatch);
@@ -1565,6 +1840,7 @@ router.post('/search', validateAvatarUrlMiddleware, async function (request, res
 
         /** @type {ChatTextQuery|null} */
         const matcher = query ? { fragments } : null;
+        const searchedFiles = new Set(chatFiles);
 
         // Read several files at once, so that waiting for the disk overlaps with processing.
         // Results are still collected in the scan order.
@@ -1574,7 +1850,7 @@ router.post('/search', validateAvatarUrlMiddleware, async function (request, res
         const fillQueue = () => {
             while (pending.size < SEARCH_CONCURRENCY && nextFileIndex < chatFiles.length) {
                 const index = nextFileIndex++;
-                const promise = getChatInfo(chatFiles[index], {}, false, matcher, { signal: scanController.signal })
+                const promise = getChatInfo(chatFiles[index], {}, false, matcher, { signal: scanController.signal, searchedFiles })
                     .then(value => ({ value }), error => ({ error }));
                 pending.set(index, promise);
             }
