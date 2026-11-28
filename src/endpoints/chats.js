@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
+import { StringDecoder } from 'node:string_decoder';
 import process from 'node:process';
 
 import express from 'express';
@@ -458,8 +459,136 @@ function isRawSearchable(fragment) {
     return /^[\x20-\x7E]+$/.test(fragment) && !/["\\/]/.test(fragment);
 }
 
-/** Maximum size of a chat file that is read into memory at once when searching */
-const CHAT_SEARCH_MAX_FILE_SIZE = 32 * 1024 * 1024;
+/** Maximum size of a chat file that is read into memory at once */
+const CHAT_READ_AT_ONCE_MAX_SIZE = 32 * 1024 * 1024;
+
+/** Maximum number of chat files read into memory at the same time, to bound memory use */
+const CHAT_READ_AT_ONCE_CONCURRENCY = 4;
+
+let activeChatFileReads = 0;
+/** @type {(() => void)[]} */
+const queuedChatFileReads = [];
+
+/**
+ * Reads a whole chat file, limiting how many files are held in memory at once.
+ * @param {string} pathToFile Path to the chat file
+ * @param {AbortSignal} [signal] Abort signal
+ * @returns {Promise<Buffer>}
+ */
+async function readChatFile(pathToFile, signal) {
+    if (activeChatFileReads >= CHAT_READ_AT_ONCE_CONCURRENCY) {
+        // The slot is handed over by the read that finishes
+        await new Promise(resolve => queuedChatFileReads.push(resolve));
+    } else {
+        activeChatFileReads++;
+    }
+    try {
+        signal?.throwIfAborted();
+        return await fs.promises.readFile(pathToFile, { signal });
+    } finally {
+        const next = queuedChatFileReads.shift();
+        if (next) {
+            next();
+        } else {
+            activeChatFileReads--;
+        }
+    }
+}
+
+/**
+ * Decodes a part of a chat file that starts at a line boundary the way readline does: with a streaming
+ * decoder that is never flushed, so an incomplete character at the end is dropped.
+ * @param {Buffer} bytes Bytes to decode
+ * @returns {string}
+ */
+function decodeLinePart(bytes) {
+    return new StringDecoder('utf8').write(bytes);
+}
+
+/**
+ * Finds the line count and the first and last lines of chat file contents, exactly like reading
+ * the file with readline and crlfDelay: Infinity, where "\n", "\r\n" and a lone "\r" end a line
+ * and a trailing empty line isn't counted.
+ * @param {Buffer} contents File contents
+ * @returns {{ lineCount: number, firstLine: string|undefined, lastLine: string|undefined }}
+ */
+function getLineSummary(contents) {
+    const LF = 10;
+    const CR = 13;
+    const lastLineEndAt = (/** @type {number} */ end) => end < 0 ? -1 : Math.max(contents.lastIndexOf(LF, end), contents.lastIndexOf(CR, end));
+    // Decodes the line that ends with the line ending at the given position. Decoding the line ending too
+    // makes the decoder handle an incomplete character before it like readline does.
+    const decodeLineEndingAt = (/** @type {number} */ start, /** @type {number} */ end) => decodeLinePart(contents.subarray(start, end + 1)).slice(0, -1);
+
+    let lineEndings = 0;
+    for (let i = contents.indexOf(LF); i !== -1; i = contents.indexOf(LF, i + 1)) {
+        lineEndings++;
+    }
+    for (let i = contents.indexOf(CR); i !== -1; i = contents.indexOf(CR, i + 1)) {
+        if (contents[i + 1] !== LF) {
+            lineEndings++;
+        }
+    }
+
+    const firstLineEnd = Math.min(...[contents.indexOf(LF), contents.indexOf(CR)].filter(i => i !== -1));
+    const lastLineEnd = lastLineEndAt(contents.length - 1);
+    // Text after the last line ending, if any
+    const trailing = decodeLinePart(contents.subarray(lastLineEnd + 1));
+
+    if (lastLineEnd === -1) {
+        return trailing ? { lineCount: 1, firstLine: trailing, lastLine: trailing } : { lineCount: 0, firstLine: undefined, lastLine: undefined };
+    }
+
+    const firstLine = decodeLineEndingAt(0, firstLineEnd);
+    if (trailing) {
+        return { lineCount: lineEndings + 1, firstLine, lastLine: trailing };
+    }
+
+    const lastLineEndStart = contents[lastLineEnd] === LF && lastLineEnd > 0 && contents[lastLineEnd - 1] === CR ? lastLineEnd - 1 : lastLineEnd;
+    const previousLineEnd = lastLineEndAt(lastLineEndStart - 1);
+    return { lineCount: lineEndings, firstLine, lastLine: decodeLineEndingAt(previousLineEnd + 1, lastLineEndStart) };
+}
+
+/**
+ * Creates the summary of a chat file from its lines.
+ * @param {string} pathToFile Path to the chat file
+ * @param {fs.Stats} stats File stats
+ * @param {number} lineCount Number of lines
+ * @param {string|undefined} lastLine The last line
+ * @returns {ChatInfoCacheEntry}
+ */
+function createChatSummary(pathToFile, stats, lineCount, lastLine) {
+    /** @type {ChatInfoCacheEntry} */
+    const summary = {
+        size: stats.size,
+        mtimeMs: stats.mtimeMs,
+        ctimeMs: stats.ctimeMs,
+        chat_items: 0,
+        mes: '[The chat is empty]',
+        last_mes: stats.mtimeMs,
+        hasLastLine: !!lastLine,
+    };
+
+    if (lastLine) {
+        const jsonData = tryParse(lastLine);
+        if (jsonData && (jsonData.name || jsonData.character_name || jsonData.chat_metadata)) {
+            summary.chat_items = (lineCount - 1);
+            summary.mes = jsonData.mes || '[The message is empty]';
+            summary.last_mes = jsonData.send_date || new Date(Math.round(stats.mtimeMs)).toISOString();
+        } else {
+            // The last line is unparseable or lacks known fields (e.g. a truncated write or an external edit).
+            // Resolve a degraded preview from the stat data instead of hiding an otherwise intact chat
+            // from the chat list, search and recents.
+            console.warn('Found an invalid or corrupted last line in a chat file:', pathToFile);
+            // Exclude both the metadata line and the unreadable trailing line.
+            summary.chat_items = Math.max(lineCount - 2, 0);
+            summary.mes = '[The message is empty]';
+        }
+    }
+    // Otherwise the file was truncated after the stat reported a non-zero size; treat it like an empty chat
+
+    return summary;
+}
 
 /** Size of the start of a chat file that is searched line by line before checking the whole file */
 const CHAT_SEARCH_PROBE_SIZE = 64 * 1024;
@@ -566,10 +695,52 @@ export async function getChatInfo(pathToFile, additionalData = {}, withMetadata 
         return chatData;
     };
 
-    // With a cached summary, the file only needs to be read for the metadata or until the matcher finds a match
-    const cached = getCachedChatInfo(pathToFile, stats);
+    let cached = getCachedChatInfo(pathToFile, stats);
+    /** @type {Buffer|null} The whole file, if it was read at once */
+    let contents = null;
+    let hasReadMetadata = false;
+
+    /**
+     * Reads the chat metadata from the header line.
+     * @param {string} line Header line
+     */
+    const readMetadata = (line) => {
+        const jsonData = tryParse(line);
+        if (jsonData && _.isObjectLike(jsonData.chat_metadata)) {
+            chatData.chat_metadata = jsonData.chat_metadata;
+        }
+    };
+
+    // Without a cached summary, read the file at once and find its lines without splitting all of it.
+    // Custom match functions need every line, so they use the line-by-line reader below.
+    if (!cached && !matchFunction && stats.size <= CHAT_READ_AT_ONCE_MAX_SIZE) {
+        try {
+            contents = await readChatFile(pathToFile, signal);
+        } catch (error) {
+            if (error.code === 'ENOENT') {
+                return chatVanished();
+            }
+            throw error;
+        }
+
+        // Otherwise the file changed after the stat; the line-by-line reader below handles it like before
+        if (contents.length === stats.size) {
+            const lines = getLineSummary(contents);
+            cached = createChatSummary(pathToFile, stats, lines.lineCount, lines.lastLine);
+            setCachedChatInfo(pathToFile, cached);
+            if (withMetadata && lines.lineCount > 0) {
+                readMetadata(lines.firstLine);
+            }
+            hasReadMetadata = true;
+        } else {
+            contents = null;
+        }
+    }
+
+    // With a summary, the file only needs to be read for the metadata or until the matcher finds a match
+    const needsMetadata = withMetadata && !hasReadMetadata;
     const needsMatch = hasMatcher && (!cached || cached.hasLastLine);
-    if (cached && !withMetadata && !needsMatch) {
+    if (cached && !needsMetadata && !needsMatch) {
         return applySummary(cached, false);
     }
 
@@ -613,26 +784,27 @@ export async function getChatInfo(pathToFile, additionalData = {}, withMetadata 
 
     // Fast path for searches: when the summary is cached, a file that doesn't contain one of the
     // search fragments anywhere can't match, so its lines don't need to be split and parsed.
-    const canSkipByContents = cached && needsMatch && textQuery && !withMetadata
+    const canSkipByContents = cached && needsMatch && textQuery && !needsMetadata
         && textQuery.fragments.length > 0
         && rawUnsearchable.size === 0
-        && stats.size <= CHAT_SEARCH_MAX_FILE_SIZE;
+        && stats.size <= CHAT_READ_AT_ONCE_MAX_SIZE;
     if (canSkipByContents) {
-        let contents;
-        try {
-            contents = await fs.promises.readFile(pathToFile, { signal });
-        } catch (error) {
-            if (error.code === 'ENOENT') {
-                return chatVanished();
+        if (!contents) {
+            try {
+                contents = await readChatFile(pathToFile, signal);
+            } catch (error) {
+                if (error.code === 'ENOENT') {
+                    return chatVanished();
+                }
+                throw error;
             }
-            throw error;
         }
 
         // Otherwise the file changed after the stat and the cached summary can't be trusted
         if (contents.length === stats.size) {
             // Chats often match early, so check the complete lines at the start of the file first,
             // splitting them like readline does. The header line is never matched.
-            const probeLines = contents.subarray(0, CHAT_SEARCH_PROBE_SIZE).toString('utf8').split(LINE_ENDING_REGEX);
+            const probeLines = decodeLinePart(contents.subarray(0, CHAT_SEARCH_PROBE_SIZE)).split(LINE_ENDING_REGEX);
             probeLines.pop(); // The last part may be an incomplete line
             for (let i = 1; i < probeLines.length && !hasAnyMatch; i++) {
                 matchTextQuery(probeLines[i]);
@@ -699,10 +871,7 @@ export async function getChatInfo(pathToFile, additionalData = {}, withMetadata 
                 return;
             }
             if (withMetadata && itemCounter === 0) {
-                const jsonData = tryParse(line);
-                if (jsonData && _.isObjectLike(jsonData.chat_metadata)) {
-                    chatData.chat_metadata = jsonData.chat_metadata;
-                }
+                readMetadata(line);
             }
             // Skip matching if any match was already found
             if (hasMatcher && !hasAnyMatch && itemCounter > 0) {
@@ -722,7 +891,7 @@ export async function getChatInfo(pathToFile, additionalData = {}, withMetadata 
             itemCounter++;
             lastLine = line;
 
-            // Everything else is already known from the cache
+            // Everything else is already known from the summary
             if (cached && (!needsMatch || hasAnyMatch)) {
                 finish(res, applySummary(cached, hasAnyMatch));
             }
@@ -733,35 +902,7 @@ export async function getChatInfo(pathToFile, additionalData = {}, withMetadata 
                 return;
             }
 
-            /** @type {ChatInfoCacheEntry} */
-            const summary = {
-                size: stats.size,
-                mtimeMs: stats.mtimeMs,
-                ctimeMs: stats.ctimeMs,
-                chat_items: 0,
-                mes: chatData.mes,
-                last_mes: chatData.last_mes,
-                hasLastLine: !!lastLine,
-            };
-
-            if (lastLine) {
-                const jsonData = tryParse(lastLine);
-                if (jsonData && (jsonData.name || jsonData.character_name || jsonData.chat_metadata)) {
-                    summary.chat_items = (itemCounter - 1);
-                    summary.mes = jsonData.mes || '[The message is empty]';
-                    summary.last_mes = jsonData.send_date || new Date(Math.round(stats.mtimeMs)).toISOString();
-                } else {
-                    // The last line is unparseable or lacks known fields (e.g. a truncated write or an external edit).
-                    // Resolve a degraded preview from the stat data instead of hiding an otherwise intact chat
-                    // from the chat list, search and recents.
-                    console.warn('Found an invalid or corrupted last line in a chat file:', pathToFile);
-                    // Exclude both the metadata line and the unreadable trailing line.
-                    summary.chat_items = Math.max(itemCounter - 2, 0);
-                    summary.mes = '[The message is empty]';
-                }
-            }
-            // Otherwise the file was truncated after the stat reported a non-zero size; treat it like an empty chat
-
+            const summary = createChatSummary(pathToFile, stats, itemCounter, lastLine);
             setCachedChatInfo(pathToFile, summary);
             finish(res, applySummary(summary, hasAnyMatch));
         });

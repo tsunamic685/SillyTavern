@@ -4773,6 +4773,12 @@ h5 {
     cursor: pointer;
 }
 
+/* Skip layout and painting of rows outside the view, which keeps long chat lists responsive */
+#select_chat_div .select_chat_block_wrapper {
+    content-visibility: auto;
+    contain-intrinsic-size: auto 84px;
+}
+
 .select_chat_load_more {
     margin: 5px auto;
     width: fit-content;

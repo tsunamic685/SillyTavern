@@ -8542,6 +8542,7 @@ export function getCurrentChatDetails() {
 }
 
 const CHAT_HISTORY_LIMIT_KEY = 'ChatHistoryLimit';
+const CHAT_HISTORY_LIMIT_DEFAULT = 100;
 
 /**
  * Aborts the previous chat history request when a new one is started.
@@ -8551,10 +8552,15 @@ let chatHistoryAbortController = null;
 
 /**
  * Gets the user's preferred maximum number of chats to load in the chat history menu.
- * @returns {number} The limit, or 0 for no limit.
+ * @returns {number} The limit, or 0 for no limit. Defaults to {@link CHAT_HISTORY_LIMIT_DEFAULT}.
  */
 function getChatHistoryLimit() {
-    return getChatHistoryLimitFromValue(accountStorage.getItem(CHAT_HISTORY_LIMIT_KEY));
+    const value = accountStorage.getItem(CHAT_HISTORY_LIMIT_KEY);
+    // "All" is stored as 0, so only a missing value falls back to the default
+    if (value === null || value === undefined || value === '') {
+        return CHAT_HISTORY_LIMIT_DEFAULT;
+    }
+    return getChatHistoryLimitFromValue(value);
 }
 
 /**
