@@ -4773,6 +4773,11 @@ h5 {
     cursor: pointer;
 }
 
+.select_chat_load_more {
+    margin: 5px auto;
+    width: fit-content;
+}
+
 .select_chat_block,
 .swipe_picker_block {
     border-radius: 5px;

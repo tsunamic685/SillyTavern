@@ -1017,7 +1017,35 @@ router.post('/search', validateAvatarUrlMiddleware, async function (request, res
             return fragments.every(fragment => textArray.some(text => String(text ?? '').toLowerCase().includes(fragment)));
         };
 
+        // When a limit is requested, scan the most recently modified files first and stop early
+        // once enough results are found, so that large chat histories don't need to be read in full.
+        const limit = Number(request.body.limit);
+        const hasLimit = Number.isSafeInteger(limit) && limit > 0;
+
+        if (hasLimit) {
+            const statResults = await Promise.allSettled(chatFiles.map(file => fs.promises.stat(file)));
+            const fileTimes = new Map();
+            statResults.forEach((result, index) => {
+                if (result.status === 'fulfilled') {
+                    fileTimes.set(chatFiles[index], result.value.mtimeMs);
+                }
+            });
+            // Files that failed to stat are dropped here; getChatInfo would skip them anyway
+            chatFiles = chatFiles.filter(file => fileTimes.has(file)).sort((a, b) => fileTimes.get(b) - fileTimes.get(a));
+
+            // Always scan the currently open chat first so it is shown regardless of its modification time
+            const currentChat = typeof request.body.current_chat === 'string' ? request.body.current_chat : '';
+            const currentChatIndex = currentChat ? chatFiles.findIndex(file => path.parse(file).name === currentChat) : -1;
+            if (currentChatIndex > 0) {
+                chatFiles.unshift(...chatFiles.splice(currentChatIndex, 1));
+            }
+        }
+
         for (const chatFile of chatFiles) {
+            if (hasLimit && results.length >= limit) {
+                break;
+            }
+
             const matcher = query ? hasTextMatch : null;
             const chatInfo = await getChatInfo(chatFile, {}, false, matcher);
             const hasMatch = chatInfo.match || hasTextMatch([chatInfo.file_id ?? '']);
