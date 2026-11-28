@@ -8208,6 +8208,11 @@
     <!-- Script includes -->
     <script src="lib/polyfill.js"></script>
     <script src="lib/jquery-3.5.1.min.js"></script>
+    <script>
+        // Delegated event handlers check their selectors with jQuery's selector engine on every event, which keeps only
+        // 50 compiled selectors by default. With more delegated handlers than that, every input and click recompiled them.
+        jQuery.expr.cacheLength = 1000;
+    </script>
     <script src="lib/jquery-ui.min.js"></script>
     <script src="lib/jquery.transit.min.js"></script>
     <script src="lib/jquery-cookie-1.4.1.min.js"></script>
