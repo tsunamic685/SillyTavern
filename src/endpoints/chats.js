@@ -462,6 +462,9 @@ function isRawSearchable(fragment) {
 /** Maximum size of a chat file that is read into memory at once */
 const CHAT_READ_AT_ONCE_MAX_SIZE = 32 * 1024 * 1024;
 
+/** Size of the start of a large chat file that is searched before reading the rest */
+const CHAT_SEARCH_HEAD_SIZE = 256 * 1024;
+
 /** Maximum number of chat files read into memory at the same time, to bound memory use */
 const CHAT_READ_AT_ONCE_CONCURRENCY = 4;
 
@@ -472,10 +475,13 @@ const queuedChatFileReads = [];
 /**
  * Reads a whole chat file, limiting how many files are held in memory at once.
  * @param {string} pathToFile Path to the chat file
+ * @param {number} expectedSize Size of the file when it was checked
  * @param {AbortSignal} [signal] Abort signal
- * @returns {Promise<Buffer>}
+ * @param {(head: Buffer) => boolean} [checkHead] Called with the start of a large file before the rest is read.
+ * If it returns true, the rest isn't read and null is returned.
+ * @returns {Promise<Buffer|null>} File contents. If the file has changed in size, they are a different length than expected.
  */
-async function readChatFile(pathToFile, signal) {
+async function readChatFile(pathToFile, expectedSize, signal, checkHead) {
     if (activeChatFileReads >= CHAT_READ_AT_ONCE_CONCURRENCY) {
         // The slot is handed over by the read that finishes
         await new Promise(resolve => queuedChatFileReads.push(resolve));
@@ -484,7 +490,32 @@ async function readChatFile(pathToFile, signal) {
     }
     try {
         signal?.throwIfAborted();
-        return await fs.promises.readFile(pathToFile, { signal });
+        const handle = await fs.promises.open(pathToFile, 'r');
+        try {
+            // Reading one more byte than expected shows whether the file has grown
+            const buffer = Buffer.allocUnsafe(expectedSize + 1);
+            let length = 0;
+            const readUntil = async (/** @type {number} */ end) => {
+                while (length < end) {
+                    signal?.throwIfAborted();
+                    const { bytesRead } = await handle.read(buffer, length, end - length, length);
+                    if (bytesRead === 0) {
+                        break;
+                    }
+                    length += bytesRead;
+                }
+            };
+            if (checkHead && expectedSize > CHAT_SEARCH_HEAD_SIZE) {
+                await readUntil(CHAT_SEARCH_HEAD_SIZE);
+                if (checkHead(buffer.subarray(0, length))) {
+                    return null;
+                }
+            }
+            await readUntil(buffer.length);
+            return buffer.subarray(0, length);
+        } finally {
+            await handle.close();
+        }
     } finally {
         const next = queuedChatFileReads.shift();
         if (next) {
@@ -513,8 +544,6 @@ function decodeLinePart(bytes) {
  * @returns {{ lineCount: number, firstLine: string|undefined, lastLine: string|undefined }}
  */
 function getLineSummary(contents) {
-    const LF = 10;
-    const CR = 13;
     const lastLineEndAt = (/** @type {number} */ end) => end < 0 ? -1 : Math.max(contents.lastIndexOf(LF, end), contents.lastIndexOf(CR, end));
     // Decodes the line that ends with the line ending at the given position. Decoding the line ending too
     // makes the decoder handle an incomplete character before it like readline does.
@@ -590,39 +619,131 @@ function createChatSummary(pathToFile, stats, lineCount, lastLine) {
     return summary;
 }
 
-/** Size of the start of a chat file that is searched line by line before checking the whole file */
-const CHAT_SEARCH_PROBE_SIZE = 64 * 1024;
+const MES_KEY = Buffer.from('"mes"');
+const LF = 0x0A;
+const CR = 0x0D;
+const QUOTE = 0x22;
+const COLON = 0x3A;
+const BACKSLASH = 0x5C;
 
-/** Line endings recognized by readline with crlfDelay: Infinity */
-const LINE_ENDING_REGEX = /\r?\n|\r(?!\n)/;
-
-/** Non-ASCII characters that become ASCII when lowercased: U+0130 (İ) and U+212A (Kelvin sign) in UTF-8 */
-const LOWERCASE_TO_ASCII_SEQUENCES = [Buffer.from([0xC4, 0xB0]), Buffer.from([0xE2, 0x84, 0xAA])];
-
-/** Matches a "mes" key whose value isn't a string */
-const NON_STRING_MES_REGEX = /"mes"\s*:\s*[^"\s]/;
+/** Non-ASCII characters that become ASCII when lowercased, U+0130 (İ) and U+212A (Kelvin sign), as UTF-8 read as Latin-1 */
+const LOWERCASE_TO_ASCII_LATIN1 = ['\u00C4\u00B0', '\u00E2\u0084\u00AA'];
 
 /**
- * Checks whether the messages in raw chat file contents may contain all the given search fragments.
- * Never returns false for a file that the line-by-line search would match, as long as every fragment
- * passes {@link isRawSearchable}.
+ * Checks whether a JSON string value in raw chat file contents may contain one of the search fragments.
+ * May return true for a value that doesn't contain one, but never false for one that does.
+ * The contents must not contain \u escapes.
  * @param {Buffer} contents Raw file contents
+ * @param {number} valueStart Start of the value, after its opening quote
+ * @param {number} valueEnd Position of the value's closing quote
  * @param {string[]} fragments Lowercase search fragments
- * @returns {boolean} False if the file certainly doesn't match
+ * @param {boolean} isRawQuery Whether all fragments pass {@link isRawSearchable}
+ * @returns {boolean}
  */
-function mayContainFragments(contents, fragments) {
-    // Escaped characters and non-string messages can only be checked by parsing the lines
-    if (contents.includes('\\u') || LOWERCASE_TO_ASCII_SEQUENCES.some(seq => contents.includes(seq))) {
-        return true;
+function valueMayContain(contents, valueStart, valueEnd, fragments, isRawQuery) {
+    if (isRawQuery) {
+        // Latin-1 maps each byte to one character and lowercasing it only changes ASCII letters into ASCII,
+        // so this is an ASCII case-insensitive search over the raw bytes. Escape sequences can only cause
+        // false hits, since the fragments contain no characters that JSON escapes.
+        const rawValue = contents.toString('latin1', valueStart, valueEnd);
+        if (!LOWERCASE_TO_ASCII_LATIN1.some(sequence => rawValue.includes(sequence))) {
+            const lowerRawValue = rawValue.toLowerCase();
+            return fragments.some(fragment => lowerRawValue.includes(fragment));
+        }
     }
-    // Latin-1 maps each byte to one character, and lowercasing it only changes ASCII letters into
-    // ASCII, so this is an ASCII case-insensitive search over the raw bytes.
-    const text = contents.toString('latin1');
-    if (NON_STRING_MES_REGEX.test(text)) {
-        return true;
+
+    // The value starts and ends next to an ASCII quote, so it decodes like it does as part of its line
+    const decodedValue = decodeLinePart(contents.subarray(valueStart, valueEnd + 1)).slice(0, -1);
+    let value = decodedValue;
+    if (decodedValue.includes('\\')) {
+        try {
+            value = JSON.parse(`"${decodedValue}"`);
+        } catch {
+            // An invalid string can't be part of a valid line
+            return false;
+        }
     }
-    const lowerText = text.toLowerCase();
-    return fragments.every(fragment => lowerText.includes(fragment));
+    const lowerValue = value.toLowerCase();
+    return fragments.some(fragment => lowerValue.includes(fragment));
+}
+
+/**
+ * Searches the messages in raw chat file contents for text query fragments, giving the same result
+ * as parsing every line, but only decoding the message texts (not swipes, reasoning or other data).
+ * A line is only parsed to confirm a hit, so text in other fields can't cause a false match.
+ * A match is always confirmed by parsing, so a found match is certain. Not finding one is only certain
+ * if every message is written in a way that is found here, which is checked at the end.
+ * @param {Buffer} contents Raw file contents, or the start of them if `isPartial` is set
+ * @param {string[]} fragments Lowercase search fragments, at least one
+ * @param {boolean} [isPartial=false] Whether the contents are only the start of the file
+ * @returns {boolean|null} Whether the chat matches, or null if that can't be determined this way
+ */
+function searchChatContents(contents, fragments, isPartial = false) {
+    let remainingFragments = fragments;
+    let hasIrregularKeys = false;
+    let lastParsedLineStart = -1;
+    const isRawQuery = fragments.every(isRawSearchable);
+
+    for (let at = contents.indexOf(MES_KEY); at !== -1; at = contents.indexOf(MES_KEY, at + 1)) {
+        // Values of "mes" keys written any other way than "mes":"..." aren't searched here
+        if (contents[at + 5] !== COLON || contents[at + 6] !== QUOTE) {
+            hasIrregularKeys = true;
+            continue;
+        }
+
+        // Find the closing quote of the value: one that isn't escaped by an odd number of backslashes
+        const valueStart = at + 7;
+        let valueEnd = contents.indexOf(QUOTE, valueStart);
+        while (valueEnd !== -1) {
+            let backslashes = 0;
+            for (let i = valueEnd - 1; i >= valueStart && contents[i] === BACKSLASH; i--) {
+                backslashes++;
+            }
+            if (backslashes % 2 === 0) {
+                break;
+            }
+            valueEnd = contents.indexOf(QUOTE, valueEnd + 1);
+        }
+        // An unterminated string can't be part of a valid line
+        if (valueEnd === -1) {
+            continue;
+        }
+
+        if (!valueMayContain(contents, valueStart, valueEnd, remainingFragments, isRawQuery)) {
+            continue;
+        }
+
+        // Confirm the hit by parsing the line, which could also be nested data or an invalid line
+        const lineStart = Math.max(contents.lastIndexOf(LF, at), contents.lastIndexOf(CR, at)) + 1;
+        // The header line is never matched, and a line is only parsed once
+        if (lineStart === 0 || lineStart === lastParsedLineStart) {
+            continue;
+        }
+        lastParsedLineStart = lineStart;
+        const lineEnds = [contents.indexOf(LF, valueEnd), contents.indexOf(CR, valueEnd)].filter(i => i !== -1);
+        // The end of the line may not have been read yet
+        if (isPartial && lineEnds.length === 0) {
+            continue;
+        }
+        const line = lineEnds.length > 0
+            ? decodeLinePart(contents.subarray(lineStart, Math.min(...lineEnds) + 1)).slice(0, -1)
+            : decodeLinePart(contents.subarray(lineStart));
+        const jsonData = tryParse(line);
+        if (jsonData) {
+            const text = String(jsonData.mes || '').toLowerCase();
+            remainingFragments = remainingFragments.filter(fragment => !text.includes(fragment));
+            if (remainingFragments.length === 0) {
+                return true;
+            }
+        }
+    }
+
+    // A message could be in the rest of the file, in an irregular key, or in a value with \u escapes
+    // (which the raw search can miss, as can escaped keys)
+    if (isPartial || hasIrregularKeys || contents.includes('\\u')) {
+        return null;
+    }
+    return false;
 }
 
 /**
@@ -715,7 +836,7 @@ export async function getChatInfo(pathToFile, additionalData = {}, withMetadata 
     // Custom match functions need every line, so they use the line-by-line reader below.
     if (!cached && !matchFunction && stats.size <= CHAT_READ_AT_ONCE_MAX_SIZE) {
         try {
-            contents = await readChatFile(pathToFile, signal);
+            contents = await readChatFile(pathToFile, stats.size, signal);
         } catch (error) {
             if (error.code === 'ENOENT') {
                 return chatVanished();
@@ -782,38 +903,31 @@ export async function getChatInfo(pathToFile, additionalData = {}, withMetadata 
         }
     };
 
-    // Fast path for searches: when the summary is cached, a file that doesn't contain one of the
-    // search fragments anywhere can't match, so its lines don't need to be split and parsed.
-    const canSkipByContents = cached && needsMatch && textQuery && !needsMetadata
+    // Fast path for searches: with a summary, only the message texts need to be searched
+    const canSearchContents = cached && needsMatch && textQuery && !needsMetadata
         && textQuery.fragments.length > 0
-        && rawUnsearchable.size === 0
         && stats.size <= CHAT_READ_AT_ONCE_MAX_SIZE;
-    if (canSkipByContents) {
-        if (!contents) {
-            try {
-                contents = await readChatFile(pathToFile, signal);
-            } catch (error) {
-                if (error.code === 'ENOENT') {
-                    return chatVanished();
+    if (canSearchContents) {
+        try {
+            if (!contents) {
+                // Chats often match early, so the start of a large file is searched before the rest is read
+                contents = await readChatFile(pathToFile, stats.size, signal, head => searchChatContents(head, textQuery.fragments, true) === true);
+                if (!contents) {
+                    return applySummary(cached, true);
                 }
-                throw error;
             }
+        } catch (error) {
+            if (error.code === 'ENOENT') {
+                return chatVanished();
+            }
+            throw error;
         }
 
-        // Otherwise the file changed after the stat and the cached summary can't be trusted
+        // Otherwise the file changed after the stat and the summary can't be trusted
         if (contents.length === stats.size) {
-            // Chats often match early, so check the complete lines at the start of the file first,
-            // splitting them like readline does. The header line is never matched.
-            const probeLines = decodeLinePart(contents.subarray(0, CHAT_SEARCH_PROBE_SIZE)).split(LINE_ENDING_REGEX);
-            probeLines.pop(); // The last part may be an incomplete line
-            for (let i = 1; i < probeLines.length && !hasAnyMatch; i++) {
-                matchTextQuery(probeLines[i]);
-            }
-            if (hasAnyMatch) {
-                return applySummary(cached, true);
-            }
-            if (!mayContainFragments(contents, textQuery.fragments)) {
-                return applySummary(cached, false);
+            const isMatch = searchChatContents(contents, textQuery.fragments);
+            if (isMatch !== null) {
+                return applySummary(cached, isMatch);
             }
         }
     }
