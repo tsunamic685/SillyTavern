@@ -4784,6 +4784,12 @@ h5 {
     width: fit-content;
 }
 
+.select_chat_loading {
+    margin: 10px auto;
+    width: fit-content;
+    opacity: 0.7;
+}
+
 .select_chat_block,
 .swipe_picker_block {
     border-radius: 5px;

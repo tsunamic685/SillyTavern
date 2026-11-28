@@ -8539,6 +8539,8 @@ export function getCurrentChatDetails() {
 
 const CHAT_HISTORY_LIMIT_KEY = 'ChatHistoryLimit';
 const CHAT_HISTORY_LIMIT_DEFAULT = 100;
+// Number of chats shown first while the rest of the chat history is loading
+const CHAT_HISTORY_FIRST_BATCH = 25;
 
 /**
  * Aborts the previous chat history request when a new one is started.
@@ -8650,7 +8652,12 @@ async function displayChats(searchQuery, currentChat, displayName, avatarImg, se
     const abortController = new AbortController();
     chatHistoryAbortController = abortController;
 
-    try {
+    /**
+     * Fetches up to a number of chats, most recently modified first.
+     * @param {number} count Maximum number of chats, 0 for no limit
+     * @returns {Promise<{ chats: any[], hasMore: boolean }>} The chats, and whether there are more
+     */
+    const fetchChats = async (count) => {
         const response = await fetch('/api/chats/search', {
             method: 'POST',
             headers: getRequestHeaders(),
@@ -8660,8 +8667,8 @@ async function displayChats(searchQuery, currentChat, displayName, avatarImg, se
                 avatar_url: selected_group ? null : characters[this_chid].avatar,
                 group_id: selected_group || null,
                 // Ask for one extra chat to know whether there are more to load
-                limit: limit > 0 ? limit + 1 : undefined,
-                current_chat: limit > 0 ? currentChat : undefined,
+                limit: count > 0 ? count + 1 : undefined,
+                current_chat: count > 0 ? currentChat : undefined,
             }),
         });
 
@@ -8670,26 +8677,29 @@ async function displayChats(searchQuery, currentChat, displayName, avatarImg, se
         }
 
         /** @type {any[]} */
-        let filteredData = await response.json();
+        const chats = await response.json();
+        const hasMore = count > 0 && chats.length > count;
+        // The server returns chats in the order they were scanned (most recently modified first)
+        return { chats: hasMore ? chats.slice(0, count) : chats, hasMore };
+    };
 
-        // A newer request was started while this one was being read
-        if (abortController.signal.aborted) {
-            return;
-        }
-
-        const hasMore = limit > 0 && filteredData.length > limit;
-        if (hasMore) {
-            // The server returns chats in the order they were scanned (most recently modified first)
-            filteredData = filteredData.slice(0, limit);
-        }
-
+    /**
+     * Renders the chat list.
+     * @param {any[]} chats Chats to show
+     * @param {object} options Options
+     * @param {boolean} options.hasMore Whether to show the "Load more" button
+     * @param {boolean} options.isPartial Whether more chats of this page are still being loaded
+     * @param {boolean} options.keepScroll Keep the list's scroll position
+     * @param {string[]} options.highlightNames Chat names to highlight
+     */
+    const renderChats = (chats, { hasMore, isPartial, keepScroll, highlightNames }) => {
         const chatListElement = $('#select_chat_div');
         const scrollTop = chatListElement.scrollTop();
         chatListElement.empty();
 
-        filteredData.sort((a, b) => sortMoments(timestampToMoment(a.last_mes), timestampToMoment(b.last_mes)));
+        chats.sort((a, b) => sortMoments(timestampToMoment(a.last_mes), timestampToMoment(b.last_mes)));
 
-        for (const chat of filteredData) {
+        for (const chat of chats) {
             const isSelected = currentChat === chat.file_name;
             const template = $('#past_chat_template .select_chat_block_wrapper').clone();
             template.find('.select_chat_block').attr('file_name', chat.file_name);
@@ -8714,7 +8724,9 @@ async function displayChats(searchQuery, currentChat, displayName, avatarImg, se
             }
         }
 
-        if (hasMore && typeof onLoadMore === 'function') {
+        if (isPartial) {
+            chatListElement.append('<div class="select_chat_loading"><i class="fa-solid fa-spinner fa-spin-pulse"></i></div>');
+        } else if (hasMore && typeof onLoadMore === 'function') {
             const loadMoreButton = $('<div class="menu_button menu_button_icon select_chat_load_more"></div>');
             loadMoreButton.append('<i class="fa-solid fa-angles-down"></i>');
             loadMoreButton.append($('<span></span>').text(t`Load more chats`));
@@ -8728,6 +8740,35 @@ async function displayChats(searchQuery, currentChat, displayName, avatarImg, se
         if (keepScroll) {
             chatListElement.scrollTop(scrollTop);
         }
+    };
+
+    try {
+        // A newly opened or searched list shows the most recent chats first, and loads the rest of the page after them.
+        // Reading chats that are not cached yet takes the longest, and the first few are enough to start with.
+        const showFirstBatch = !keepScroll && (limit === 0 || limit > CHAT_HISTORY_FIRST_BATCH);
+        if (showFirstBatch) {
+            const firstBatch = await fetchChats(CHAT_HISTORY_FIRST_BATCH);
+            if (abortController.signal.aborted) {
+                return;
+            }
+            if (!firstBatch.hasMore) {
+                renderChats(firstBatch.chats, { hasMore: false, isPartial: false, keepScroll, highlightNames });
+                return;
+            }
+            const names = firstBatch.chats.map(chat => chat.file_name);
+            const highlightNow = highlightNames?.filter(name => names.includes(name)) ?? [];
+            renderChats(firstBatch.chats, { hasMore: false, isPartial: true, keepScroll, highlightNames: highlightNow });
+            // Keep the scroll position from now on, and don't flash the same chat twice
+            keepScroll = true;
+            highlightNames = highlightNames?.filter(name => !highlightNow.includes(name)) ?? [];
+        }
+
+        const page = await fetchChats(limit);
+        // A newer request was started while this one was being read
+        if (abortController.signal.aborted) {
+            return;
+        }
+        renderChats(page.chats, { hasMore: page.hasMore, isPartial: false, keepScroll, highlightNames });
     } catch (error) {
         if (error?.name === 'AbortError') {
             return;
