@@ -179,7 +179,8 @@ export class FilterHelper {
         const fuzzySearchResults = fuzzySearchWorldInfo(data, term, this.fuzzySearchCaches);
         this.cacheScores(FILTER_TYPES.WORLD_INFO_SEARCH, new Map(fuzzySearchResults.map(i => [i.item?.uid, i.score])));
 
-        const filteredData = data.filter(entity => fuzzySearchResults.find(x => x.item === entity));
+        const foundEntries = new Set(fuzzySearchResults.map(x => x.item));
+        const filteredData = data.filter(entity => foundEntries.has(entity));
         return filteredData;
     }
 
@@ -198,7 +199,8 @@ export class FilterHelper {
         const fuzzySearchResults = fuzzySearchPersonas(data, term, this.fuzzySearchCaches);
         this.cacheScores(FILTER_TYPES.PERSONA_SEARCH, new Map(fuzzySearchResults.map(i => [i.item.key, i.score])));
 
-        const filteredData = data.filter(name => fuzzySearchResults.find(x => x.item.key === name));
+        const foundPersonas = new Set(fuzzySearchResults.map(x => x.item.key));
+        const filteredData = data.filter(name => foundPersonas.has(name));
         return filteredData;
     }
 
