@@ -65,5 +65,48 @@ export function segmentTextInElement(htmlElement, htmlContent, granularity = 'wo
 export function applyStreamFadeIn(messageTextElement, htmlContent) {
     const targetElement = /** @type {HTMLElement} */ (messageTextElement.cloneNode());
     segmentTextInElement(targetElement, htmlContent);
+    restoreDetailsState(targetElement, getDetailsState(messageTextElement));
     morphdom(messageTextElement, targetElement);
+}
+
+/**
+ * Gets whether each <details> element inside an element is open, in document order.
+ * @param {HTMLElement} element Element to look in
+ * @returns {boolean[]} Open state of each <details> element
+ */
+function getDetailsState(element) {
+    return Array.from(element.querySelectorAll('details'), details => details.open);
+}
+
+/**
+ * Applies saved open states to the <details> elements inside an element, matching them by position.
+ * Elements beyond the saved states are new and keep their own state.
+ * @param {HTMLElement} element Element to look in
+ * @param {boolean[]} states Open state of each <details> element
+ */
+function restoreDetailsState(element, states) {
+    if (states.length === 0) {
+        return;
+    }
+    const detailsElements = element.querySelectorAll('details');
+    for (let i = 0; i < detailsElements.length && i < states.length; i++) {
+        detailsElements[i].open = states[i];
+    }
+}
+
+/**
+ * Replaces the content of a streaming message element. Every update re-renders the whole message,
+ * so <details> blocks keep the open or closed state they had before the update, instead of closing again.
+ * @param {HTMLElement} element Message text element
+ * @param {string} htmlContent New HTML content
+ * @param {boolean} fadeIn Whether to apply the stream fade-in effect
+ */
+export function updateStreamingContent(element, htmlContent, fadeIn) {
+    if (fadeIn) {
+        applyStreamFadeIn(element, htmlContent);
+        return;
+    }
+    const states = getDetailsState(element);
+    element.innerHTML = htmlContent;
+    restoreDetailsState(element, states);
 }

@@ -277,7 +277,7 @@ import { clearItemizedPrompts, deleteItemizedPromptForMessage, deleteItemizedPro
 import { getSystemMessageByType, initSystemMessages, SAFETY_CHAT, sendSystemMessage, system_message_types, system_messages } from './scripts/system-messages.js';
 import { event_types, eventSource } from './scripts/events.js';
 import { initAccessibility } from './scripts/a11y.js';
-import { applyStreamFadeIn } from './scripts/util/stream-fadein.js';
+import { updateStreamingContent } from './scripts/util/stream-fadein.js';
 import { initDomHandlers } from './scripts/dom-handlers.js';
 import { SimpleMutex } from './scripts/util/SimpleMutex.js';
 import { AudioPlayer } from './scripts/audio-player.js';
@@ -3722,11 +3722,7 @@ class StreamingProcessor {
                 false,
             );
             if (this.messageTextDom instanceof HTMLElement) {
-                if (power_user.stream_fade_in) {
-                    applyStreamFadeIn(this.messageTextDom, formattedText);
-                } else {
-                    this.messageTextDom.innerHTML = formattedText;
-                }
+                updateStreamingContent(this.messageTextDom, formattedText, power_user.stream_fade_in);
             }
 
             const timePassed = formatGenerationTimer(this.timeStarted, currentTime, currentTokenCount, this.reasoningHandler.getDuration(), this.timeToFirstToken);
@@ -8541,6 +8537,30 @@ export function getCurrentChatDetails() {
     return { sessionName: currentChat, group: group, characterName: displayName, avatarImgURL: avatarImg };
 }
 
+const CHAT_HISTORY_LIMIT_KEY = 'ChatHistoryLimit';
+const CHAT_HISTORY_LIMIT_DEFAULT = 100;
+// Number of chats shown first while the rest of the chat history is loading
+const CHAT_HISTORY_FIRST_BATCH = 25;
+
+/**
+ * Aborts the previous chat history request when a new one is started.
+ * @type {AbortController|null}
+ */
+let chatHistoryAbortController = null;
+
+/**
+ * Gets the user's preferred maximum number of chats to load in the chat history menu.
+ * @returns {number} The limit, or 0 for no limit. Defaults to {@link CHAT_HISTORY_LIMIT_DEFAULT}.
+ */
+function getChatHistoryLimit() {
+    const value = accountStorage.getItem(CHAT_HISTORY_LIMIT_KEY);
+    // "All" is stored as 0, so only a missing value falls back to the default
+    if (value === null || value === undefined || value === '') {
+        return CHAT_HISTORY_LIMIT_DEFAULT;
+    }
+    return getChatHistoryLimitFromValue(value);
+}
+
 /**
  * Displays the past chats for a character or a group based on the selected context.
  * The function first fetches the chats, processes them, and then displays them in
@@ -8557,10 +8577,36 @@ export async function displayPastChats(hightlightNames = []) {
     const displayName = chatDetails.characterName;
     const avatarImg = chatDetails.avatarImgURL;
 
-    await displayChats('', currentChat, displayName, avatarImg, selected_group, hightlightNames);
+    // Page size chosen by the user, and the number of chats to load right now ("Load more" raises it)
+    let pageSize = getChatHistoryLimit();
+    let limit = pageSize;
+
+    /**
+     * @param {string} searchQuery Search query
+     * @param {string[]} highlightNames Chat names to highlight
+     * @param {boolean} [keepScroll=false] Keep the list's scroll position
+     */
+    const render = (searchQuery, highlightNames, keepScroll = false) => displayChats(searchQuery, currentChat, displayName, avatarImg, selected_group, highlightNames, {
+        limit,
+        keepScroll,
+        onLoadMore: () => {
+            limit += pageSize;
+            return render(searchQuery, [], true);
+        },
+    });
+
+    $('#select_chat_limit').val(String(pageSize)).off('change').on('change', function () {
+        pageSize = getChatHistoryLimitFromValue($(this).val());
+        limit = pageSize;
+        accountStorage.setItem(CHAT_HISTORY_LIMIT_KEY, String(pageSize));
+        render(String($('#select_chat_search').val() ?? ''), []);
+    });
+
+    await render('', hightlightNames);
 
     const debouncedDisplay = debounce((searchQuery) => {
-        displayChats(searchQuery, currentChat, displayName, avatarImg, selected_group, []);
+        limit = pageSize;
+        render(searchQuery, []);
     });
 
     // Define the search input listener
@@ -8578,15 +8624,51 @@ export async function displayPastChats(hightlightNames = []) {
     addChatBackupsBrowser();
 }
 
-async function displayChats(searchQuery, currentChat, displayName, avatarImg, selected_group, highlightNames) {
-    try {
+/**
+ * Parses a chat history limit value.
+ * @param {any} value Value to parse
+ * @returns {number} The limit, or 0 for no limit.
+ */
+function getChatHistoryLimitFromValue(value) {
+    const limit = Number(value);
+    return Number.isSafeInteger(limit) && limit > 0 ? limit : 0;
+}
+
+/**
+ * Fetches and renders the chat history list.
+ * @param {string} searchQuery Search query
+ * @param {string} currentChat Name of the currently open chat
+ * @param {string} displayName Character or group name
+ * @param {string} avatarImg Avatar image URL
+ * @param {string} selected_group Selected group ID, if any
+ * @param {string[]} highlightNames Chat names to highlight
+ * @param {object} [options] Options
+ * @param {number} [options.limit=0] Maximum number of chats to show, 0 for no limit
+ * @param {boolean} [options.keepScroll=false] Keep the list's scroll position
+ * @param {() => Promise<void>} [options.onLoadMore] Called when "Load more" is clicked
+ */
+async function displayChats(searchQuery, currentChat, displayName, avatarImg, selected_group, highlightNames, { limit = 0, keepScroll = false, onLoadMore = null } = {}) {
+    chatHistoryAbortController?.abort();
+    const abortController = new AbortController();
+    chatHistoryAbortController = abortController;
+
+    /**
+     * Fetches up to a number of chats, most recently modified first.
+     * @param {number} count Maximum number of chats, 0 for no limit
+     * @returns {Promise<{ chats: any[], hasMore: boolean }>} The chats, and whether there are more
+     */
+    const fetchChats = async (count) => {
         const response = await fetch('/api/chats/search', {
             method: 'POST',
             headers: getRequestHeaders(),
+            signal: abortController.signal,
             body: JSON.stringify({
                 query: searchQuery,
                 avatar_url: selected_group ? null : characters[this_chid].avatar,
                 group_id: selected_group || null,
+                // Ask for one extra chat to know whether there are more to load
+                limit: count > 0 ? count + 1 : undefined,
+                current_chat: count > 0 ? currentChat : undefined,
             }),
         });
 
@@ -8594,12 +8676,30 @@ async function displayChats(searchQuery, currentChat, displayName, avatarImg, se
             throw new Error('Search failed');
         }
 
-        const filteredData = await response.json();
-        $('#select_chat_div').empty();
+        /** @type {any[]} */
+        const chats = await response.json();
+        const hasMore = count > 0 && chats.length > count;
+        // The server returns chats in the order they were scanned (most recently modified first)
+        return { chats: hasMore ? chats.slice(0, count) : chats, hasMore };
+    };
 
-        filteredData.sort((a, b) => sortMoments(timestampToMoment(a.last_mes), timestampToMoment(b.last_mes)));
+    /**
+     * Renders the chat list.
+     * @param {any[]} chats Chats to show
+     * @param {object} options Options
+     * @param {boolean} options.hasMore Whether to show the "Load more" button
+     * @param {boolean} options.isPartial Whether more chats of this page are still being loaded
+     * @param {boolean} options.keepScroll Keep the list's scroll position
+     * @param {string[]} options.highlightNames Chat names to highlight
+     */
+    const renderChats = (chats, { hasMore, isPartial, keepScroll, highlightNames }) => {
+        const chatListElement = $('#select_chat_div');
+        const scrollTop = chatListElement.scrollTop();
+        chatListElement.empty();
 
-        for (const chat of filteredData) {
+        chats.sort((a, b) => sortMoments(timestampToMoment(a.last_mes), timestampToMoment(b.last_mes)));
+
+        for (const chat of chats) {
             const isSelected = currentChat === chat.file_name;
             const template = $('#past_chat_template .select_chat_block_wrapper').clone();
             template.find('.select_chat_block').attr('file_name', chat.file_name);
@@ -8615,17 +8715,70 @@ async function displayChats(searchQuery, currentChat, displayName, avatarImg, se
                 template.find('.select_chat_block').attr('highlight', String(true));
             }
 
-            $('#select_chat_div').append(template);
+            chatListElement.append(template);
 
             if (Array.isArray(highlightNames) && highlightNames.includes(chat.file_name)) {
                 const templateOffset = template.offset().top - template.parent().offset().top;
-                $('#select_chat_div').scrollTop(templateOffset);
+                chatListElement.scrollTop(templateOffset);
                 flashHighlight(template, debounce_timeout.extended);
             }
         }
+
+        if (isPartial) {
+            chatListElement.append('<div class="select_chat_loading"><i class="fa-solid fa-spinner fa-spin-pulse"></i></div>');
+        } else if (hasMore && typeof onLoadMore === 'function') {
+            const loadMoreButton = $('<div class="menu_button menu_button_icon select_chat_load_more"></div>');
+            loadMoreButton.append('<i class="fa-solid fa-angles-down"></i>');
+            loadMoreButton.append($('<span></span>').text(t`Load more chats`));
+            loadMoreButton.on('click', async () => {
+                loadMoreButton.addClass('disabled');
+                await onLoadMore();
+            });
+            chatListElement.append(loadMoreButton);
+        }
+
+        if (keepScroll) {
+            chatListElement.scrollTop(scrollTop);
+        }
+    };
+
+    try {
+        // A newly opened or searched list shows the most recent chats first, and loads the rest of the page after them.
+        // Reading chats that are not cached yet takes the longest, and the first few are enough to start with.
+        const showFirstBatch = !keepScroll && (limit === 0 || limit > CHAT_HISTORY_FIRST_BATCH);
+        if (showFirstBatch) {
+            const firstBatch = await fetchChats(CHAT_HISTORY_FIRST_BATCH);
+            if (abortController.signal.aborted) {
+                return;
+            }
+            if (!firstBatch.hasMore) {
+                renderChats(firstBatch.chats, { hasMore: false, isPartial: false, keepScroll, highlightNames });
+                return;
+            }
+            const names = firstBatch.chats.map(chat => chat.file_name);
+            const highlightNow = highlightNames?.filter(name => names.includes(name)) ?? [];
+            renderChats(firstBatch.chats, { hasMore: false, isPartial: true, keepScroll, highlightNames: highlightNow });
+            // Keep the scroll position from now on, and don't flash the same chat twice
+            keepScroll = true;
+            highlightNames = highlightNames?.filter(name => !highlightNow.includes(name)) ?? [];
+        }
+
+        const page = await fetchChats(limit);
+        // A newer request was started while this one was being read
+        if (abortController.signal.aborted) {
+            return;
+        }
+        renderChats(page.chats, { hasMore: page.hasMore, isPartial: false, keepScroll, highlightNames });
     } catch (error) {
+        if (error?.name === 'AbortError') {
+            return;
+        }
         console.error('Error loading chats:', error);
         toastr.error('Could not load chat data. Try reloading the page.');
+    } finally {
+        if (chatHistoryAbortController === abortController) {
+            chatHistoryAbortController = null;
+        }
     }
 }
 

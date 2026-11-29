@@ -225,6 +225,15 @@ backups:
     checkIntegrity: true
     # Maximum number of chat backups to keep per user (starting from the most recent). Set to -1 to keep all backups.
     maxTotalBackups: -1
+    # Maximum total size of all chat backups per user, such as '5gb' (starting from the most recent). Set to 0 for no limit.
+    maxTotalSize: 0
+    # Compress new chat backups with gzip, which usually makes them several times smaller.
+    # Backups that are identical to the chat's previous backup are never saved again.
+    compress: true
+    # Space out older backups over time instead of keeping only the most recent ones: the 10 most recent backups
+    # of a chat, then the newest one of each hour for a day, of each day for a month, and of each week before that.
+    # The number of backups per chat is still limited by backups.common.numberOfBackups.
+    spaceOutOldBackups: false
     # Interval in milliseconds to throttle chat backups per user
     throttleInterval: 10000
 
@@ -249,6 +258,9 @@ performance:
   lazyLoadCharacters: false
   # The maximum amount of memory that parsed character cards can use. Set to 0 to disable memory caching.
   memoryCacheCapacity: '100mb'
+  # The maximum amount of memory that the chat search index can use. It holds the text of chat messages,
+  # so searching chats doesn't need to read the chat files again. Set to 0 to disable the index.
+  chatSearchIndexCapacity: '100mb'
   # Enables disk caching for character cards. Improves performances with large card libraries.
   useDiskCache: true
   # Configures gzip compression for client requests with large payloads (e.g. settings or chat saves).

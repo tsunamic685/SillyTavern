@@ -4773,6 +4773,23 @@ h5 {
     cursor: pointer;
 }
 
+/* Skip layout and painting of rows outside the view, which keeps long chat lists responsive */
+#select_chat_div .select_chat_block_wrapper {
+    content-visibility: auto;
+    contain-intrinsic-size: auto 84px;
+}
+
+.select_chat_load_more {
+    margin: 5px auto;
+    width: fit-content;
+}
+
+.select_chat_loading {
+    margin: 10px auto;
+    width: fit-content;
+    opacity: 0.7;
+}
+
 .select_chat_block,
 .swipe_picker_block {
     border-radius: 5px;
@@ -5595,6 +5612,47 @@ body:has(#character_popup.open) #top-settings-holder:has(.drawer-content.openDra
 
     @starting-style {
         height: 0;
+    }
+}
+
+/*
+ * Browsers without calc-size() (such as Firefox) can't animate the height to auto: the drawer opens
+ * without an animation, and when closing it is held open for half of the transition and then snaps shut.
+ * Reveal and hide the drawer with a clip instead, which is relative to the drawer's own size.
+ */
+@supports not (height: calc-size(auto, size)) {
+    #top-settings-holder .drawer-content:is(.openDrawer, .closedDrawer):not(.fillLeft, .fillRight) {
+        /* Keep the size while closing, so that the closing animation is visible */
+        height: auto;
+        transition-property: display;
+    }
+
+    #top-settings-holder .drawer-content.openDrawer:not(.fillLeft, .fillRight) {
+        animation: drawer-reveal var(--animation-duration-2x) ease-in-out;
+    }
+
+    #top-settings-holder .drawer-content.closedDrawer:not(.fillLeft, .fillRight) {
+        animation: drawer-conceal var(--animation-duration-2x) ease-in-out forwards;
+    }
+
+    @keyframes drawer-reveal {
+        from {
+            clip-path: inset(0 0 100% 0);
+        }
+
+        to {
+            clip-path: inset(0);
+        }
+    }
+
+    @keyframes drawer-conceal {
+        from {
+            clip-path: inset(0);
+        }
+
+        to {
+            clip-path: inset(0 0 100% 0);
+        }
     }
 }
 
