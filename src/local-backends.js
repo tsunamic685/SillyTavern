@@ -39,12 +39,13 @@ export function getLocalBackendParams(backend, params) {
  * @param {string} baseUrl Server URL
  * @param {string} text Text to tokenize
  * @param {Record<string, string>} headers Request headers
+ * @param {string} [model] Model, for servers with multiple models
  * @returns {Promise<number[]>} Token IDs
  */
-export async function tokenizeWithLocalBackend(backend, baseUrl, text, headers) {
+export async function tokenizeWithLocalBackend(backend, baseUrl, text, headers, model = '') {
     const url = trimV1(String(baseUrl).trim());
     const requests = {
-        llamacpp: { url: `${url}/tokenize`, body: { content: text, add_special: false } },
+        llamacpp: { url: `${url}/tokenize`, body: { model: model || undefined, content: text, add_special: false } },
         // Otherwise the count includes the BOS token
         koboldcpp: { url: `${url}/api/extra/tokencount`, body: { prompt: text, special: false } },
     };
@@ -74,6 +75,47 @@ export async function tokenizeWithLocalBackend(backend, baseUrl, text, headers) 
     }
 
     return ids;
+}
+
+/**
+ * @typedef {object} LocalBackendCapabilities
+ * @property {boolean} image Whether images are supported
+ * @property {boolean} audio Whether audio is supported
+ */
+
+/**
+ * Gets the types of media that the current model of a local backend supports.
+ * @param {string} backend Backend
+ * @param {string} baseUrl Server URL
+ * @param {Record<string, string>} headers Request headers
+ * @param {string} [model] Model, for servers with multiple models
+ * @returns {Promise<LocalBackendCapabilities|null>} Capabilities. Null if the backend doesn't report them.
+ */
+export async function getLocalBackendCapabilities(backend, baseUrl, headers, model = '') {
+    const url = trimV1(String(baseUrl).trim());
+    const modelQuery = model ? `?model=${encodeURIComponent(model)}&autoload=false` : '';
+    const requests = {
+        llamacpp: { url: `${url}/props${modelQuery}`, get: (data) => data?.modalities },
+        koboldcpp: { url: `${url}/api/extra/version`, get: (data) => data },
+    };
+
+    if (!Object.hasOwn(requests, String(backend))) {
+        throw new Error('Unknown local backend');
+    }
+
+    const request = requests[backend];
+    const response = await fetch(request.url, { headers, signal: AbortSignal.timeout(3000) });
+
+    if (!response.ok) {
+        throw new Error(`Local backend returned an error: ${response.status} ${response.statusText}`);
+    }
+
+    const capabilities = request.get(await response.json());
+    if (typeof capabilities?.vision !== 'boolean') {
+        return null;
+    }
+
+    return { image: capabilities.vision, audio: Boolean(capabilities.audio) };
 }
 
 /**

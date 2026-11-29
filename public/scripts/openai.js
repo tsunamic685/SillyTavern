@@ -69,7 +69,7 @@ import {
     uuidv4,
 } from './utils.js';
 import { countTokensOpenAIAsync, getTokenizerModel } from './tokenizers.js';
-import { addLocalBackendParams, calculateLocalLogitBias, getLocalTokenizerName, initLocalBackends, isLocalTokenizerAvailable, updateLocalBackendControls } from './local-backends.js';
+import { addLocalBackendParams, calculateLocalLogitBias, getLocalTokenizerName, initLocalBackends, isLocalMediaSupported, isLocalTokenizerAvailable, refreshLocalCapabilities, updateLocalBackendControls } from './local-backends.js';
 import { isMobile } from './RossAscends-mods.js';
 import { saveLogprobsForActiveMessage } from './logprobs.js';
 import { SlashCommandParser } from './slash-commands/SlashCommandParser.js';
@@ -1576,6 +1576,9 @@ export async function prepareOpenAIMessages({
 }, dryRun) {
     // Without a character selected, there is no way to accurately calculate tokens
     if (!promptManager.activeCharacter && dryRun) return [null, false];
+
+    // The server may have been restarted with another model
+    if (!dryRun) await refreshLocalCapabilities();
 
     const chatCompletion = new ChatCompletion();
     if (power_user.console_log_prompts) chatCompletion.enableLogging();
@@ -6397,7 +6400,7 @@ export function isImageInliningSupported() {
         case chat_completion_sources.OPENROUTER:
             return (Array.isArray(model_list) && model_list.find(m => m.id === oai_settings.openrouter_model)?.architecture?.input_modalities?.includes('image'));
         case chat_completion_sources.CUSTOM:
-            return true;
+            return isLocalMediaSupported('image');
         case chat_completion_sources.MISTRALAI:
             return (Array.isArray(model_list) && model_list.find(m => m.id === oai_settings.mistralai_model)?.capabilities?.vision);
         case chat_completion_sources.COHERE:
@@ -6512,7 +6515,7 @@ export function isAudioInliningSupported() {
         case chat_completion_sources.OPENROUTER:
             return (Array.isArray(model_list) && model_list.find(m => m.id === oai_settings.openrouter_model)?.architecture?.input_modalities?.includes('audio'));
         case chat_completion_sources.CUSTOM:
-            return true;
+            return isLocalMediaSupported('audio');
         default:
             return false;
     }
@@ -6815,7 +6818,10 @@ function updateVertexAIServiceAccountStatus(isValid = false, message = '') {
     }
 }
 
-function updateFeatureSupportFlags() {
+/**
+ * Updates the icons that show which features the current model supports.
+ */
+export function updateFeatureSupportFlags() {
     const featureFlags = {
         openai_function_calling_supported: ToolManager.isToolCallingSupported(),
         openai_image_inlining_supported: isImageInliningSupported(),
@@ -7113,6 +7119,7 @@ export function initOpenAI() {
     $('#openai_media_inlining').on('input', function () {
         oai_settings.media_inlining = !!$(this).prop('checked');
         updateFeatureSupportFlags();
+        refreshLocalCapabilities();
         saveSettingsDebounced();
     });
 

@@ -68,7 +68,7 @@ import {
 } from '../tokenizers.js';
 import { getVertexAIAuth, getProjectIdFromServiceAccount } from '../google.js';
 import { getCookieSecret } from '../../users.js';
-import { getLocalBackendParams, removeLocalBackendPrefill, tokenizeWithLocalBackend } from '../../local-backends.js';
+import { getLocalBackendCapabilities, getLocalBackendParams, removeLocalBackendPrefill, tokenizeWithLocalBackend } from '../../local-backends.js';
 import { fetchGoogleModels, GoogleModelsHttpError } from './google-models.js';
 
 const API_OPENAI = 'https://api.openai.com/v1';
@@ -2741,13 +2741,32 @@ router.post('/generate', async function (request, response) {
     }
 });
 
+/**
+ * Gets the headers for requests to a local backend.
+ * @param {express.Request} request Request
+ * @returns {Record<string, string>} Headers
+ */
+function getLocalBackendHeaders(request) {
+    const apiKey = readSecret(request.user.directories, SECRET_KEYS.CUSTOM, request.body.secret_id);
+    const headers = apiKey ? { 'Authorization': 'Bearer ' + apiKey } : {};
+    mergeObjectWithYaml(headers, request.body.custom_include_headers);
+    return headers;
+}
+
+router.post('/custom/capabilities', async function (request, response) {
+    try {
+        const { backend, custom_url, model } = request.body;
+        return response.send({ capabilities: await getLocalBackendCapabilities(backend, custom_url, getLocalBackendHeaders(request), model) });
+    } catch (error) {
+        console.warn('Could not get the capabilities of the local backend:', error.message);
+        return response.sendStatus(502);
+    }
+});
+
 router.post('/custom/tokenize', async function (request, response) {
     try {
-        const { text, backend, custom_url, custom_include_headers } = request.body;
-        const apiKey = readSecret(request.user.directories, SECRET_KEYS.CUSTOM, request.body.secret_id);
-        const headers = apiKey ? { 'Authorization': 'Bearer ' + apiKey } : {};
-        mergeObjectWithYaml(headers, custom_include_headers);
-        const ids = await tokenizeWithLocalBackend(backend, custom_url, String(text ?? ''), headers);
+        const { text, backend, custom_url, model } = request.body;
+        const ids = await tokenizeWithLocalBackend(backend, custom_url, String(text ?? ''), getLocalBackendHeaders(request), model);
         return response.send({ ids, count: ids.length });
     } catch (error) {
         console.warn('Local backend could not tokenize a text:', error.message);

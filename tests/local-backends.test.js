@@ -1,6 +1,7 @@
-import { describe, expect, test } from '@jest/globals';
+import http from 'node:http';
+import { afterAll, beforeAll, describe, expect, test } from '@jest/globals';
 import { createLocalBackendParams, getLocalBackendParamNames, isLocalBackend, LOCAL_SAMPLERS, normalizeBackendUrl, normalizeLocalSamplers } from '../public/scripts/local-backends-params.js';
-import { getLocalBackendParams, LOCAL_BACKEND_PARAMS, removeLocalBackendPrefill } from '../src/local-backends.js';
+import { getLocalBackendCapabilities, getLocalBackendParams, LOCAL_BACKEND_PARAMS, removeLocalBackendPrefill, tokenizeWithLocalBackend } from '../src/local-backends.js';
 
 describe('local backend parameters', () => {
     test.each(['llamacpp', 'koboldcpp'])('the server allows exactly the parameters the client creates (%s)', (backend) => {
@@ -93,5 +94,62 @@ describe('local backend prefill', () => {
         expect(remove(undefined, prefill, reply('It is blue'))).toBe('It is blue');
         expect(() => removeLocalBackendPrefill('llamacpp', undefined, {})).not.toThrow();
         expect(() => removeLocalBackendPrefill('llamacpp', prefill, { error: {} })).not.toThrow();
+    });
+});
+
+describe('local backend requests', () => {
+    /** @type {http.Server} */
+    let server;
+    let url = '';
+    let reply = { status: 200, body: {} };
+    let received = {};
+
+    beforeAll(async () => {
+        server = http.createServer((request, response) => {
+            let body = '';
+            request.on('data', (chunk) => { body += chunk; });
+            request.on('end', () => {
+                received = { url: request.url, body: body ? JSON.parse(body) : null, authorization: request.headers.authorization };
+                response.writeHead(reply.status, { 'Content-Type': 'application/json' });
+                response.end(JSON.stringify(reply.body));
+            });
+        });
+        await new Promise(resolve => server.listen(0, '127.0.0.1', () => resolve()));
+        url = `http://127.0.0.1:${/** @type {import('node:net').AddressInfo} */ (server.address()).port}/v1`;
+    });
+
+    afterAll(() => new Promise(resolve => server.close(() => resolve())));
+
+    test('capabilities', async () => {
+        reply = { status: 200, body: { modalities: { vision: true, audio: false } } };
+        expect(await getLocalBackendCapabilities('llamacpp', url, { 'Authorization': 'Bearer x' }, 'a/b')).toEqual({ image: true, audio: false });
+        expect(received).toMatchObject({ url: '/props?model=a%2Fb&autoload=false', authorization: 'Bearer x' });
+
+        reply = { status: 200, body: { vision: false, audio: true } };
+        expect(await getLocalBackendCapabilities('koboldcpp', url, {})).toEqual({ image: false, audio: true });
+        expect(received.url).toBe('/api/extra/version');
+    });
+
+    test('capabilities of old or failing servers are unknown', async () => {
+        reply = { status: 200, body: {} };
+        expect(await getLocalBackendCapabilities('llamacpp', url, {})).toBeNull();
+        expect(await getLocalBackendCapabilities('koboldcpp', url, {})).toBeNull();
+        reply = { status: 500, body: {} };
+        await expect(getLocalBackendCapabilities('llamacpp', url, {})).rejects.toThrow();
+        await expect(getLocalBackendCapabilities('generic', url, {})).rejects.toThrow();
+    });
+
+    test('tokens', async () => {
+        reply = { status: 200, body: { tokens: [1, 2] } };
+        expect(await tokenizeWithLocalBackend('llamacpp', url, 'a', {}, 'm')).toEqual([1, 2]);
+        expect(received).toMatchObject({ url: '/tokenize', body: { model: 'm', content: 'a', add_special: false } });
+
+        reply = { status: 200, body: { value: 2, ids: [3, 4] } };
+        expect(await tokenizeWithLocalBackend('koboldcpp', url, 'a', {})).toEqual([3, 4]);
+        expect(received).toMatchObject({ url: '/api/extra/tokencount', body: { prompt: 'a', special: false } });
+
+        reply = { status: 200, body: { tokens: ['x'] } };
+        await expect(tokenizeWithLocalBackend('llamacpp', url, 'a', {})).rejects.toThrow();
+        await expect(tokenizeWithLocalBackend('constructor', url, 'a', {})).rejects.toThrow();
     });
 });
