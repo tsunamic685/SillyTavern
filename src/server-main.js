@@ -72,6 +72,7 @@ import { checkForNewContent } from './endpoints/content-manager.js';
 import { init as settingsInit } from './endpoints/settings.js';
 import { redirectDeprecatedEndpoints, ServerStartup, setupPrivateEndpoints } from './server-startup.js';
 import { diskCache } from './endpoints/characters.js';
+import { scheduleChatBackupMerging } from './chat-backups.js';
 import { migrateFlatSecrets } from './endpoints/secrets.js';
 import { migrateGroupChatsMetadataFormat } from './endpoints/groups.js';
 
@@ -305,6 +306,7 @@ async function preSetupTasks() {
     migrateFlatSecrets(directories);
     cleanUploads();
     migrateAccessLog();
+    scheduleChatBackupMerging(directories.map(x => x.backups));
 
     await settingsInit();
     await statsInit();
