@@ -67,6 +67,12 @@ import { ActionLoaderHandle, loader } from '/scripts/action-loader.js';
 export { MODULE_NAME };
 
 const MODULE_NAME = 'sd';
+/** How long to wait for the first load of the setting options before continuing without them, in milliseconds */
+const SETTING_OPTIONS_TIMEOUT = 5000;
+/** @type {Promise<void>?} The first load of the setting options */
+let settingOptionsPromise = null;
+/** Whether the first load of the setting options finished or took too long */
+let settingOptionsLoaded = false;
 // This is a 1x1 transparent PNG
 const PNG_PIXEL = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=';
 
@@ -576,7 +582,9 @@ async function loadSettings() {
     addPromptTemplates();
     registerFunctionTool();
 
-    await loadSettingOptions();
+    // The image generation service may be slow or unavailable, so don't make the app startup wait for it.
+    // Not returned, as the event emitter waits for promises returned by listeners.
+    eventSource.once(event_types.APP_READY, () => void waitForSettingOptions());
 }
 
 /**
@@ -605,7 +613,29 @@ function getClosestKnownResolution() {
     return resolutionId;
 }
 
+/**
+ * Waits until the setting options are loaded for the first time, or until the loading takes too long.
+ * Starts loading them if needed. Use before relying on the options of the models, samplers and other lists.
+ * @returns {Promise<void>}
+ */
+async function waitForSettingOptions() {
+    settingOptionsPromise ??= Promise.race([
+        fetchSettingOptions().catch(error => console.error('Could not load image generation options', error)),
+        delay(SETTING_OPTIONS_TIMEOUT),
+    ]).then(() => {
+        settingOptionsLoaded = true;
+    });
+
+    await settingOptionsPromise;
+}
+
 async function loadSettingOptions() {
+    // Loading the options twice at the same time would duplicate them
+    await waitForSettingOptions();
+    return await fetchSettingOptions();
+}
+
+async function fetchSettingOptions() {
     return Promise.all([
         loadSamplers(),
         loadModels(),
@@ -1133,6 +1163,10 @@ function onSwapDimensionsClick() {
 }
 
 async function onSourceChange() {
+    if (!settingOptionsLoaded) {
+        await waitForSettingOptions();
+    }
+
     extension_settings.sd.source = $('#sd_source').find(':selected').val();
     extension_settings.sd.model = null;
     extension_settings.sd.sampler = null;
@@ -1333,6 +1367,7 @@ function onStabilityStylePresetChange() {
 }
 
 async function changeComfyWorkflow(_, name) {
+    await waitForSettingOptions();
     name = name.replace(/(\.json)?$/i, '.json');
     if ($(`#sd_comfy_workflow > [value="${name}"]`).length > 0) {
         extension_settings.sd.comfy_workflow = name;
@@ -2998,6 +3033,7 @@ async function generatePicture(initiator, args, trigger, message, callback) {
         return;
     }
 
+    await waitForSettingOptions();
     ensureSelectionExists('sampler', '#sd_sampler');
     ensureSelectionExists('model', '#sd_model');
 
@@ -4876,6 +4912,7 @@ async function onComfyNewWorkflowClick() {
         toastr.error(`Failed to save workflow.\n\n${text}`);
     }
     saveSettingsDebounced();
+    await waitForSettingOptions();
     await loadComfyWorkflows();
     await delay(200);
     await onComfyOpenWorkflowEditorClick();
@@ -4897,6 +4934,7 @@ async function onComfyDeleteWorkflowClick() {
         const text = await response.text();
         toastr.error(`Failed to save workflow.\n\n${text}`);
     }
+    await waitForSettingOptions();
     await loadComfyWorkflows();
     onComfyWorkflowChange();
 }
@@ -4950,6 +4988,7 @@ async function onComfyRenameWorkflowClick() {
 
     extension_settings.sd.comfy_workflow = newName;
     saveSettingsDebounced();
+    await waitForSettingOptions();
     await loadComfyWorkflows();
 }
 
@@ -5310,6 +5349,7 @@ async function generateMediaSwipe(mediaAttachment, message, onStart, onComplete,
         });
 
         onStart();
+        await waitForSettingOptions();
         result.url = await sendGenerationRequest(generationType, prompt, refineArgs.negative, characterName, callback, initiators.swipe, abortController.signal);
         result.generation_type = generationType;
         result.title = prompt;
@@ -5493,6 +5533,7 @@ export async function init() {
         name: 'imagine',
         returns: 'URL of the generated image, or an empty string if the generation failed',
         callback: async (args, trigger) => {
+            await waitForSettingOptions();
             const currentSettings = applyCommandArguments(args);
 
             try {
@@ -5894,6 +5935,7 @@ export async function init() {
         saveSettingsDebounced();
     });
     $('#sd_models_refresh').on('click', async () => {
+        await waitForSettingOptions();
         await loadModels();
     });
     $('#sd_electronhub_quality').on('change', function () {
