@@ -1,4 +1,5 @@
 import {
+    cancelChatHistoryLoading,
     characters,
     saveChat,
     system_message_types,
@@ -701,6 +702,8 @@ export function initBookmarks() {
         if (!fileName) {
             return;
         }
+
+        cancelChatHistoryLoading();
 
         const loaderHandle = loader.show({
             slug: 'chat-load',
