@@ -68,6 +68,7 @@ import {
 } from '../tokenizers.js';
 import { getVertexAIAuth, getProjectIdFromServiceAccount } from '../google.js';
 import { getCookieSecret } from '../../users.js';
+import { getLocalBackendCapabilities, getLocalBackendParams, removeLocalBackendPrefill, tokenizeWithLocalBackend } from '../../local-backends.js';
 import { fetchGoogleModels, GoogleModelsHttpError } from './google-models.js';
 
 const API_OPENAI = 'https://api.openai.com/v1';
@@ -2410,6 +2411,7 @@ router.post('/generate', async function (request, response) {
                 bodyParams.logprobs = true;
             }
 
+            Object.assign(bodyParams, getLocalBackendParams(request.body.custom_backend, request.body.custom_backend_params));
             mergeObjectWithYaml(bodyParams, request.body.custom_include_body);
             mergeObjectWithYaml(headers, request.body.custom_include_headers);
             embedOpenRouterMedia(request.body.messages, { audio: true, video: false });
@@ -2705,6 +2707,9 @@ router.post('/generate', async function (request, response) {
             /** @type {any} */
             const json = await fetchResponse.json();
             console.debug('Chat Completion response:', json);
+            if (request.body.chat_completion_source === CHAT_COMPLETION_SOURCES.CUSTOM) {
+                removeLocalBackendPrefill(request.body.custom_backend, request.body.messages, json);
+            }
             return response.send(json);
         } else {
             const responseText = await fetchResponse.text();
@@ -2733,6 +2738,39 @@ router.post('/generate', async function (request, response) {
         } else {
             response.end();
         }
+    }
+});
+
+/**
+ * Gets the headers for requests to a local backend.
+ * @param {express.Request} request Request
+ * @returns {Record<string, string>} Headers
+ */
+function getLocalBackendHeaders(request) {
+    const apiKey = readSecret(request.user.directories, SECRET_KEYS.CUSTOM, request.body.secret_id);
+    const headers = apiKey ? { 'Authorization': 'Bearer ' + apiKey } : {};
+    mergeObjectWithYaml(headers, request.body.custom_include_headers);
+    return headers;
+}
+
+router.post('/custom/capabilities', async function (request, response) {
+    try {
+        const { backend, custom_url, model } = request.body;
+        return response.send({ capabilities: await getLocalBackendCapabilities(backend, custom_url, getLocalBackendHeaders(request), model) });
+    } catch (error) {
+        console.warn('Could not get the capabilities of the local backend:', error.message);
+        return response.sendStatus(502);
+    }
+});
+
+router.post('/custom/tokenize', async function (request, response) {
+    try {
+        const { text, backend, custom_url, model } = request.body;
+        const ids = await tokenizeWithLocalBackend(backend, custom_url, String(text ?? ''), getLocalBackendHeaders(request), model);
+        return response.send({ ids, count: ids.length });
+    } catch (error) {
+        console.warn('Local backend could not tokenize a text:', error.message);
+        return response.sendStatus(502);
     }
 });
 

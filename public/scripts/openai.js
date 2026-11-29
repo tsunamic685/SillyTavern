@@ -69,6 +69,7 @@ import {
     uuidv4,
 } from './utils.js';
 import { countTokensOpenAIAsync, getTokenizerModel } from './tokenizers.js';
+import { addLocalBackendParams, calculateLocalLogitBias, getLocalTokenizerName, initLocalBackends, isLocalMediaSupported, isLocalTokenizerAvailable, refreshLocalCapabilities, updateLocalBackendControls } from './local-backends.js';
 import { isMobile } from './RossAscends-mods.js';
 import { saveLogprobsForActiveMessage } from './logprobs.js';
 import { SlashCommandParser } from './slash-commands/SlashCommandParser.js';
@@ -172,6 +173,8 @@ const textCompletionModels = [
 ];
 
 let biasCache = undefined;
+/** The local tokenizer that the cached bias was calculated with, if any */
+let biasCacheTokenizer = '';
 export let model_list = [];
 
 export const chat_completion_sources = {
@@ -415,6 +418,7 @@ export const settingsToUpdate = {
     azure_deployment_name: ['#azure_deployment_name', 'azure_deployment_name', false, true],
     azure_api_version: ['#azure_api_version', 'azure_api_version', false, true],
     azure_openai_model: ['#azure_openai_model', 'azure_openai_model', false, true],
+    local_samplers: ['#NULL_SELECTOR', 'local_samplers', false, false],
     extensions: ['#NULL_SELECTOR', 'extensions', false, false],
 };
 
@@ -486,6 +490,8 @@ const default_settings = {
     custom_include_body: '',
     custom_exclude_body: '',
     custom_include_headers: '',
+    custom_backends: {},
+    local_samplers: {},
     openrouter_model: openrouter_website_model,
     openrouter_use_fallback: false,
     openrouter_providers: [],
@@ -1570,6 +1576,9 @@ export async function prepareOpenAIMessages({
 }, dryRun) {
     // Without a character selected, there is no way to accurately calculate tokens
     if (!promptManager.activeCharacter && dryRun) return [null, false];
+
+    // The server may have been restarted with another model
+    if (!dryRun) await refreshLocalCapabilities();
 
     const chatCompletion = new ChatCompletion();
     if (power_user.console_log_prompts) chatCompletion.enableLogging();
@@ -2833,8 +2842,7 @@ export async function createGenerationParameters(settings, model, type, messages
         && logitBiasSources.includes(settings.chat_completion_source)
         && Array.isArray(settings.bias_presets[settings.bias_preset_selected])
         && settings.bias_presets[settings.bias_preset_selected].length) {
-        logit_bias = biasCache || await calculateLogitBias();
-        biasCache = logit_bias;
+        logit_bias = await getLogitBias(settings);
     }
 
     if (Object.keys(logit_bias).length === 0) {
@@ -2967,6 +2975,10 @@ export async function createGenerationParameters(settings, model, type, messages
         generate_data.custom_include_body = substituteParams(settings.custom_include_body);
         generate_data.custom_exclude_body = substituteParams(settings.custom_exclude_body);
         generate_data.custom_include_headers = substituteParams(settings.custom_include_headers);
+        addLocalBackendParams(generate_data, settings, { jsonSchema });
+        if (generate_data.custom_backend) {
+            generate_data.stop = getCustomStoppingStrings(); // Local backends don't limit the number of stop strings.
+        }
     }
 
     if (settings.chat_completion_source === chat_completion_sources.COHERE) {
@@ -3439,6 +3451,30 @@ function parseOpenAITextLogprobs(logprobs) {
         }
         return { token, topLogprobs };
     });
+}
+
+/**
+ * Gets the logit bias for a request.
+ * @param {ChatCompletionSettings} settings Chat completion settings
+ * @returns {Promise<Record<string, number>>} Logit bias
+ */
+async function getLogitBias(settings) {
+    const localTokenizer = isLocalTokenizerAvailable(settings) ? getLocalTokenizerName(settings) : '';
+
+    // Token IDs of one tokenizer have another meaning in others
+    if (localTokenizer !== biasCacheTokenizer) {
+        biasCache = undefined;
+        biasCacheTokenizer = localTokenizer;
+    }
+
+    if (!biasCache && localTokenizer) {
+        biasCache = await calculateLocalLogitBias(settings.bias_presets[settings.bias_preset_selected], settings) ?? undefined;
+        // Other tokenizers would affect unrelated tokens
+        return biasCache ?? {};
+    }
+
+    biasCache ??= await calculateLogitBias();
+    return biasCache;
 }
 
 async function calculateLogitBias() {
@@ -6210,6 +6246,7 @@ function toggleChatCompletionForms() {
     });
 
     setToolReasoningControls();
+    updateLocalBackendControls();
 }
 
 async function testApiConnection() {
@@ -6363,7 +6400,7 @@ export function isImageInliningSupported() {
         case chat_completion_sources.OPENROUTER:
             return (Array.isArray(model_list) && model_list.find(m => m.id === oai_settings.openrouter_model)?.architecture?.input_modalities?.includes('image'));
         case chat_completion_sources.CUSTOM:
-            return true;
+            return isLocalMediaSupported('image');
         case chat_completion_sources.MISTRALAI:
             return (Array.isArray(model_list) && model_list.find(m => m.id === oai_settings.mistralai_model)?.capabilities?.vision);
         case chat_completion_sources.COHERE:
@@ -6478,7 +6515,7 @@ export function isAudioInliningSupported() {
         case chat_completion_sources.OPENROUTER:
             return (Array.isArray(model_list) && model_list.find(m => m.id === oai_settings.openrouter_model)?.architecture?.input_modalities?.includes('audio'));
         case chat_completion_sources.CUSTOM:
-            return true;
+            return isLocalMediaSupported('audio');
         default:
             return false;
     }
@@ -6781,7 +6818,10 @@ function updateVertexAIServiceAccountStatus(isValid = false, message = '') {
     }
 }
 
-function updateFeatureSupportFlags() {
+/**
+ * Updates the icons that show which features the current model supports.
+ */
+export function updateFeatureSupportFlags() {
     const featureFlags = {
         openai_function_calling_supported: ToolManager.isToolCallingSupported(),
         openai_image_inlining_supported: isImageInliningSupported(),
@@ -6798,6 +6838,7 @@ function updateFeatureSupportFlags() {
 }
 
 export function initOpenAI() {
+    initLocalBackends();
     SlashCommandParser.addCommandObject(SlashCommand.fromProps({
         name: 'proxy',
         callback: runProxyCallback,
@@ -7078,6 +7119,7 @@ export function initOpenAI() {
     $('#openai_media_inlining').on('input', function () {
         oai_settings.media_inlining = !!$(this).prop('checked');
         updateFeatureSupportFlags();
+        refreshLocalCapabilities();
         saveSettingsDebounced();
     });
 
@@ -7124,6 +7166,7 @@ export function initOpenAI() {
 
     $('#custom_api_url_text').on('input', function () {
         oai_settings.custom_url = String($(this).val());
+        updateLocalBackendControls();
         saveSettingsDebounced();
     });
 
