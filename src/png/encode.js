@@ -1,4 +1,9 @@
-import { crc32 } from 'crc';
+import zlib from 'node:zlib';
+import { crc32 as crc32Fallback } from 'crc';
+
+// Native CRC32 is only available in Node v20.15.0 / v22.2.0 and newer
+/** @type {(data: Uint8Array, value?: number) => number} */
+const crc32 = typeof zlib.crc32 === 'function' ? zlib.crc32 : crc32Fallback;
 
 /**
  * Encodes PNG chunks into a PNG file format buffer.
@@ -51,9 +56,8 @@ export default function encode(chunks) {
         output[idx++] = nameChars[2];
         output[idx++] = nameChars[3];
 
-        for (let j = 0; j < size;) {
-            output[idx++] = data[j++];
-        }
+        output.set(data, idx);
+        idx += size;
 
         const crc = crc32(data, crc32(new Uint8Array(nameChars)));
 
