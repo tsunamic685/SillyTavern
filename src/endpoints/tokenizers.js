@@ -575,6 +575,9 @@ function createSentencepieceEncodingHandler(tokenizer) {
             const text = request.body.text || '';
             const instance = await tokenizer?.get();
             const { ids, count } = await countSentencepieceTokens(tokenizer, text);
+            if (request.body.count_only) {
+                return response.send({ count });
+            }
             const chunks = instance?.encodePieces(text);
             return response.send({ ids, count, chunks });
         } catch (error) {
@@ -634,7 +637,11 @@ function createTiktokenEncodingHandler(modelId) {
 
             const text = request.body.text || '';
             const tokenizer = getTiktokenTokenizer(modelId);
-            const tokens = Object.values(tokenizer.encode(text));
+            const encoded = tokenizer.encode(text);
+            if (request.body.count_only) {
+                return response.send({ count: encoded.length });
+            }
+            const tokens = Object.values(encoded);
             const chunks = await getTiktokenChunks(tokenizer, tokens);
             return response.send({ ids: tokens, count: tokens.length, chunks });
         } catch (error) {
@@ -693,7 +700,11 @@ function createWebTokenizerEncodingHandler(tokenizer) {
             const text = request.body.text || '';
             const instance = await tokenizer?.get();
             if (!instance) throw new Error('Failed to load the Web tokenizer');
-            const tokens = Array.from(instance.encode(text));
+            const encoded = instance.encode(text);
+            if (request.body.count_only) {
+                return response.send({ count: encoded.length });
+            }
+            const tokens = Array.from(encoded);
             const chunks = getWebTokenizersChunks(instance, tokens);
             return response.send({ ids: tokens, count: tokens.length, chunks });
         } catch (error) {

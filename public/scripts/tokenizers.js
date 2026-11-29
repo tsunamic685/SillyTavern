@@ -158,6 +158,9 @@ const objectStore = localforage.createInstance({ name: 'SillyTavern_ChatCompleti
 
 let tokenCache = {};
 
+/** Whether the token cache has counts that are not yet saved to the storage. */
+let isTokenCacheDirty = false;
+
 /**
  * Guesstimates the token count for a string.
  * @param {string} str String to tokenize.
@@ -179,10 +182,17 @@ async function loadTokenCache() {
 }
 
 export async function saveTokenCache() {
+    // The cache holds the counts of every chat, so writing it is expensive
+    if (!isTokenCacheDirty) {
+        return;
+    }
+
     try {
         console.debug('Chat Completions: saving token cache');
+        isTokenCacheDirty = false;
         await objectStore.setItem('tokenCache', tokenCache);
     } catch (e) {
+        isTokenCacheDirty = true;
         console.log('Chat Completions: unable to save token cache', e);
     }
 }
@@ -486,6 +496,7 @@ export async function getTokenCountAsync(str, padding = undefined) {
     }
 
     cacheObject[cacheKey] = result;
+    isTokenCacheDirty = true;
     return result;
 }
 
@@ -542,6 +553,7 @@ export function getTokenCount(str, padding = undefined) {
     }
 
     cacheObject[cacheKey] = result;
+    isTokenCacheDirty = true;
     return result;
 }
 
@@ -827,6 +839,7 @@ export function countTokensOpenAI(messages, full = false) {
                 success: function (data) {
                     token_count += Number(data.token_count);
                     cacheObject[cacheKey] = Number(data.token_count);
+                    isTokenCacheDirty = true;
                 },
             });
         }
@@ -878,6 +891,7 @@ export async function countTokensOpenAIAsync(messages, full = false) {
 
             token_count += Number(data.token_count);
             cacheObject[cacheKey] = Number(data.token_count);
+            isTokenCacheDirty = true;
         }
     }
 
@@ -925,7 +939,7 @@ function countTokensFromServer(endpoint, str, resolve) {
         async: isAsync,
         type: 'POST',
         url: endpoint,
-        data: JSON.stringify({ text: str }),
+        data: JSON.stringify({ text: str, count_only: true }),
         dataType: 'json',
         contentType: 'application/json',
         success: function (data) {
