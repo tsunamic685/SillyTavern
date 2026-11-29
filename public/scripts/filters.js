@@ -91,6 +91,12 @@ export class FilterHelper {
     fuzzySearchCaches;
 
     /**
+     * The fuzzy search results whose scores are in the score cache for `FILTER_TYPES.SEARCH`.
+     * @type {any[][]}
+     */
+    scoredSearchResults = [];
+
+    /**
      * Creates a new FilterHelper
      * @param {Function} onDataChanged Callback to trigger when the filter data changes
      */
@@ -329,9 +335,15 @@ export class FilterHelper {
             const fuzzySearchCharactersResults = fuzzySearchCharacters(searchValue, this.fuzzySearchCaches);
             const fuzzySearchGroupsResults = fuzzySearchGroups(searchValue, this.fuzzySearchCaches);
             const fuzzySearchTagsResult = fuzzySearchTags(searchValue, this.fuzzySearchCaches);
-            this.cacheScores(FILTER_TYPES.SEARCH, new Map(fuzzySearchCharactersResults.map(i => [`character.${i.refIndex}`, i.score])));
-            this.cacheScores(FILTER_TYPES.SEARCH, new Map(fuzzySearchGroupsResults.map(i => [`group.${i.item.id}`, i.score])));
-            this.cacheScores(FILTER_TYPES.SEARCH, new Map(fuzzySearchTagsResult.map(i => [`tag.${i.item.id}`, i.score])));
+
+            // The same results are used for every folder, so their scores only need to be saved once
+            const searchResults = [fuzzySearchCharactersResults, fuzzySearchGroupsResults, fuzzySearchTagsResult];
+            if (searchResults.some((results, index) => results !== this.scoredSearchResults[index])) {
+                this.cacheScores(FILTER_TYPES.SEARCH, new Map(fuzzySearchCharactersResults.map(i => [`character.${i.refIndex}`, i.score])));
+                this.cacheScores(FILTER_TYPES.SEARCH, new Map(fuzzySearchGroupsResults.map(i => [`group.${i.item.id}`, i.score])));
+                this.cacheScores(FILTER_TYPES.SEARCH, new Map(fuzzySearchTagsResult.map(i => [`tag.${i.item.id}`, i.score])));
+                this.scoredSearchResults = searchResults;
+            }
         }
 
         const _this = this;
@@ -444,6 +456,9 @@ export class FilterHelper {
      * @param {FilterType} [type] The type of data to clear scores for. Clears all if unspecified.
      */
     clearScoreCache(type) {
+        if (!type || type === FILTER_TYPES.SEARCH) {
+            this.scoredSearchResults = [];
+        }
         if (type) {
             this.scoreCache.set(type, new Map());
         } else {
