@@ -280,6 +280,8 @@ export class ReasoningHandler {
     #isParsingReasoning = false;
     /** @type {number?} When reasoning is being parsed manually, and the reasoning has ended, this will be the index at which the actual messages starts */
     #parsingReasoningMesStartIndex = null;
+    /** @type {{ element: HTMLElement, reasoning: string, html: string }?} The reasoning that was last displayed by {@link updateDom} */
+    #displayedReasoning = null;
 
     /**
      * @param {Date?} [timeStarted=null] - When the generation started
@@ -558,8 +560,11 @@ export class ReasoningHandler {
      * Toggles the CSS class, updates states, reasoning message, and duration.
      *
      * @param {number} messageId - The ID of the message to update
+     * @param {Object} [options={}] - Optional arguments
+     * @param {boolean} [options.skipUnchanged=false] - Whether to keep the displayed reasoning if its text hasn't changed since the last update.
+     * Used for frequent updates during streaming, where the reasoning stays the same once the message itself is being streamed.
      */
-    updateDom(messageId) {
+    updateDom(messageId, { skipUnchanged = false } = {}) {
         this.#checkDomElements(messageId);
 
         // Main CSS class to show this message includes reasoning
@@ -577,9 +582,7 @@ export class ReasoningHandler {
         const hasStoredReasoning = Boolean(this.reasoningDisplayText || this.reasoning);
         const hasReasoningContent = Boolean(String(rawReasoning ?? '').trim());
         setDatasetProperty(this.messageReasoningDetailsDom, 'hasContent', hasReasoningContent ? 'true' : null);
-        const displayReasoning = messageFormatting(reasoning, '', false, false, messageId, {}, true);
-
-        updateStreamingContent(this.messageReasoningContentDom, displayReasoning, power_user.stream_fade_in);
+        this.#displayReasoning(messageId, reasoning, skipUnchanged);
 
         // Update tooltip for hidden reasoning edit
         /** @type {HTMLElement} */
@@ -594,6 +597,27 @@ export class ReasoningHandler {
 
         // Update the reasoning duration in the UI
         this.#updateReasoningTimeUI();
+    }
+
+    /**
+     * Formats the reasoning and displays it in the reasoning block.
+     *
+     * @param {number} messageId - The ID of the message to update
+     * @param {string} reasoning - The reasoning text to display
+     * @param {boolean} skipUnchanged - Whether to skip the update if this reasoning is already displayed
+     */
+    #displayReasoning(messageId, reasoning, skipUnchanged) {
+        const element = this.messageReasoningContentDom;
+        const displayed = this.#displayedReasoning;
+
+        // Also check the content, as it may have been changed elsewhere
+        if (skipUnchanged && displayed && displayed.element === element && displayed.reasoning === reasoning && displayed.html === element.innerHTML) {
+            return;
+        }
+
+        const displayReasoning = messageFormatting(reasoning, '', false, false, messageId, {}, true);
+        updateStreamingContent(element, displayReasoning, power_user.stream_fade_in);
+        this.#displayedReasoning = skipUnchanged ? { element, reasoning, html: element.innerHTML } : null;
     }
 
     /**
