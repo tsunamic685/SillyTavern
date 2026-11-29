@@ -118,7 +118,9 @@ router.post('/all', (request, response) => {
     }
 
     const files = fs.readdirSync(request.user.directories.groups).filter(x => path.extname(x) === '.json');
-    const chats = fs.readdirSync(request.user.directories.groupChats).filter(x => path.extname(x) === '.jsonl');
+    const chats = fs.readdirSync(request.user.directories.groupChats)
+        .filter(x => path.extname(x) === '.jsonl')
+        .map(file => ({ file, name: path.parse(file).name }));
 
     files.forEach(function (file) {
         try {
@@ -132,10 +134,11 @@ router.post('/all', (request, response) => {
             let chat_size = 0;
             let date_last_chat = 0;
 
-            if (Array.isArray(group.chats) && Array.isArray(chats)) {
+            if (Array.isArray(group.chats)) {
+                const groupChatNames = new Set(group.chats);
                 for (const chat of chats) {
-                    if (group.chats.includes(path.parse(chat).name)) {
-                        const chatStat = fs.statSync(path.join(request.user.directories.groupChats, chat));
+                    if (groupChatNames.has(chat.name)) {
+                        const chatStat = fs.statSync(path.join(request.user.directories.groupChats, chat.file));
                         chat_size += chatStat.size;
                         date_last_chat = Math.max(date_last_chat, chatStat.mtimeMs);
                     }
