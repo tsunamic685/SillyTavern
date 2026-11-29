@@ -177,7 +177,9 @@ class BackupsBrowser {
                 /** @type {import('../../src/endpoints/chats.js').ChatInfo[]} */
                 const page = await response.json();
                 const hasMore = page.length > BACKUPS_PAGE_SIZE;
-                backupsList.push(...page.slice(0, BACKUPS_PAGE_SIZE));
+                // Backups that were created in the meantime move the others to the next page
+                const names = new Set(backupsList.map(backup => backup.file_name));
+                backupsList.push(...page.slice(0, BACKUPS_PAGE_SIZE).filter(backup => !names.has(backup.file_name)));
                 this.renderBackupsListItems(backupsList, hasMore ? loadPage : null);
             } catch (error) {
                 // Closing the list aborts loading
@@ -260,6 +262,8 @@ class BackupsBrowser {
             loadMoreButton.addEventListener('click', async () => {
                 loadMoreButton.classList.add('disabled');
                 await loadMore();
+                // Still there if loading failed
+                loadMoreButton.classList.remove('disabled');
             });
             this.#backupsListElement.appendChild(loadMoreButton);
         }

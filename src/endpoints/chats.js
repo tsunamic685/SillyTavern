@@ -1965,7 +1965,7 @@ router.post('/recent', async function (request, response) {
                 .map(e => ({ filePath: path.join(request.user.directories.chats, e.name) }));
         };
 
-        const isPinned = (/** @type {ChatFilePath} */ chatFile) => pinnedChats.some(p => p.file_name === path.basename(chatFile.filePath) && (p.avatar === chatFile.pngFile || p.group === chatFile.groupId));
+        const isPinned = (/** @type {ChatFilePath} */ chatFile) => pinnedChats.some(p => p.file_name === path.basename(chatFile.filePath) && (p.avatar || undefined) === chatFile.pngFile && (p.group || undefined) === chatFile.groupId);
 
         const chatFileLists = await Promise.allSettled([getCharacterChatFiles(), getGroupChatFiles(), getRootChatFiles()]);
         const chatFilePaths = chatFileLists.flatMap(x => x.status === 'fulfilled' ? x.value : []);

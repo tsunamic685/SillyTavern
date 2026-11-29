@@ -1,6 +1,7 @@
 import express from 'express';
 import fs, { promises as fsPromises } from 'node:fs';
 import path from 'node:path';
+import { pipeline } from 'node:stream';
 import zlib from 'node:zlib';
 import sanitize from 'sanitize-filename';
 import { CHAT_BACKUPS_PREFIX, getChatInfo } from './chats.js';
@@ -37,7 +38,12 @@ router.post('/chat/get', async (request, response) => {
                 try {
                     backupModels[index] = await getChatInfo(path.join(request.user.directories.backups, files[index].name));
                 } catch (error) {
-                    console.warn('Could not read chat backup', files[index].name, error);
+                    console.warn('Could not read chat backup', name, error.message);
+                    // Listed anyway, so that it can be deleted and clients know that there are more backups after this page
+                    backupModels[index] = {
+                        file_id: path.parse(name).name, file_name: name, file_size: formatBytes(files[index].size),
+                        chat_items: 0, mes: '[The backup could not be read]', last_mes: files[index].mtimeMs,
+                    };
                 }
             }
         };
@@ -97,21 +103,22 @@ router.post('/chat/download', async (request, response) => {
         // Compressed backups are sent decompressed, so they can be viewed and restored like any other chat file
         if (filePath.endsWith('.gz')) {
             response.attachment(path.basename(filePath, '.gz'));
-            const fileStream = fs.createReadStream(filePath);
             const gunzipStream = zlib.createGunzip();
-            const onError = (/** @type {Error} */ error) => {
+            // The response is only connected when there is something to send, so that an error can be sent instead
+            pipeline(fs.createReadStream(filePath), gunzipStream, (error) => {
+                // The file is also closed if the client is gone
+                if (!error || response.destroyed) {
+                    return;
+                }
                 console.error('Could not read chat backup', name, error);
-                fileStream.destroy();
-                gunzipStream.destroy();
                 if (!response.headersSent) {
                     response.sendStatus(500);
                 } else {
                     response.destroy();
                 }
-            };
-            fileStream.on('error', onError);
-            gunzipStream.on('error', onError);
-            return fileStream.pipe(gunzipStream).pipe(response);
+            });
+            response.on('close', () => gunzipStream.destroy());
+            return gunzipStream.pipe(response);
         }
 
         return response.download(filePath);
