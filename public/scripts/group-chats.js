@@ -218,9 +218,15 @@ async function loadGroupChat(chatId) {
 async function validateGroup(group) {
     if (!group) return;
 
-    // Validate that all members exist as characters
     let dirty = false;
+
+    // Validate that all members exist as characters. If there are no characters at all, they are most likely not loaded.
+    const hasCharacters = characters.length > 0;
     group.members = group.members.filter(member => {
+        if (!hasCharacters) {
+            return true;
+        }
+
         const character = characters.find(x => x.avatar === member || x.name === member);
         if (!character) {
             const msg = t`Warning: Listed member ${member} does not exist as a character. It will be removed from the group.`;
