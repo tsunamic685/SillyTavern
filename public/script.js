@@ -1298,9 +1298,10 @@ export async function getCharacters() {
         body: JSON.stringify({}),
     });
     if (response.ok) {
-        const previousAvatar = this_chid !== undefined ? characters[this_chid]?.avatar : null;
-        characters.splice(0, characters.length);
         const getData = await response.json();
+        const previousAvatar = this_chid !== undefined ? characters[this_chid]?.avatar : null;
+        // Don't wait for anything until the list is filled again, or others will see it without characters
+        characters.splice(0, characters.length);
         for (let i = 0; i < getData.length; i++) {
             characters[i] = getData[i];
             characters[i].name = DOMPurify.sanitize(characters[i].name);
