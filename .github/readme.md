@@ -16,7 +16,7 @@ English | [German](readme-de_de.md) | [中文](readme-zh_cn.md) | [繁體中文]
 ---
 
 > [!IMPORTANT]
-> **This is an unofficial fork of [SillyTavern](https://github.com/SillyTavern/SillyTavern).** It is not affiliated with or endorsed by the SillyTavern team. See [what this fork changes](#changes-in-this-fork) and the [disclaimer](#disclaimer) before using it. The rest of this readme, including the badges and contact links, is from the original project.
+> **This is an unofficial fork of [SillyTavern](https://github.com/SillyTavern/SillyTavern).** It is not affiliated with or endorsed by the SillyTavern team. See [what this fork changes](https://github.com/tsunamic685/SillyTavern/wiki/Changes) and the [disclaimer](#disclaimer) before using it. The rest of this readme, including the badges and contact links, is from the original project.
 
 SillyTavern provides a single unified interface for many LLM APIs (KoboldAI/CPP, Horde, NovelAI, Ooba, Tabby, OpenAI, OpenRouter, Claude, Mistral and more), a mobile-friendly layout, Visual Novel Mode, Automatic1111 & ComfyUI API image generation integration, TTS, WorldInfo (lorebooks), customizable UI, auto-translate, more prompt options than you'd ever want or need, and endless growth potential via third-party extensions.
 
@@ -57,50 +57,7 @@ Or get in touch with the developers directly:
 2. Send feature suggestions and issue reports using the provided templates.
 3. Read this entire readme file and check the documentation website first, to avoid sending duplicate issues.
 
-## Changes in this fork
-
-These are all changes on the `develop` branch compared to SillyTavern 1.19.1 (`82b64a45c`).
-
-### Features
-
-* **Service tier:** choose Auto, Flex or Priority processing for OpenRouter and NanoGPT. Auto doesn't request a tier. Translated into Simplified and Traditional Chinese, Russian and French.
-* **Chat history limit:** choose how many chats the chat history loads, with a button to load more.
-* **Chat backup options** in `config.yaml`:
-  * `backups.chat.compress`: compress new backups with gzip.
-  * `backups.chat.spaceOutOldBackups`: keep older backups at increasing intervals. Off by default.
-  * `backups.chat.maxTotalSize`: limit the total size of chat backups. Off by default.
-
-### Changed defaults
-
-* The chat history loads 100 chats at first instead of all of them. Select "All" to get the original behavior.
-* New chat backups are compressed. Set `backups.chat.compress` to `false` to get the original behavior.
-* Chat backups that are identical to the chat's newest backup are not saved again.
-* The backups browser loads 50 backups at a time.
-* The server uses up to 100 MB of memory for a chat search index. Set `performance.chatSearchIndexCapacity` to change the limit, or to `0` to disable it.
-
-### Fixes
-
-* Saving a chat no longer counts and deletes the backups of other chats with a similar name, such as "Bob Smith" when saving "Bob".
-* `<details>` blocks stay open or closed while a message streams.
-* Top bar drawers are animated in browsers without `calc-size()`, such as Firefox.
-
-### Performance
-
-* **Chat history:** faster opening and searching with cached summaries and a search index. The newest chats are shown first, and long lists scroll smoothly.
-* **Chat backups:** written in the background instead of blocking the server.
-* **Streaming:** finished reasoning is not rendered again for every update, and markdown characters are counted faster.
-* **Chat rendering:** less repeated work when formatting messages in long chats.
-* **World Info:** scanned text is reused between keys and entries. Filtering search results of entries and personas is faster too.
-* **Token counting:** the server only returns the count when that is all that's needed, and the token cache is only saved when it has changed.
-* **Character cards:** cards read from the disk cache are kept in memory, and card images are written faster.
-* **Startup:** the app no longer waits for the image generation service, and the files of extensions are preloaded.
-* **Interface:** more compiled selectors are cached, which makes typing and clicking more responsive.
-
-### World Info compatibility
-
-The [official World Info documentation](https://docs.sillytavern.app/usage/core-concepts/worldinfo/) still applies. The changes affect how quickly keys are matched, not which entries are activated. No World Info settings, defaults or file formats were changed.
-
-### Disclaimer
+## Disclaimer
 
 * This fork is provided as is, without warranty of any kind, under the [AGPL-3.0 license](../LICENSE). Use it at your own risk.
 * **Back up your `data` folder** before switching to this fork or back to the original.
