@@ -3,6 +3,7 @@ import { characters, event_types, eventSource, main_api, nai_settings, online_st
 import { power_user, registerDebugFunction } from './power-user.js';
 import { chat_completion_sources, model_list, oai_settings } from './openai.js';
 import { groups, selected_group } from './group-chats.js';
+import { countLocalTokens, countLocalTokensAsync, getLocalTokenizerName, getLocalTokens, isLocalTokenizerAvailable } from './local-backends.js';
 import { getStringHash } from './utils.js';
 import { kai_flags, kai_settings } from './kai-settings.js';
 import { textgen_types, textgenerationwebui_settings as textgen_settings, getTextGenServer, getTextGenModel } from './textgen-settings.js';
@@ -817,17 +818,23 @@ export function countTokensOpenAI(messages, full = false) {
 
     for (const message of messages) {
         const model = getTokenizerModel();
+        const isLocal = isLocalTokenizerAvailable();
 
-        if (model === 'claude') {
+        if (model === 'claude' || isLocal) {
             full = true;
         }
 
         const hash = getStringHash(JSON.stringify(message));
-        const cacheKey = `${model}-${hash}`;
+        const cacheKey = `${isLocal ? getLocalTokenizerName() : model}-${hash}`;
         const cachedCount = cacheObject[cacheKey];
+        const localCount = isLocal && typeof cachedCount !== 'number' ? countLocalTokens(message) : null;
 
         if (typeof cachedCount === 'number') {
             token_count += cachedCount;
+        } else if (typeof localCount === 'number') {
+            token_count += localCount;
+            cacheObject[cacheKey] = localCount;
+            isTokenCacheDirty = true;
         } else {
             jQuery.ajax({
                 async: false,
@@ -838,8 +845,10 @@ export function countTokensOpenAI(messages, full = false) {
                 contentType: 'application/json',
                 success: function (data) {
                     token_count += Number(data.token_count);
-                    cacheObject[cacheKey] = Number(data.token_count);
-                    isTokenCacheDirty = true;
+                    if (!isLocal) {
+                        cacheObject[cacheKey] = Number(data.token_count);
+                        isTokenCacheDirty = true;
+                    }
                 },
             });
         }
@@ -868,17 +877,23 @@ export async function countTokensOpenAIAsync(messages, full = false) {
 
     for (const message of messages) {
         const model = getTokenizerModel();
+        const isLocal = isLocalTokenizerAvailable();
 
-        if (model === 'claude') {
+        if (model === 'claude' || isLocal) {
             full = true;
         }
 
         const hash = getStringHash(JSON.stringify(message));
-        const cacheKey = `${model}-${hash}`;
+        const cacheKey = `${isLocal ? getLocalTokenizerName() : model}-${hash}`;
         const cachedCount = cacheObject[cacheKey];
+        const localCount = isLocal && typeof cachedCount !== 'number' ? await countLocalTokensAsync(message) : null;
 
         if (typeof cachedCount === 'number') {
             token_count += cachedCount;
+        } else if (typeof localCount === 'number') {
+            token_count += localCount;
+            cacheObject[cacheKey] = localCount;
+            isTokenCacheDirty = true;
         } else {
             const data = await jQuery.ajax({
                 async: true,
@@ -890,8 +905,10 @@ export async function countTokensOpenAIAsync(messages, full = false) {
             });
 
             token_count += Number(data.token_count);
-            cacheObject[cacheKey] = Number(data.token_count);
-            isTokenCacheDirty = true;
+            if (!isLocal) {
+                cacheObject[cacheKey] = Number(data.token_count);
+                isTokenCacheDirty = true;
+            }
         }
     }
 
@@ -1188,6 +1205,12 @@ export function getTextTokens(tokenizerType, str) {
                 apiFailureTokenCount(str);
                 console.warn('This tokenizer type does not support encoding', tokenizerType);
                 return [];
+            }
+            if (tokenizerType === tokenizers.OPENAI && isLocalTokenizerAvailable()) {
+                const tokens = getLocalTokens(str);
+                if (tokens) {
+                    return tokens;
+                }
             }
             if (tokenizerType === tokenizers.OPENAI) {
                 endpointUrl += `?model=${getTokenizerModel()}`;
