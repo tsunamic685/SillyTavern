@@ -1214,6 +1214,7 @@ export function initRossMods() {
                 .not('#cfgConfig')
                 .not('#logprobsViewer')
                 .not('#movingDivs > div')
+                .not('.closingDrawer')
                 .is(':visible')) {
                 let visibleDrawerContent = $('.drawer-content:visible')
                     .not('#WorldInfo')
@@ -1222,7 +1223,8 @@ export function initRossMods() {
                     .not('#floatingPrompt')
                     .not('#cfgConfig')
                     .not('#logprobsViewer')
-                    .not('#movingDivs > div');
+                    .not('#movingDivs > div')
+                    .not('.closingDrawer');
                 $(visibleDrawerContent).parent().find('.drawer-icon').trigger('click');
                 return;
             }
@@ -1242,7 +1244,7 @@ export function initRossMods() {
                 return;
             }
 
-            if ($('#WorldInfo').is(':visible')) {
+            if ($('#WorldInfo').not('.closingDrawer').is(':visible')) {
                 $('#WIDrawerIcon').trigger('click');
                 return;
             }
@@ -1255,13 +1257,13 @@ export function initRossMods() {
                 }
             }
 
-            if ($('#left-nav-panel').is(':visible') &&
+            if ($('#left-nav-panel').not('.closingDrawer').is(':visible') &&
                 $(LPanelPin).prop('checked') === false) {
                 $('#leftNavDrawerIcon').trigger('click');
                 return;
             }
 
-            if ($('#right-nav-panel').is(':visible') &&
+            if ($('#right-nav-panel').not('.closingDrawer').is(':visible') &&
                 $(RPanelPin).prop('checked') === false) {
                 $('#rightNavDrawerIcon').trigger('click');
                 return;

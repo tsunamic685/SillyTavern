@@ -285,6 +285,7 @@ import { MacroEnvBuilder } from './scripts/macros/engine/MacroEnvBuilder.js';
 import { MessageFormatter } from './scripts/message-formatter.js';
 import { MacroEngine } from './scripts/macros/engine/MacroEngine.js';
 import { addChatBackupsBrowser } from './scripts/chat-backups.js';
+import { initDrawerAnimations } from './scripts/drawer-animation.js';
 import { onboardingExperimentalMacroEngine } from './scripts/macros/engine/MacroDiagnostics.js';
 import { compressRequest, setRequestCompressionConfig } from './scripts/request-compression.js';
 import { canJumpToSwipeForMessage, canOpenSwipePickerForMessage, initSwipePicker } from './scripts/swipe-picker.js';
@@ -726,6 +727,7 @@ async function firstLoadInit() {
 
     registerPromptManagerMigration();
     initDomHandlers();
+    initDrawerAnimations();
     initStandaloneMode();
     initLibraryShims();
     addShowdownPatch(showdown);

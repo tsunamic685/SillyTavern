@@ -142,7 +142,7 @@
         max-width: 6em;
     }
 
-    #Backgrounds.drawer-content.openDrawer.bg-drawer-layout {
+    #Backgrounds.drawer-content:is(.openDrawer, .closingDrawer).bg-drawer-layout {
         width: 100dvw;
         max-width: 100dvw;
     }
@@ -395,8 +395,8 @@
         }
     }
 
-    #left-nav-panel:not(.openDrawer),
-    #right-nav-panel:not(.openDrawer) {
+    #left-nav-panel:not(.openDrawer, .closingDrawer),
+    #right-nav-panel:not(.openDrawer, .closingDrawer) {
         height: 0;
     }
 
