@@ -252,6 +252,15 @@ export const verbosity_levels = {
     high: 'high',
 };
 
+/**
+ * Service tiers supported by aggregators (OpenRouter, NanoGPT) for select providers/models.
+ */
+export const service_tiers = {
+    AUTO: 'auto',
+    FLEX: 'flex',
+    PRIORITY: 'priority',
+};
+
 export const tool_reasoning_modes = {
     DISABLED: 'disabled',
     SINCE_LAST_USER: 'since_last_user',
@@ -394,6 +403,7 @@ export const settingsToUpdate = {
     show_thoughts: ['#openai_show_thoughts', 'show_thoughts', true, false],
     reasoning_effort: ['#openai_reasoning_effort', 'reasoning_effort', false, false],
     verbosity: ['#openai_verbosity', 'verbosity', false, false],
+    service_tier: ['#openai_service_tier', 'service_tier', false, false],
     enable_web_search: ['#openai_enable_web_search', 'enable_web_search', true, false],
     seed: ['#seed_openai', 'seed', false, false],
     n: ['#n_openai', 'n', false, false],
@@ -507,6 +517,7 @@ const default_settings = {
     show_thoughts: true,
     reasoning_effort: reasoning_effort_types.auto,
     verbosity: verbosity_levels.auto,
+    service_tier: service_tiers.AUTO,
     enable_web_search: false,
     request_images: false,
     request_image_aspect_ratio: '',
@@ -2680,6 +2691,36 @@ function getVerbosity(settings = null) {
 }
 
 /**
+ * Get the service tier (flex / priority processing) from chat completion settings.
+ * NanoGPT reports supported tiers per model; unsupported tiers are omitted to avoid a request error.
+ * @param {ChatCompletionSettings} settings Chat completion settings
+ * @param {string} model Model ID
+ * @returns {string|undefined} Service tier, if present
+ */
+function getServiceTier(settings = null, model = '') {
+    settings = settings ?? oai_settings;
+    const tier = settings.service_tier;
+
+    if (!tier || tier === service_tiers.AUTO || !Object.values(service_tiers).includes(tier)) {
+        return undefined;
+    }
+
+    if (settings.chat_completion_source === chat_completion_sources.NANOGPT && Array.isArray(model_list)) {
+        const supportedTiers = model_list.find(m => m.id === model)?.supported_service_tiers;
+        if (Array.isArray(supportedTiers)) {
+            // NanoGPT treats 'priority' as a legacy alias of 'fast'
+            const aliases = tier === service_tiers.PRIORITY ? [service_tiers.PRIORITY, 'fast'] : [tier];
+            if (!supportedTiers.some(t => aliases.includes(String(t).toLowerCase()))) {
+                console.warn(`Service tier "${tier}" is not supported by NanoGPT model "${model}". Using the default tier.`);
+                return undefined;
+            }
+        }
+    }
+
+    return tier;
+}
+
+/**
  * Build the generation parameter object for an OAI request.
  * @param {ChatCompletionSettings} settings Initial chat completion settings
  * @param {string} model Model name
@@ -2891,11 +2932,13 @@ export async function createGenerationParameters(settings, model, type, messages
         generate_data.quantizations = settings.openrouter_quantizations;
         generate_data.allow_fallbacks = settings.openrouter_allow_fallbacks;
         generate_data.middleout = settings.openrouter_middleout;
+        generate_data.service_tier = getServiceTier(settings, model);
     }
 
     if (settings.chat_completion_source === chat_completion_sources.NANOGPT) {
         generate_data.nanogpt_provider = settings.nanogpt_provider;
         generate_data.nanogpt_payg_override = settings.nanogpt_payg_override;
+        generate_data.service_tier = getServiceTier(settings, model);
     }
 
     if (settings.chat_completion_source === chat_completion_sources.FIREWORKS && type !== 'quiet') {
@@ -7178,6 +7221,11 @@ export function initOpenAI() {
 
     $('#openai_reasoning_effort').on('input', function () {
         oai_settings.reasoning_effort = String($(this).val());
+        saveSettingsDebounced();
+    });
+
+    $('#openai_service_tier').on('input', function () {
+        oai_settings.service_tier = String($(this).val());
         saveSettingsDebounced();
     });
 
