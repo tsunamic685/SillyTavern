@@ -228,11 +228,6 @@ class WorldInfoBuffer {
     #skew = 0;
 
     /**
-     * @type {number} The starting depth of the global scan depth.
-     */
-    #startDepth = 0;
-
-    /**
      * @type {{ depth: number, injectCount: number, recurseCount: number, text: string }?} The last scan text without entry-specific additions.
      * Buffers are only ever appended to, so the text is the same as long as the depth and the number of items are.
      */
@@ -306,9 +301,6 @@ class WorldInfoBuffer {
      */
     get(entry, scanState) {
         let depth = entry.scanDepth ?? this.getDepth();
-        if (depth <= this.#startDepth) {
-            return '';
-        }
 
         if (depth < 0) {
             console.error(`[WI] Invalid WI scan depth ${depth}. Must be >= 0`);
@@ -353,7 +345,7 @@ class WorldInfoBuffer {
             return cache.text;
         }
 
-        let result = MATCHER + this.#depthBuffer.slice(this.#startDepth, depth).join(JOINER) + entryText;
+        let result = MATCHER + this.#depthBuffer.slice(0, depth).join(JOINER) + entryText;
 
         if (injectCount > 0) {
             result += JOINER + this.#injectBuffer.join(JOINER);
@@ -361,6 +353,11 @@ class WorldInfoBuffer {
 
         if (recurseCount > 0) {
             result += JOINER + this.#recurseBuffer.join(JOINER);
+        }
+
+        // No messages are scanned, so don't start with the separator of an empty one
+        if (Number(depth) === 0) {
+            result = result.slice(result.startsWith(MATCHER + JOINER) ? MATCHER.length + 1 : MATCHER.length);
         }
 
         if (!entryText) {
