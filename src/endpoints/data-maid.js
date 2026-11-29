@@ -5,6 +5,7 @@ import express from 'express';
 import mime from 'mime-types';
 import { getSettingsBackupFilePrefix } from './settings.js';
 import { CHAT_BACKUPS_PREFIX } from './chats.js';
+import { parseMergedBackupsName } from '../merged-chat-backups.js';
 import { isPathUnderParent, tryParse } from '../util.js';
 import { SETTINGS_FILE } from '../constants.js';
 
@@ -490,7 +491,7 @@ export class DataMaidService {
             const prefix = CHAT_BACKUPS_PREFIX;
             const backups = await fs.promises.readdir(this.directories.backups, { withFileTypes: true });
             for (const file of backups) {
-                if (file.isFile() && file.name.startsWith(prefix)) {
+                if (file.isFile() && (file.name.startsWith(prefix) || parseMergedBackupsName(file.name, prefix) !== null)) {
                     result.push(path.join(this.directories.backups, file.name));
                 }
             }

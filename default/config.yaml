@@ -234,6 +234,12 @@ backups:
     # of a chat, then the newest one of each hour for a day, of each day for a month, and of each week before that.
     # The number of backups per chat is still limited by backups.common.numberOfBackups.
     spaceOutOldBackups: false
+    # Merge older backups into one file per chat, in which messages that are the same are only stored once. This makes the
+    # backups much smaller, and the data folder faster to archive. The 5 most recent backups of a chat are not merged.
+    # This changes existing backups: backups that were merged are deleted after the merged file was verified.
+    # Merged backups are still shown in the list of chat backups, but the original SillyTavern can't read them.
+    # Run "extract-chat-backups.sh" or "extract-chat-backups.bat" before switching back.
+    mergeOldBackups: false
     # Interval in milliseconds to throttle chat backups per user
     throttleInterval: 10000
 
