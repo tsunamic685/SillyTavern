@@ -673,6 +673,18 @@
                                         </select>
                                     </div>
                                 </div>
+                                <div data-source="openrouter,nanogpt" class="range-block">
+                                    <div class="range-block-title" data-i18n="[title]Request a processing tier from providers that support it (e.g. recent Google Gemini and OpenAI models). Flex is cheaper but may be slower or queued; Priority is faster but billed at a higher rate. Unsupported providers may ignore it or reject the request." title="Request a processing tier from providers that support it (e.g. recent Google Gemini and OpenAI models). Flex is cheaper but may be slower or queued; Priority is faster but billed at a higher rate. Unsupported providers may ignore it or reject the request.">
+                                        <span data-i18n="Service Tier">Service Tier</span>
+                                    </div>
+                                    <div class="wide100p">
+                                        <select id="openai_service_tier" class="text_pole">
+                                            <option value="auto" data-i18n="Auto">Auto</option>
+                                            <option value="flex" data-i18n="Flex (cheaper, slower)">Flex (cheaper, slower)</option>
+                                            <option value="priority" data-i18n="Priority (faster, pricier)">Priority (faster, pricier)</option>
+                                        </select>
+                                    </div>
+                                </div>
                                 <div data-source="openrouter">
                                     <span data-i18n="Max prompt cost:">Max prompt cost:</span> <span id="openrouter_max_prompt_cost" data-i18n="Unknown">Unknown</span>
                                 </div>

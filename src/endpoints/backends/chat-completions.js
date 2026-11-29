@@ -2345,6 +2345,10 @@ router.post('/generate', async function (request, response) {
                 bodyParams['route'] = 'fallback';
             }
 
+            if (request.body.service_tier) {
+                bodyParams['service_tier'] = request.body.service_tier;
+            }
+
             if (request.body.reasoning_effort) {
                 bodyParams['reasoning']['effort'] = request.body.reasoning_effort;
             }
@@ -2484,6 +2488,10 @@ router.post('/generate', async function (request, response) {
             if (request.body.nanogpt_payg_override) {
                 headers['X-Billing-Mode'] = 'paygo';
                 bodyParams['billing_mode'] = 'paygo';
+            }
+            if (request.body.service_tier) {
+                // NanoGPT prefers 'fast' over the legacy 'priority' alias
+                bodyParams['service_tier'] = request.body.service_tier === 'priority' ? 'fast' : request.body.service_tier;
             }
             if (request.body.enable_web_search && !/:online$/.test(request.body.model)) {
                 request.body.model = `${request.body.model}:online`;
