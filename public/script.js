@@ -8698,7 +8698,7 @@ async function displayChats(searchQuery, currentChat, displayName, avatarImg, se
     chatHistoryAbortController = abortController;
 
     // The character may be changed while the chats are loading
-    const avatarUrl = selected_group ? null : characters[this_chid].avatar;
+    const avatarUrl = selected_group ? null : characters[this_chid]?.avatar;
 
     /**
      * Fetches up to a number of chats, most recently modified first.
@@ -8825,6 +8825,8 @@ async function displayChats(searchQuery, currentChat, displayName, avatarImg, se
             loadMoreButton.on('click', async () => {
                 loadMoreButton.addClass('disabled');
                 await onLoadMore();
+                // Still there if loading failed
+                loadMoreButton.removeClass('disabled');
             });
             chatListElement.append(loadMoreButton);
         }

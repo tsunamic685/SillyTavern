@@ -116,6 +116,20 @@ describe('/chats/recent', () => {
         ]);
     });
 
+    test('does not treat chats of other characters with the same name as pinned', async () => {
+        const pinned = [{ file_name: 'same.jsonl', avatar: 'Bob.png' }];
+        expect(summarize(await post('/chats/recent', { max: 2, pinned }))).toEqual([
+            ['Bob.png', 'same.jsonl'],
+            ['group', 'g2.jsonl'],
+            ['Alice.png', 'same.jsonl'],
+        ]);
+        // Chats without a character
+        expect(summarize(await post('/chats/recent', { max: 1, pinned: [{ file_name: 'temp.jsonl', avatar: '' }] }))).toEqual([
+            [null, 'temp.jsonl'],
+            ['group', 'g2.jsonl'],
+        ]);
+    });
+
     test('includes metadata if requested', async () => {
         const [chat] = await post('/chats/recent', { max: 1, metadata: true });
         expect(chat.chat_metadata).toEqual({ time: 6000 });
