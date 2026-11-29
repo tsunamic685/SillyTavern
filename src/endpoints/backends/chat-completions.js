@@ -68,6 +68,7 @@ import {
 } from '../tokenizers.js';
 import { getVertexAIAuth, getProjectIdFromServiceAccount } from '../google.js';
 import { getCookieSecret } from '../../users.js';
+import { getLocalBackendParams, removeLocalBackendPrefill, tokenizeWithLocalBackend } from '../../local-backends.js';
 import { fetchGoogleModels, GoogleModelsHttpError } from './google-models.js';
 
 const API_OPENAI = 'https://api.openai.com/v1';
@@ -2410,6 +2411,7 @@ router.post('/generate', async function (request, response) {
                 bodyParams.logprobs = true;
             }
 
+            Object.assign(bodyParams, getLocalBackendParams(request.body.custom_backend, request.body.custom_backend_params));
             mergeObjectWithYaml(bodyParams, request.body.custom_include_body);
             mergeObjectWithYaml(headers, request.body.custom_include_headers);
             embedOpenRouterMedia(request.body.messages, { audio: true, video: false });
@@ -2705,6 +2707,9 @@ router.post('/generate', async function (request, response) {
             /** @type {any} */
             const json = await fetchResponse.json();
             console.debug('Chat Completion response:', json);
+            if (request.body.chat_completion_source === CHAT_COMPLETION_SOURCES.CUSTOM) {
+                removeLocalBackendPrefill(request.body.custom_backend, request.body.messages, json);
+            }
             return response.send(json);
         } else {
             const responseText = await fetchResponse.text();
@@ -2733,6 +2738,20 @@ router.post('/generate', async function (request, response) {
         } else {
             response.end();
         }
+    }
+});
+
+router.post('/custom/tokenize', async function (request, response) {
+    try {
+        const { text, backend, custom_url, custom_include_headers } = request.body;
+        const apiKey = readSecret(request.user.directories, SECRET_KEYS.CUSTOM, request.body.secret_id);
+        const headers = apiKey ? { 'Authorization': 'Bearer ' + apiKey } : {};
+        mergeObjectWithYaml(headers, custom_include_headers);
+        const ids = await tokenizeWithLocalBackend(backend, custom_url, String(text ?? ''), headers);
+        return response.send({ ids, count: ids.length });
+    } catch (error) {
+        console.warn('Local backend could not tokenize a text:', error.message);
+        return response.sendStatus(502);
     }
 });
 
