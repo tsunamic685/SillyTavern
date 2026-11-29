@@ -233,6 +233,17 @@ class WorldInfoBuffer {
     #startDepth = 0;
 
     /**
+     * @type {{ depth: number, injectCount: number, recurseCount: number, text: string }?} The last scan text without entry-specific additions.
+     * Buffers are only ever appended to, so the text is the same as long as the depth and the number of items are.
+     */
+    #textCache = null;
+
+    /**
+     * @type {{ text: string, lowerCase: string }} The last scanned text and its lowercase version, as all keys of an entry scan the same text
+     */
+    #lowerCaseCache = { text: '', lowerCase: '' };
+
+    /**
      * Initialize the buffer with the given messages.
      * @param {string[]} messages Array of messages to add to the buffer
      * @param {WIGlobalScanData} globalScanData Chat independent context to be scanned
@@ -271,6 +282,23 @@ class WorldInfoBuffer {
     }
 
     /**
+     * Same as `#transformString`, but remembers the result for the last scanned text.
+     * @param {string} haystack The text to scan
+     * @param {WIScanEntry} entry The entry that triggered the scan
+     * @returns {string} The transformed text
+     */
+    #transformHaystack(haystack, entry) {
+        const caseSensitive = entry.caseSensitive ?? world_info_case_sensitive;
+        if (caseSensitive) {
+            return haystack;
+        }
+        if (this.#lowerCaseCache.text !== haystack) {
+            this.#lowerCaseCache = { text: haystack, lowerCase: haystack.toLowerCase() };
+        }
+        return this.#lowerCaseCache.lowerCase;
+    }
+
+    /**
      * Gets all messages up to the given depth + recursion buffer.
      * @param {WIScanEntry} entry The entry that triggered the scan
      * @param {number} scanState The state of the scan
@@ -294,34 +322,49 @@ class WorldInfoBuffer {
 
         const MATCHER = '\x01';
         const JOINER = '\n' + MATCHER;
-        let result = MATCHER + this.#depthBuffer.slice(this.#startDepth, depth).join(JOINER);
+        let entryText = '';
 
         if (entry.matchPersonaDescription && this.#globalScanData.personaDescription) {
-            result += JOINER + this.#globalScanData.personaDescription;
+            entryText += JOINER + this.#globalScanData.personaDescription;
         }
         if (entry.matchCharacterDescription && this.#globalScanData.characterDescription) {
-            result += JOINER + this.#globalScanData.characterDescription;
+            entryText += JOINER + this.#globalScanData.characterDescription;
         }
         if (entry.matchCharacterPersonality && this.#globalScanData.characterPersonality) {
-            result += JOINER + this.#globalScanData.characterPersonality;
+            entryText += JOINER + this.#globalScanData.characterPersonality;
         }
         if (entry.matchCharacterDepthPrompt && this.#globalScanData.characterDepthPrompt) {
-            result += JOINER + this.#globalScanData.characterDepthPrompt;
+            entryText += JOINER + this.#globalScanData.characterDepthPrompt;
         }
         if (entry.matchScenario && this.#globalScanData.scenario) {
-            result += JOINER + this.#globalScanData.scenario;
+            entryText += JOINER + this.#globalScanData.scenario;
         }
         if (entry.matchCreatorNotes && this.#globalScanData.creatorNotes) {
-            result += JOINER + this.#globalScanData.creatorNotes;
+            entryText += JOINER + this.#globalScanData.creatorNotes;
         }
 
-        if (this.#injectBuffer.length > 0) {
+        const injectCount = this.#injectBuffer.length;
+        // Min activations should not include the recursion buffer
+        const recurseCount = scanState !== scan_state.MIN_ACTIVATIONS ? this.#recurseBuffer.length : 0;
+
+        // Entries usually scan the same text, so it doesn't have to be built again for each of them
+        const cache = this.#textCache;
+        if (!entryText && cache && cache.depth === depth && cache.injectCount === injectCount && cache.recurseCount === recurseCount) {
+            return cache.text;
+        }
+
+        let result = MATCHER + this.#depthBuffer.slice(this.#startDepth, depth).join(JOINER) + entryText;
+
+        if (injectCount > 0) {
             result += JOINER + this.#injectBuffer.join(JOINER);
         }
 
-        // Min activations should not include the recursion buffer
-        if (this.#recurseBuffer.length > 0 && scanState !== scan_state.MIN_ACTIVATIONS) {
+        if (recurseCount > 0) {
             result += JOINER + this.#recurseBuffer.join(JOINER);
+        }
+
+        if (!entryText) {
+            this.#textCache = { depth, injectCount, recurseCount, text: result };
         }
 
         return result;
@@ -342,7 +385,7 @@ class WorldInfoBuffer {
         }
 
         // Otherwise we do normal matching of plaintext with the chosen entry settings
-        haystack = this.#transformString(haystack, entry);
+        haystack = this.#transformHaystack(haystack, entry);
         const transformedString = this.#transformString(needle, entry);
         const matchWholeWords = entry.matchWholeWords ?? world_info_match_whole_words;
 
