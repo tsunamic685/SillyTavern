@@ -991,12 +991,16 @@ export function formatTime(seconds) {
  * countOccurrences('Hello, world!', 'x'); // 0
  */
 export function countOccurrences(string, character) {
+    // An empty string occurs at every position
+    if (character.length === 0) {
+        return string.length;
+    }
+
     let count = 0;
 
-    for (let i = 0; i < string.length; i++) {
-        if (string.substring(i, i + character.length) === character) {
-            count++;
-        }
+    // Overlapping occurrences are counted too
+    for (let i = string.indexOf(character); i !== -1; i = string.indexOf(character, i + 1)) {
+        count++;
     }
 
     return count;

@@ -1848,9 +1848,7 @@ export function messageFormatting(mes, ch_name, isSystem, isUser, messageId, san
         }
 
         const regexPlacement = getRegexPlacement();
-        const usableMessages = chat.map((x, index) => ({ message: x, index: index })).filter(x => !x.message.is_system);
-        const indexOf = usableMessages.findIndex(x => x.index === Number(messageId));
-        const depth = messageId >= 0 && indexOf !== -1 ? (usableMessages.length - indexOf - 1) : undefined;
+        const depth = getMessageDepth(messageId);
 
         mes = MessageFormatter.runStage(MessageFormatter.stage.BEFORE_REGEX, mes,
             { ch_name, isSystem, isUser, messageId, isReasoning },
@@ -1968,6 +1966,27 @@ export function messageFormatting(mes, ch_name, isSystem, isUser, messageId, san
     mes = decodeStyleTags(mes, { prefix: '.mes_text ' });
 
     return mes;
+}
+
+/**
+ * Gets the depth of a chat message, which is the number of non-system messages after it.
+ * @param {number} messageId Message ID
+ * @returns {number|undefined} Message depth. Undefined if the message doesn't exist or is a system message.
+ */
+function getMessageDepth(messageId) {
+    const index = Number(messageId);
+
+    if (!(index >= 0) || !chat[index] || chat[index].is_system) {
+        return undefined;
+    }
+
+    let depth = 0;
+    for (let i = index + 1; i < chat.length; i++) {
+        if (!chat[i].is_system) {
+            depth++;
+        }
+    }
+    return depth;
 }
 
 /**
@@ -3600,7 +3619,7 @@ class StreamingProcessor {
         if (continueOnReasoning) {
             await this.reasoningHandler.process(messageId, false, this.promptReasoning);
         }
-        this.reasoningHandler.updateDom(messageId);
+        this.reasoningHandler.updateDom(messageId, { skipUnchanged: true });
     }
 
     #updateMessageBlockVisibility() {
