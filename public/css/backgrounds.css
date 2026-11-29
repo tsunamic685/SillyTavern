@@ -41,7 +41,7 @@
 }
 
 /* This is the main flex container for the entire drawer */
-.drawer-content.openDrawer.bg-drawer-layout {
+.drawer-content:is(.openDrawer, .closingDrawer).bg-drawer-layout {
     display: flex;
 }
 
