@@ -838,10 +838,8 @@ async function rearrangeChat(chat, _contextSize, _abort, type) {
         queriedMessages.sort((a, b) => queryHashes.indexOf(getStringHash(substituteParams(b.mes))) - queryHashes.indexOf(getStringHash(substituteParams(a.mes))));
 
         // Remove queried messages from the original chat array
-        for (const message of chat) {
-            if (queriedMessages.includes(message)) {
-                chat.splice(chat.indexOf(message), 1);
-            }
+        for (const message of queriedMessages) {
+            chat.splice(chat.indexOf(message), 1);
         }
 
         if (queriedMessages.length === 0) {

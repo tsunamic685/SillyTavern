@@ -386,8 +386,8 @@ async function queryCollection(directories, collectionId, source, sourceSettings
     const store = await getIndex(directories, collectionId, source, sourceSettings);
     const vector = await getVector(source, sourceSettings, searchText, true, directories);
 
-    const result = await store.queryItems(vector, topK);
-    const metadata = result.filter(x => x.score >= threshold).map(x => x.item.metadata);
+    const result = (await store.queryItems(vector, topK)).filter(x => x.score >= threshold);
+    const metadata = result.map(x => x.item.metadata);
     const hashes = result.map(x => Number(x.item.metadata.hash));
     return { metadata, hashes };
 }
