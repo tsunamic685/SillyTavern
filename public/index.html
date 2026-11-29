@@ -800,6 +800,34 @@
                                         </div>
                                     </div>
                                 </div>
+                                <div id="local_samplers_block" class="wide100p" style="display: none;">
+                                    <div class="range-block">
+                                        <div class="range-block-title" data-i18n="Model Thinking">Model Thinking</div>
+                                        <div class="wide100p">
+                                            <select id="local_thinking" class="text_pole">
+                                                <option value="auto" data-i18n="Auto">Auto</option>
+                                                <option value="on" data-i18n="On">On</option>
+                                                <option value="off" data-i18n="Off">Off</option>
+                                            </select>
+                                        </div>
+                                        <div class="toggle-description justifyLeft" data-i18n="Only works with models that can turn thinking on and off.">
+                                            Only works with models that can turn thinking on and off.
+                                        </div>
+                                    </div>
+                                    <div class="inline-drawer wide100p">
+                                        <div class="inline-drawer-toggle inline-drawer-header">
+                                            <b data-i18n="Local Samplers">Local Samplers</b>
+                                            <div class="fa-solid fa-circle-chevron-down inline-drawer-icon down"></div>
+                                        </div>
+                                        <div class="inline-drawer-content">
+                                            <div id="local_samplers_reset" class="menu_button menu_button_icon">
+                                                <i class="fa-solid fa-rotate-left"></i>
+                                                <span data-i18n="Reset to defaults">Reset to defaults</span>
+                                            </div>
+                                            <div id="local_samplers_list"></div>
+                                        </div>
+                                    </div>
+                                </div>
                                 <div class="range-block" data-source="openrouter,nanogpt">
                                     <div class="range-block-title" data-i18n="Top A">
                                         Top A
@@ -3828,6 +3856,17 @@
                                     <span data-i18n="Doesn't work? Try adding">Doesn't work? Try adding</span> <code>/v1</code> <span data-i18n="at the end!">at the end!</span>
                                     <b data-i18n="completions note prefix"></b><code>/chat/completions</code> <b data-i18n="suffix will be added automatically.">suffix will be added automatically.</b>
                                 </small>
+                            </div>
+                            <h4 data-i18n="Backend">Backend</h4>
+                            <div class="flex-container">
+                                <select id="custom_backend" class="text_pole">
+                                    <option value="generic" data-i18n="Generic">Generic</option>
+                                    <option value="llamacpp">llama.cpp</option>
+                                    <option value="koboldcpp">KoboldCpp</option>
+                                </select>
+                            </div>
+                            <div>
+                                <small data-i18n="Shows the settings of the backend and uses its tokenizer. Saved for this endpoint URL.">Shows the settings of the backend and uses its tokenizer. Saved for this endpoint URL.</small>
                             </div>
                             <h4>
                                 <span data-i18n="Custom API Key">Custom API Key</span>
