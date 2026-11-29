@@ -1170,6 +1170,8 @@ export function getEntitiesList({ doFilter = false, doSort = true } = {}) {
 
     // First run filters, that will hide what should never be displayed
     if (doFilter) {
+        // Folders are filtered before the final run clears the scores, so they would also use those of the previous search
+        entitiesFilter.clearScoreCache();
         entities = filterByTagState(entities);
     }
 
