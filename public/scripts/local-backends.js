@@ -1,7 +1,9 @@
-import { event_types, eventSource, main_api, online_status, saveSettingsDebounced, substituteParams } from '../script.js';
+import { event_types, eventSource, getRequestHeaders, main_api, online_status, saveSettingsDebounced, substituteParams } from '../script.js';
+import { debounce_timeout } from './constants.js';
 import { t } from './i18n.js';
 import { createLocalBackendParams, isLocalBackend, LOCAL_BACKENDS, LOCAL_SAMPLERS, normalizeBackendUrl, normalizeLocalSamplers, THINKING_MODES } from './local-backends-params.js';
-import { chat_completion_sources, oai_settings } from './openai.js';
+import { chat_completion_sources, oai_settings, updateFeatureSupportFlags } from './openai.js';
+import { debounce } from './utils.js';
 
 /** How long to use other tokenizers after the backend failed to tokenize a text, in milliseconds */
 const TOKENIZER_RETRY_DELAY = 30 * 1000;
@@ -10,6 +12,9 @@ const TOKENIZER_RETRY_DELAY = 30 * 1000;
 const TOKENS_PER_MESSAGE = 5;
 
 let tokenizerFailedAt = 0;
+
+/** @type {{ name: string, image: boolean, audio: boolean }?} Media that the current model supports */
+let capabilities = null;
 
 /**
  * Gets the local backend of the Custom source. It is saved for each URL, so it can't be used for another server by mistake
@@ -79,6 +84,49 @@ export function getLocalTokenizerName(settings = oai_settings) {
 }
 
 /**
+ * Checks whether the model of the local backend supports a type of media.
+ * @param {'image'|'audio'} type Type of media
+ * @returns {boolean} True if it's supported or unknown
+ */
+export function isLocalMediaSupported(type) {
+    if (!isLocalBackend(getLocalBackend()) || capabilities?.name !== getLocalTokenizerName()) {
+        return true;
+    }
+    return capabilities[type];
+}
+
+/**
+ * Asks the local backend which types of media its model supports.
+ * @returns {Promise<void>}
+ */
+export async function refreshLocalCapabilities() {
+    if (!isLocalBackend(getLocalBackend()) || !oai_settings.media_inlining) {
+        return;
+    }
+
+    const name = getLocalTokenizerName();
+    try {
+        const response = await fetch('/api/backends/chat-completions/custom/capabilities', {
+            method: 'POST',
+            headers: getRequestHeaders(),
+            body: JSON.stringify({
+                backend: getLocalBackend(),
+                custom_url: oai_settings.custom_url,
+                model: oai_settings.custom_model,
+                custom_include_headers: substituteParams(oai_settings.custom_include_headers),
+            }),
+        });
+        const data = response.ok ? await response.json() : null;
+        capabilities = data?.capabilities ? { name, ...data.capabilities } : null;
+    } catch (error) {
+        console.warn('Could not get the capabilities of the local backend.', error);
+        capabilities = null;
+    }
+
+    updateFeatureSupportFlags();
+}
+
+/**
  * Creates request options for tokenizing a text.
  * @param {string} text Text to tokenize
  * @param {object} settings Chat Completion settings
@@ -92,6 +140,7 @@ function getTokenizerRequest(text, settings) {
             text: text,
             backend: getLocalBackend(settings),
             custom_url: settings.custom_url,
+            model: settings.custom_model,
             custom_include_headers: substituteParams(settings.custom_include_headers),
         }),
         dataType: 'json',
@@ -328,8 +377,12 @@ export function initLocalBackends() {
 
         tokenizerFailedAt = 0;
         updateLocalBackendControls();
+        updateFeatureSupportFlags();
+        refreshLocalCapabilities();
         saveSettingsDebounced();
     });
+
+    $('#custom_model_id').on('input', debounce(() => refreshLocalCapabilities(), debounce_timeout.relaxed));
 
     $('#local_thinking').on('change', function () {
         const value = String($(this).val());
@@ -344,5 +397,9 @@ export function initLocalBackends() {
     });
 
     eventSource.on(event_types.OAI_PRESET_CHANGED_AFTER, () => updateLocalBackendControls());
-    eventSource.on(event_types.ONLINE_STATUS_CHANGED, () => { tokenizerFailedAt = 0; });
+    eventSource.on(event_types.ONLINE_STATUS_CHANGED, () => {
+        tokenizerFailedAt = 0;
+        // Not returned, so that nothing waits for the backend
+        void refreshLocalCapabilities();
+    });
 }
