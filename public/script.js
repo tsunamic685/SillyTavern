@@ -8559,14 +8559,24 @@ export function getCurrentChatDetails() {
 
 const CHAT_HISTORY_LIMIT_KEY = 'ChatHistoryLimit';
 const CHAT_HISTORY_LIMIT_DEFAULT = 100;
-// Number of chats shown first while the rest of the chat history is loading
-const CHAT_HISTORY_FIRST_BATCH = 25;
+// Number of chats shown first while the rest of the chat history is loading. The most recently modified chats are not
+// always the ones with the most recent messages, so there are enough of them to have the top of the list complete.
+const CHAT_HISTORY_FIRST_BATCH = 100;
+// How long the chat history may add rows before the browser can do something else, in milliseconds
+const CHAT_HISTORY_RENDER_BUDGET = 8;
 
 /**
  * Aborts the previous chat history request when a new one is started.
  * @type {AbortController|null}
  */
 let chatHistoryAbortController = null;
+
+/**
+ * Stops loading the rest of the chat history, when the menu is closed.
+ */
+export function cancelChatHistoryLoading() {
+    chatHistoryAbortController?.abort();
+}
 
 /**
  * Gets the user's preferred maximum number of chats to load in the chat history menu.
@@ -8587,8 +8597,11 @@ function getChatHistoryLimit() {
  * the HTML. It also has a built-in search functionality that allows filtering the
  * displayed chats based on a search query.
  * @param {string[]} hightlightNames - An array of chat names to highlight
+ * @param {object} [options] - Options
+ * @param {() => void} [options.onFirstRender] - Called when the first chats are shown, while the others may still be loading
+ * @returns {Promise<void>} Resolves when all chats are shown
  */
-export async function displayPastChats(hightlightNames = []) {
+export async function displayPastChats(hightlightNames = [], { onFirstRender = null } = {}) {
     $('#select_chat_div').empty();
     $('#select_chat_search').val('').off('input');
 
@@ -8601,17 +8614,30 @@ export async function displayPastChats(hightlightNames = []) {
     let pageSize = getChatHistoryLimit();
     let limit = pageSize;
 
+    const onOpened = () => {
+        onFirstRender?.();
+
+        // UX convenience: Focus the search field when the Manage Chat Files view opens.
+        setTimeout(function () {
+            const textSearchElement = $('#select_chat_search');
+            textSearchElement.trigger('click').trigger('focus').trigger('select');
+        }, 200);
+    };
+
     /**
      * @param {string} searchQuery Search query
      * @param {string[]} highlightNames Chat names to highlight
-     * @param {boolean} [keepScroll=false] Keep the list's scroll position
+     * @param {object} [options] Options
+     * @param {boolean} [options.keepScroll=false] Keep the list's scroll position
+     * @param {() => void} [options.onFirstRender] Called when the first chats are shown
      */
-    const render = (searchQuery, highlightNames, keepScroll = false) => displayChats(searchQuery, currentChat, displayName, avatarImg, selected_group, highlightNames, {
+    const render = (searchQuery, highlightNames, { keepScroll = false, onFirstRender = null } = {}) => displayChats(searchQuery, currentChat, displayName, avatarImg, selected_group, highlightNames, {
         limit,
         keepScroll,
+        onFirstRender,
         onLoadMore: () => {
             limit += pageSize;
-            return render(searchQuery, [], true);
+            return render(searchQuery, [], { keepScroll: true });
         },
     });
 
@@ -8621,8 +8647,6 @@ export async function displayPastChats(hightlightNames = []) {
         accountStorage.setItem(CHAT_HISTORY_LIMIT_KEY, String(pageSize));
         render(String($('#select_chat_search').val() ?? ''), []);
     });
-
-    await render('', hightlightNames);
 
     const debouncedDisplay = debounce((searchQuery) => {
         limit = pageSize;
@@ -8635,13 +8659,10 @@ export async function displayPastChats(hightlightNames = []) {
         debouncedDisplay(searchQuery);
     });
 
-    // UX convenience: Focus the search field when the Manage Chat Files view opens.
-    setTimeout(function () {
-        const textSearchElement = $('#select_chat_search');
-        textSearchElement.trigger('click').trigger('focus').trigger('select');
-    }, 200);
-
     addChatBackupsBrowser();
+
+    // Everything above has to work while the chats are still being loaded
+    await render('', hightlightNames, { onFirstRender: onOpened });
 }
 
 /**
@@ -8667,10 +8688,13 @@ function getChatHistoryLimitFromValue(value) {
  * @param {boolean} [options.keepScroll=false] Keep the list's scroll position
  * @param {() => Promise<void>} [options.onLoadMore] Called when "Load more" is clicked
  */
-async function displayChats(searchQuery, currentChat, displayName, avatarImg, selected_group, highlightNames, { limit = 0, keepScroll = false, onLoadMore = null } = {}) {
+async function displayChats(searchQuery, currentChat, displayName, avatarImg, selected_group, highlightNames, { limit = 0, keepScroll = false, onLoadMore = null, onFirstRender = null } = {}) {
     chatHistoryAbortController?.abort();
     const abortController = new AbortController();
     chatHistoryAbortController = abortController;
+
+    // The character may be changed while the chats are loading
+    const avatarUrl = selected_group ? null : characters[this_chid].avatar;
 
     /**
      * Fetches up to a number of chats, most recently modified first.
@@ -8684,7 +8708,7 @@ async function displayChats(searchQuery, currentChat, displayName, avatarImg, se
             signal: abortController.signal,
             body: JSON.stringify({
                 query: searchQuery,
-                avatar_url: selected_group ? null : characters[this_chid].avatar,
+                avatar_url: avatarUrl,
                 group_id: selected_group || null,
                 // Ask for one extra chat to know whether there are more to load
                 limit: count > 0 ? count + 1 : undefined,
@@ -8703,46 +8727,90 @@ async function displayChats(searchQuery, currentChat, displayName, avatarImg, se
         return { chats: hasMore ? chats.slice(0, count) : chats, hasMore };
     };
 
+    const chatListElement = $('#select_chat_div');
+
     /**
-     * Renders the chat list.
+     * Rows that are already in the list. Rows are only added, so that the list doesn't move while the user looks at it.
+     * @type {Map<string, JQuery<HTMLElement>>}
+     */
+    const rows = new Map();
+
+    if (keepScroll) {
+        chatListElement.children('.select_chat_block_wrapper').each(function () {
+            rows.set($(this).find('.select_chat_block').attr('file_name'), $(this));
+        });
+    }
+
+    /**
+     * Creates the row of a chat.
+     * @param {any} chat Chat
+     * @param {import('moment').Moment} date Date of the last message
+     * @returns {JQuery<HTMLElement>} Row
+     */
+    const createRow = (chat, date) => {
+        const template = $('#past_chat_template .select_chat_block_wrapper').clone();
+        template.find('.select_chat_block').attr('file_name', chat.file_name);
+        template.find('.avatar img').attr('src', avatarImg);
+        template.find('.select_chat_block_filename').text(chat.file_name);
+        template.find('.chat_file_size').text(`(${chat.file_size},`);
+        template.find('.chat_messages_num').text(`${chat.message_count} 💬)`);
+        template.find('.select_chat_block_mes').text(chat.preview_message);
+        template.find('.PastChat_cross').attr('file_name', chat.file_name);
+        template.find('.chat_messages_date').text(date.format('lll'));
+
+        if (currentChat === chat.file_name) {
+            template.find('.select_chat_block').attr('highlight', String(true));
+        }
+
+        return template;
+    };
+
+    /**
+     * Adds the missing rows to the chat list.
      * @param {any[]} chats Chats to show
      * @param {object} options Options
      * @param {boolean} options.hasMore Whether to show the "Load more" button
      * @param {boolean} options.isPartial Whether more chats of this page are still being loaded
-     * @param {boolean} options.keepScroll Keep the list's scroll position
      * @param {string[]} options.highlightNames Chat names to highlight
+     * @returns {Promise<void>}
      */
-    const renderChats = (chats, { hasMore, isPartial, keepScroll, highlightNames }) => {
-        const chatListElement = $('#select_chat_div');
-        const scrollTop = chatListElement.scrollTop();
-        chatListElement.empty();
+    const renderChats = async (chats, { hasMore, isPartial, highlightNames }) => {
+        if (rows.size === 0) {
+            chatListElement.empty();
+        }
 
-        chats.sort((a, b) => sortMoments(timestampToMoment(a.last_mes), timestampToMoment(b.last_mes)));
+        const items = chats.map(chat => ({ chat, date: timestampToMoment(chat.last_mes) }));
+        items.sort((a, b) => sortMoments(a.date, b.date));
 
-        for (const chat of chats) {
-            const isSelected = currentChat === chat.file_name;
-            const template = $('#past_chat_template .select_chat_block_wrapper').clone();
-            template.find('.select_chat_block').attr('file_name', chat.file_name);
-            template.find('.avatar img').attr('src', avatarImg);
-            template.find('.select_chat_block_filename').text(chat.file_name);
-            template.find('.chat_file_size').text(`(${chat.file_size},`);
-            template.find('.chat_messages_num').text(`${chat.message_count} 💬)`);
-            template.find('.select_chat_block_mes').text(chat.preview_message);
-            template.find('.PastChat_cross').attr('file_name', chat.file_name);
-            template.find('.chat_messages_date').text(timestampToMoment(chat.last_mes).format('lll'));
+        /** @type {JQuery<HTMLElement>|null} */
+        let previousRow = null;
+        let sliceStart = performance.now();
 
-            if (isSelected) {
-                template.find('.select_chat_block').attr('highlight', String(true));
+        for (const { chat, date } of items) {
+            let row = rows.get(chat.file_name);
+            if (!row) {
+                row = createRow(chat, date);
+                rows.set(chat.file_name, row);
+                previousRow ? row.insertAfter(previousRow) : row.prependTo(chatListElement);
+
+                if (Array.isArray(highlightNames) && highlightNames.includes(chat.file_name)) {
+                    const templateOffset = row.offset().top - row.parent().offset().top;
+                    chatListElement.scrollTop(templateOffset);
+                    flashHighlight(row, debounce_timeout.extended);
+                }
             }
+            previousRow = row;
 
-            chatListElement.append(template);
-
-            if (Array.isArray(highlightNames) && highlightNames.includes(chat.file_name)) {
-                const templateOffset = template.offset().top - template.parent().offset().top;
-                chatListElement.scrollTop(templateOffset);
-                flashHighlight(template, debounce_timeout.extended);
+            if (performance.now() - sliceStart > CHAT_HISTORY_RENDER_BUDGET) {
+                await delay(0);
+                if (abortController.signal.aborted) {
+                    return;
+                }
+                sliceStart = performance.now();
             }
         }
+
+        chatListElement.children(':not(.select_chat_block_wrapper)').remove();
 
         if (isPartial) {
             chatListElement.append('<div class="select_chat_loading"><i class="fa-solid fa-spinner fa-spin-pulse"></i></div>');
@@ -8756,10 +8824,6 @@ async function displayChats(searchQuery, currentChat, displayName, avatarImg, se
             });
             chatListElement.append(loadMoreButton);
         }
-
-        if (keepScroll) {
-            chatListElement.scrollTop(scrollTop);
-        }
     };
 
     try {
@@ -8771,16 +8835,17 @@ async function displayChats(searchQuery, currentChat, displayName, avatarImg, se
             if (abortController.signal.aborted) {
                 return;
             }
-            if (!firstBatch.hasMore) {
-                renderChats(firstBatch.chats, { hasMore: false, isPartial: false, keepScroll, highlightNames });
-                return;
-            }
             const names = firstBatch.chats.map(chat => chat.file_name);
             const highlightNow = highlightNames?.filter(name => names.includes(name)) ?? [];
-            renderChats(firstBatch.chats, { hasMore: false, isPartial: true, keepScroll, highlightNames: highlightNow });
-            // Keep the scroll position from now on, and don't flash the same chat twice
-            keepScroll = true;
-            highlightNames = highlightNames?.filter(name => !highlightNow.includes(name)) ?? [];
+            await renderChats(firstBatch.chats, { hasMore: false, isPartial: firstBatch.hasMore, highlightNames: highlightNow });
+            if (abortController.signal.aborted) {
+                return;
+            }
+            onFirstRender?.();
+            onFirstRender = null;
+            if (!firstBatch.hasMore) {
+                return;
+            }
         }
 
         const page = await fetchChats(limit);
@@ -8788,13 +8853,18 @@ async function displayChats(searchQuery, currentChat, displayName, avatarImg, se
         if (abortController.signal.aborted) {
             return;
         }
-        renderChats(page.chats, { hasMore: page.hasMore, isPartial: false, keepScroll, highlightNames });
+        await renderChats(page.chats, { hasMore: page.hasMore, isPartial: false, highlightNames });
+        if (!abortController.signal.aborted) {
+            onFirstRender?.();
+        }
     } catch (error) {
         if (error?.name === 'AbortError') {
             return;
         }
         console.error('Error loading chats:', error);
         toastr.error('Could not load chat data. Try reloading the page.');
+        chatListElement.children('.select_chat_loading').remove();
+        onFirstRender?.();
     } finally {
         if (chatHistoryAbortController === abortController) {
             chatHistoryAbortController = null;
@@ -11769,19 +11839,22 @@ jQuery(async function () {
                 await openPermanentAssistantCard();
             }
             if ((selected_group && !is_group_generating) || (this_chid !== undefined && !is_send_press) || fromSlashCommand) {
-                await displayPastChats();
-                //this is just to avoid the shadow for past chat view when using /delchat
-                //however, the dialog popup still gets one..
-                if (!fromSlashCommand) {
-                    console.log('displaying shadow');
-                    $('#shadow_select_chat_popup').css('display', 'block');
-                    $('#shadow_select_chat_popup').css('opacity', 0.0);
-                    $('#shadow_select_chat_popup').transition({
-                        opacity: 1.0,
-                        duration: animation_duration,
-                        easing: animation_easing,
-                    });
-                }
+                const showPopup = () => {
+                    //this is just to avoid the shadow for past chat view when using /delchat
+                    //however, the dialog popup still gets one..
+                    if (!fromSlashCommand) {
+                        console.log('displaying shadow');
+                        $('#shadow_select_chat_popup').css('display', 'block');
+                        $('#shadow_select_chat_popup').css('opacity', 0.0);
+                        $('#shadow_select_chat_popup').transition({
+                            opacity: 1.0,
+                            duration: animation_duration,
+                            easing: animation_easing,
+                        });
+                    }
+                };
+                // Open the menu with the most recent chats, and load the others while it's open
+                await displayPastChats([], { onFirstRender: showPopup });
             }
         } else if (id == 'option_start_new_chat') {
             if ((selected_group || this_chid !== undefined) && !is_send_press) {
@@ -11976,6 +12049,7 @@ jQuery(async function () {
     //////////////////////////////////////////////////////////////
 
     $('#select_chat_cross').on('click', function () {
+        cancelChatHistoryLoading();
         $('#shadow_select_chat_popup').transition({
             opacity: 0,
             duration: animation_duration,
