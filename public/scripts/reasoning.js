@@ -1329,6 +1329,11 @@ function setReasoningEventHandlers() {
         }
 
         const textarea = messageBlock.find('.reasoning_edit_textarea');
+        // Already saved, otherwise the missing value would be saved as text
+        if (textarea.length === 0) {
+            return;
+        }
+
         let newReasoning = String(textarea.val());
         newReasoning = substituteParams(newReasoning);
         textarea.remove();
