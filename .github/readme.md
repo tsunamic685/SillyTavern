@@ -93,6 +93,7 @@ These are all changes on the `develop` branch compared to SillyTavern 1.19.1 (`8
 * **World Info:** scanned text is reused between keys and entries. Filtering search results of entries and personas is faster too.
 * **Token counting:** the server only returns the count when that is all that's needed, and the token cache is only saved when it has changed.
 * **Character cards:** cards read from the disk cache are kept in memory, and card images are written faster.
+* **Startup:** the app no longer waits for the image generation service, and the files of extensions are preloaded.
 * **Interface:** more compiled selectors are cached, which makes typing and clicking more responsive.
 
 ### World Info compatibility
