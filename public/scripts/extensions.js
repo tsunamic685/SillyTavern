@@ -562,11 +562,42 @@ async function getManifests(names) {
 }
 
 /**
+ * Starts downloading the scripts and styles of the extensions that can be activated. Extensions are activated one by one,
+ * so without this, every extension would have to wait for its own downloads. Doesn't run or apply the files.
+ * @returns {void}
+ */
+function preloadExtensions() {
+    for (const [name, manifest] of Object.entries(manifests)) {
+        const isMissingModules = Array.isArray(manifest.requires) && !isSubsetOf(modules, manifest.requires);
+        if (activeExtensions.has(name) || extension_settings.disabledExtensions.includes(name) || isMissingModules) {
+            continue;
+        }
+
+        if (manifest.js) {
+            addPreloadLink({ rel: 'modulepreload', href: `/scripts/extensions/${name}/${manifest.js}` });
+        }
+
+        if (manifest.css) {
+            addPreloadLink({ rel: 'preload', as: 'style', href: `/scripts/extensions/${name}/${manifest.css}` });
+        }
+    }
+
+    /**
+     * Adds a preload link to the document.
+     * @param {Partial<HTMLLinkElement>} properties Link properties
+     */
+    function addPreloadLink(properties) {
+        document.head.appendChild(Object.assign(document.createElement('link'), properties));
+    }
+}
+
+/**
  * Tries to activate all available extensions that are not already active.
  * @returns {Promise<void>}
  */
 async function activateExtensions() {
     extensionLoadErrors.clear();
+    preloadExtensions();
     const clientVersion = CLIENT_VERSION.split(':')[1];
     const extensions = Object.entries(manifests).sort((a, b) => sortManifestsByOrder(a[1], b[1]));
     const extensionNames = extensions.map(x => x[0]);
