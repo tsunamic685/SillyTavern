@@ -108,7 +108,7 @@ function makeDir(name) {
 let saveCounter = 0;
 async function saveAndBackUp(backupsDir, name, message) {
     const chatsDir = makeDir('chats-' + path.basename(backupsDir));
-    await chats.trySaveChat(makeChat(message), path.join(chatsDir, `${name}.jsonl`), true, `user-${saveCounter++}`, name, backupsDir);
+    await chats.trySaveChat(makeChat(message), path.join(chatsDir, `${name}.jsonl`), false, `user-${saveCounter++}`, name, backupsDir);
     await backups.waitForChatBackups();
 }
 

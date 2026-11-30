@@ -122,34 +122,34 @@ describe('local backend requests', () => {
 
     test('capabilities', async () => {
         reply = { status: 200, body: { modalities: { vision: true, audio: false } } };
-        expect(await getLocalBackendCapabilities('llamacpp', url, { 'Authorization': 'Bearer x' }, 'a/b')).toEqual({ image: true, audio: false });
+        expect(await getLocalBackendCapabilities('llamacpp', { url, headers: { 'Authorization': 'Bearer x' } }, 'a/b')).toEqual({ image: true, audio: false });
         expect(received).toMatchObject({ url: '/props?model=a%2Fb&autoload=false', authorization: 'Bearer x' });
 
         reply = { status: 200, body: { vision: false, audio: true } };
-        expect(await getLocalBackendCapabilities('koboldcpp', url, {})).toEqual({ image: false, audio: true });
+        expect(await getLocalBackendCapabilities('koboldcpp', { url, headers: {} })).toEqual({ image: false, audio: true });
         expect(received.url).toBe('/api/extra/version');
     });
 
     test('capabilities of old or failing servers are unknown', async () => {
         reply = { status: 200, body: {} };
-        expect(await getLocalBackendCapabilities('llamacpp', url, {})).toBeNull();
-        expect(await getLocalBackendCapabilities('koboldcpp', url, {})).toBeNull();
+        expect(await getLocalBackendCapabilities('llamacpp', { url, headers: {} })).toBeNull();
+        expect(await getLocalBackendCapabilities('koboldcpp', { url, headers: {} })).toBeNull();
         reply = { status: 500, body: {} };
-        await expect(getLocalBackendCapabilities('llamacpp', url, {})).rejects.toThrow();
-        await expect(getLocalBackendCapabilities('generic', url, {})).rejects.toThrow();
+        await expect(getLocalBackendCapabilities('llamacpp', { url, headers: {} })).rejects.toThrow();
+        await expect(getLocalBackendCapabilities('generic', { url, headers: {} })).rejects.toThrow();
     });
 
     test('tokens', async () => {
         reply = { status: 200, body: { tokens: [1, 2] } };
-        expect(await tokenizeWithLocalBackend('llamacpp', url, 'a', {}, 'm')).toEqual([1, 2]);
+        expect(await tokenizeWithLocalBackend('llamacpp', { url, headers: {} }, 'a', 'm')).toEqual([1, 2]);
         expect(received).toMatchObject({ url: '/tokenize', body: { model: 'm', content: 'a', add_special: false } });
 
         reply = { status: 200, body: { value: 2, ids: [3, 4] } };
-        expect(await tokenizeWithLocalBackend('koboldcpp', url, 'a', {})).toEqual([3, 4]);
+        expect(await tokenizeWithLocalBackend('koboldcpp', { url, headers: {} }, 'a')).toEqual([3, 4]);
         expect(received).toMatchObject({ url: '/api/extra/tokencount', body: { prompt: 'a', special: false } });
 
         reply = { status: 200, body: { tokens: ['x'] } };
-        await expect(tokenizeWithLocalBackend('llamacpp', url, 'a', {})).rejects.toThrow();
-        await expect(tokenizeWithLocalBackend('constructor', url, 'a', {})).rejects.toThrow();
+        await expect(tokenizeWithLocalBackend('llamacpp', { url, headers: {} }, 'a')).rejects.toThrow();
+        await expect(tokenizeWithLocalBackend('constructor', { url, headers: {} }, 'a')).rejects.toThrow();
     });
 });

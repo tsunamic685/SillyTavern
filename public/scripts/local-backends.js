@@ -1,8 +1,9 @@
 import { event_types, eventSource, getRequestHeaders, main_api, online_status, saveSettingsDebounced, substituteParams } from '../script.js';
 import { debounce_timeout } from './constants.js';
+import { getCustomAuth } from './custom-providers.js';
 import { t } from './i18n.js';
 import { createLocalBackendParams, isLocalBackend, LOCAL_BACKENDS, LOCAL_SAMPLERS, normalizeBackendUrl, normalizeLocalSamplers, THINKING_MODES } from './local-backends-params.js';
-import { chat_completion_sources, oai_settings, updateFeatureSupportFlags } from './openai.js';
+import { applyCustomProviderControls, chat_completion_sources, oai_settings, updateFeatureSupportFlags } from './openai.js';
 import { debounce } from './utils.js';
 
 /** How long to use other tokenizers after the backend failed to tokenize a text, in milliseconds */
@@ -114,6 +115,7 @@ export async function refreshLocalCapabilities() {
                 custom_url: oai_settings.custom_url,
                 model: oai_settings.custom_model,
                 custom_include_headers: substituteParams(oai_settings.custom_include_headers),
+                custom_auth: getCustomAuth(oai_settings),
             }),
         });
         const data = response.ok ? await response.json() : null;
@@ -127,7 +129,7 @@ export async function refreshLocalCapabilities() {
 }
 
 /**
- * Creates request options for tokenizing a text.
+ * Creates request options for tokenizing a text. Throws an error if no key was chosen for the connection.
  * @param {string} text Text to tokenize
  * @param {object} settings Chat Completion settings
  * @returns {object} Request options
@@ -142,6 +144,7 @@ function getTokenizerRequest(text, settings) {
             custom_url: settings.custom_url,
             model: settings.custom_model,
             custom_include_headers: substituteParams(settings.custom_include_headers),
+            custom_auth: getCustomAuth(settings),
         }),
         dataType: 'json',
         contentType: 'application/json',
@@ -189,12 +192,16 @@ export function getLocalTokens(text) {
 
     /** @type {number[]|null} */
     let ids = null;
-    jQuery.ajax({
-        ...getTokenizerRequest(text, oai_settings),
-        async: false,
-        success: (data) => { ids = data.ids; },
-        error: onTokenizerError,
-    });
+    try {
+        jQuery.ajax({
+            ...getTokenizerRequest(text, oai_settings),
+            async: false,
+            success: (data) => { ids = data.ids; },
+            error: onTokenizerError,
+        });
+    } catch (error) {
+        onTokenizerError(error);
+    }
     return ids;
 }
 
@@ -341,7 +348,6 @@ function setSampler(key, value) {
  */
 export function updateLocalBackendControls() {
     const backend = getLocalBackend();
-    const isCustom = oai_settings.chat_completion_source === chat_completion_sources.CUSTOM;
     const isLocal = isLocalBackend(backend);
 
     // Also replaces the object, as it may belong to a preset
@@ -356,10 +362,7 @@ export function updateLocalBackendControls() {
         $(`#local_sampler_${sampler.key}, #local_sampler_${sampler.key}_counter`).val(oai_settings.local_samplers[sampler.key]);
     }
 
-    // Other sources show or hide these by themselves
-    if (isCustom) {
-        $('#top_k_openai, #min_p_openai, #repetition_penalty_openai').closest('.range-block').toggle(isLocal);
-    }
+    applyCustomProviderControls();
 }
 
 /**
@@ -402,6 +405,10 @@ export function initLocalBackends() {
     });
 
     eventSource.on(event_types.OAI_PRESET_CHANGED_AFTER, () => updateLocalBackendControls());
+    eventSource.on(event_types.CUSTOM_CONNECTION_CHANGED, () => {
+        tokenizerFailedAt = 0;
+        updateLocalBackendControls();
+    });
     eventSource.on(event_types.ONLINE_STATUS_CHANGED, () => {
         tokenizerFailedAt = 0;
         // Not returned, so that nothing waits for the backend
