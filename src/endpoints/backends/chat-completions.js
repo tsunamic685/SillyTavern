@@ -69,7 +69,7 @@ import {
 } from '../tokenizers.js';
 import { getVertexAIAuth, getProjectIdFromServiceAccount } from '../google.js';
 import { getCookieSecret } from '../../users.js';
-import { getLocalBackendCapabilities, getLocalBackendParams, removeLocalBackendPrefill, tokenizeWithLocalBackend } from '../../local-backends.js';
+import { getLocalBackendCapabilities, getLocalBackendParams, isLocalBackend, removeLocalBackendPrefill, tokenizeWithLocalBackend } from '../../local-backends.js';
 import { fetchGoogleModels, GoogleModelsHttpError } from './google-models.js';
 
 const API_OPENAI = 'https://api.openai.com/v1';
@@ -2625,8 +2625,11 @@ router.post('/generate', async function (request, response) {
             return response.status(400).send({ error: true });
         }
 
+        // Local backends have their own reasoning effort, which depends on the thinking setting
+        const hasLocalEffort = request.body.chat_completion_source === CHAT_COMPLETION_SOURCES.CUSTOM && isLocalBackend(request.body.custom_backend);
+
         // A few of OpenAIs reasoning models support reasoning effort
-        if (request.body.reasoning_effort && [CHAT_COMPLETION_SOURCES.CUSTOM, CHAT_COMPLETION_SOURCES.OPENAI].includes(request.body.chat_completion_source)) {
+        if (request.body.reasoning_effort && !hasLocalEffort && [CHAT_COMPLETION_SOURCES.CUSTOM, CHAT_COMPLETION_SOURCES.OPENAI].includes(request.body.chat_completion_source)) {
             if (OPENAI_REASONING_EFFORT_MODELS.includes(request.body.model)) {
                 bodyParams['reasoning_effort'] = OPENAI_FIXED_REASONING_EFFORT[request.body.model] ?? OPENAI_REASONING_EFFORT_MAP[request.body.reasoning_effort] ?? request.body.reasoning_effort;
             }

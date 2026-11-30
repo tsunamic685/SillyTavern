@@ -21,13 +21,22 @@ export const LOCAL_BACKEND_PARAMS = {
 };
 
 /**
+ * Checks whether a backend is a local backend.
+ * @param {any} backend Backend
+ * @returns {boolean}
+ */
+export function isLocalBackend(backend) {
+    return Object.hasOwn(LOCAL_BACKEND_PARAMS, String(backend));
+}
+
+/**
  * Gets the parameters of a local backend from a request.
  * @param {string} backend Backend
  * @param {any} params Parameters sent by the client
  * @returns {Record<string, any>} Parameters that the backend supports
  */
 export function getLocalBackendParams(backend, params) {
-    if (!Object.hasOwn(LOCAL_BACKEND_PARAMS, String(backend)) || !params || typeof params !== 'object') {
+    if (!isLocalBackend(backend) || !params || typeof params !== 'object') {
         return {};
     }
     return Object.fromEntries(Object.entries(params).filter(([key]) => LOCAL_BACKEND_PARAMS[backend].has(key)));
