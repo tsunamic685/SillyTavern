@@ -227,4 +227,38 @@ describe('total backup size limit', () => {
         expect(remaining).toContain('chat_c_20240103-120000.jsonl');
         expect(remaining).not.toContain('chat_a_20240101-120000.jsonl');
     });
+
+    test('a backup that could not be written leaves no temporary file', async () => {
+        const backupsDir = path.join(workDir, 'backups-full');
+        fs.mkdirSync(backupsDir);
+        const { writeFile } = fs.promises;
+        const { error } = console;
+        console.error = () => { };
+        fs.promises.writeFile = async (file, contents) => {
+            await writeFile(file, contents.subarray(0, 1));
+            throw new Error('ENOSPC');
+        };
+        try {
+            await backups.backupChat(backupsDir, 'Full', 'contents');
+        } finally {
+            fs.promises.writeFile = writeFile;
+            console.error = error;
+        }
+        expect(fs.readdirSync(backupsDir)).toEqual([]);
+        await backups.backupChat(backupsDir, 'Full', 'contents');
+        expect(fs.readdirSync(backupsDir)).toHaveLength(1);
+    });
+
+    test('chats with very long names are backed up', async () => {
+        const backupsDir = path.join(workDir, 'backups-long');
+        fs.mkdirSync(backupsDir);
+        // The longest name that fits without compression
+        for (const length of [214, 225, 226, 228]) {
+            const name = 'a'.repeat(length);
+            await backups.backupChat(backupsDir, name, `contents ${length}`);
+            const [file] = await backups.listChatBackups(backupsDir, { key: name });
+            expect(file.isCompressed).toBe(length <= 225);
+            expect((await backups.readChatBackup(path.join(backupsDir, file.name))).toString()).toBe(`contents ${length}`);
+        }
+    });
 });

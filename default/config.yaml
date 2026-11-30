@@ -236,6 +236,7 @@ backups:
     spaceOutOldBackups: false
     # Merge older backups into one file per chat, in which messages that are the same are only stored once. This makes the
     # backups much smaller, and the data folder faster to archive. The 5 most recent backups of a chat are not merged.
+    # Merged backups over the limit are deleted a few at a time, so a chat can have up to 4 more backups than that.
     # This changes existing backups: backups that were merged are deleted after the merged file was verified.
     # Merged backups are still shown in the list of chat backups, but the original SillyTavern can't read them.
     # Run "extract-chat-backups.sh" or "extract-chat-backups.bat" before switching back.
