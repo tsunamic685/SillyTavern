@@ -56,6 +56,18 @@ export function getBackupKey(name) {
 }
 
 /**
+ * Gets an ID for the backups of a chat. Another prefix can be a part of the key with the default prefix, such as
+ * "chat_pre_overwrite_" and "bob", which is "chat_" and "pre_overwrite_bob". Both are the same files, so they have the same ID.
+ * @param {string} directory Backups directory
+ * @param {string} key Backup key of the chat
+ * @param {string} prefix File name prefix of the backups
+ * @returns {string}
+ */
+function getChatId(directory, key, prefix) {
+    return `${directory}\0${prefix}${key}`;
+}
+
+/**
  * Settings of chat backups. Read on first use, so that importing this module doesn't need the config.
  * @typedef {object} ChatBackupSettings
  * @property {number} numberOfBackups - Maximum number of backups per chat
@@ -224,7 +236,7 @@ export async function deleteChatBackup(directory, name, prefix = CHAT_BACKUPS_PR
     /** @type {{ isDeleted: boolean, error?: any }} */
     const result = { isDeleted: false };
     // Not while the backups are being merged, or it would be merged after it was deleted
-    await runForChat(directory, parsed.key, async () => {
+    await runForChat(directory, parsed.key, prefix, async () => {
         try {
             if (fs.existsSync(filePath)) {
                 await fs.promises.unlink(filePath);
@@ -333,7 +345,7 @@ async function pruneChatBackups(directory, files, prefix) {
     await deleteBackups(directory, deletesMerged ? deleted : deleted.filter(file => !file.merged), prefix);
 }
 
-/** @type {Map<string, number>} When the total limits were last checked, per directory */
+/** @type {Map<string, number>} When the total limits were last checked, per directory and prefix */
 const totalLimitsCheckTimes = new Map();
 
 /**
@@ -349,11 +361,12 @@ async function pruneAllBackups(directory, prefix) {
     if (!hasCountLimit && !hasSizeLimit) {
         return;
     }
-    const lastCheck = totalLimitsCheckTimes.get(directory) ?? 0;
+    const checkKey = getChatId(directory, '', prefix);
+    const lastCheck = totalLimitsCheckTimes.get(checkKey) ?? 0;
     if (Date.now() - lastCheck < TOTAL_LIMITS_CHECK_INTERVAL) {
         return;
     }
-    totalLimitsCheckTimes.set(directory, Date.now());
+    totalLimitsCheckTimes.set(checkKey, Date.now());
 
     const files = await listChatBackups(directory, { prefix });
     // Keep the newest backups until a limit is reached, and delete all older ones
@@ -400,7 +413,7 @@ async function isSameAsNewestBackup(directory, key, newest, hash, prefix) {
     if (!newest) {
         return false;
     }
-    const lastBackupKey = `${directory}\0${key}`;
+    const lastBackupKey = getChatId(directory, key, prefix);
     let last = lastBackups.get(lastBackupKey);
     if (last?.name !== newest.name) {
         // Not written by this server, or replaced since: read it once
@@ -462,7 +475,7 @@ async function writeChatBackup(directory, key, data, prefix) {
         await fs.promises.rm(tempPath, { force: true }).catch(() => { });
         throw error;
     }
-    lastBackups.set(`${directory}\0${key}`, { name, hash });
+    lastBackups.set(getChatId(directory, key, prefix), { name, hash });
 
     const stats = await fs.promises.stat(filePath);
     // A backup written in the same second replaces the previous one of the same name
@@ -560,7 +573,7 @@ export async function mergeAllOldChatBackups(directory, prefix = CHAT_BACKUPS_PR
             break;
         }
         if (count >= UNMERGED_RECENT_BACKUPS + MERGE_BATCH_SIZE) {
-            merged += await runForChat(directory, key, () => mergeOldChatBackups(directory, key, prefix)) ?? 0;
+            merged += await runForChat(directory, key, prefix, () => mergeOldChatBackups(directory, key, prefix)) ?? 0;
         }
     }
     return merged;
@@ -574,7 +587,7 @@ export async function mergeAllOldChatBackups(directory, prefix = CHAT_BACKUPS_PR
  * @param {string} prefix File name prefix of the backups
  */
 function writeChatBackupSync(directory, key, data, prefix) {
-    const last = lastBackups.get(`${directory}\0${key}`);
+    const last = lastBackups.get(getChatId(directory, key, prefix));
     if (last && last.hash === hashBackup(data)) {
         return;
     }
@@ -613,7 +626,7 @@ export function backupChat(directory, name, data, prefix = CHAT_BACKUPS_PREFIX) 
         return;
     }
 
-    return runForChat(directory, key, () => writeChatBackup(directory, key, data, prefix)
+    return runForChat(directory, key, prefix, () => writeChatBackup(directory, key, data, prefix)
         .catch(error => console.error(`Could not backup chat for ${name}`, error)));
 }
 
@@ -622,11 +635,12 @@ export function backupChat(directory, name, data, prefix = CHAT_BACKUPS_PREFIX) 
  * @template T
  * @param {string} directory Backups directory
  * @param {string} key Backup key of the chat
+ * @param {string} prefix File name prefix of the backups
  * @param {() => Promise<T>} run Function that changes the backups
  * @returns {Promise<T|undefined>}
  */
-function runForChat(directory, key, run) {
-    const pendingKey = `${directory}\0${key}`;
+function runForChat(directory, key, prefix, run) {
+    const pendingKey = getChatId(directory, key, prefix);
     const previous = pendingBackups.get(pendingKey) ?? Promise.resolve();
     const current = previous
         .then(run)

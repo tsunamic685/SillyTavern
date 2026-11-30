@@ -34,16 +34,22 @@ export function getLocalBackendParams(backend, params) {
 }
 
 /**
+ * @typedef {object} LocalBackendConnection
+ * @property {string} url Server URL
+ * @property {Record<string, string>} headers Request headers
+ * @property {RequestRedirect} [redirect] How to handle redirects, which must not receive the key of some connections
+ */
+
+/**
  * Tokenizes a text with a local backend.
  * @param {string} backend Backend
- * @param {string} baseUrl Server URL
+ * @param {LocalBackendConnection} connection Connection
  * @param {string} text Text to tokenize
- * @param {Record<string, string>} headers Request headers
  * @param {string} [model] Model, for servers with multiple models
  * @returns {Promise<number[]>} Token IDs
  */
-export async function tokenizeWithLocalBackend(backend, baseUrl, text, headers, model = '') {
-    const url = trimV1(String(baseUrl).trim());
+export async function tokenizeWithLocalBackend(backend, connection, text, model = '') {
+    const url = trimV1(String(connection.url).trim());
     const requests = {
         llamacpp: { url: `${url}/tokenize`, body: { model: model || undefined, content: text, add_special: false } },
         // Otherwise the count includes the BOS token
@@ -57,8 +63,9 @@ export async function tokenizeWithLocalBackend(backend, baseUrl, text, headers, 
     const request = requests[backend];
     const response = await fetch(request.url, {
         method: 'POST',
-        headers: { ...headers, 'Content-Type': 'application/json' },
+        headers: { ...connection.headers, 'Content-Type': 'application/json' },
         body: JSON.stringify(request.body),
+        redirect: connection.redirect,
         signal: AbortSignal.timeout(10_000),
     });
 
@@ -86,13 +93,12 @@ export async function tokenizeWithLocalBackend(backend, baseUrl, text, headers, 
 /**
  * Gets the types of media that the current model of a local backend supports.
  * @param {string} backend Backend
- * @param {string} baseUrl Server URL
- * @param {Record<string, string>} headers Request headers
+ * @param {LocalBackendConnection} connection Connection
  * @param {string} [model] Model, for servers with multiple models
  * @returns {Promise<LocalBackendCapabilities|null>} Capabilities. Null if the backend doesn't report them.
  */
-export async function getLocalBackendCapabilities(backend, baseUrl, headers, model = '') {
-    const url = trimV1(String(baseUrl).trim());
+export async function getLocalBackendCapabilities(backend, connection, model = '') {
+    const url = trimV1(String(connection.url).trim());
     const modelQuery = model ? `?model=${encodeURIComponent(model)}&autoload=false` : '';
     const requests = {
         llamacpp: { url: `${url}/props${modelQuery}`, get: (data) => data?.modalities },
@@ -104,7 +110,7 @@ export async function getLocalBackendCapabilities(backend, baseUrl, headers, mod
     }
 
     const request = requests[backend];
-    const response = await fetch(request.url, { headers, signal: AbortSignal.timeout(3000) });
+    const response = await fetch(request.url, { headers: connection.headers, redirect: connection.redirect, signal: AbortSignal.timeout(3000) });
 
     if (!response.ok) {
         throw new Error(`Local backend returned an error: ${response.status} ${response.statusText}`);
