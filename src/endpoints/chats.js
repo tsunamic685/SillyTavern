@@ -1513,19 +1513,33 @@ router.post('/export', validateAvatarUrlMiddleware, async function (request, res
             input: readStream,
         });
         let buffer = '';
+        let hasFailed = false;
+        const onError = (error) => {
+            if (!hasFailed) {
+                hasFailed = true;
+                console.error('chat export failed.', error);
+                response.sendStatus(500);
+            }
+        };
+        readStream.on('error', onError);
+        // readline re-emits input stream errors; without a listener the emit throws
+        rl.on('error', onError);
         rl.on('line', (line) => {
-            const data = JSON.parse(line);
-            // Skip non-printable/prompt-hidden messages
-            if (data.is_system) {
+            const data = tryParse(line);
+            // Skip invalid lines and non-printable/prompt-hidden messages
+            if (!data || data.is_system) {
                 return;
             }
             if (data.mes) {
                 const name = data.name;
-                const message = (data?.extra?.display_text || data?.mes || '').replace(/\r?\n/g, '\n');
+                const message = String(data?.extra?.display_text || data?.mes || '').replace(/\r?\n/g, '\n');
                 buffer += (`${name}: ${message}\n\n`);
             }
         });
         rl.on('close', () => {
+            if (hasFailed) {
+                return;
+            }
             const successMessage = {
                 message: `Chat saved to ${exportfilename}`,
                 result: buffer,
