@@ -511,10 +511,6 @@ export const OPENAI_FIXED_REASONING_EFFORT = {
 
 export const NANOGPT_REASONING_EFFORT_MAP = {
     min: 'none',
-    low: 'minimal',
-    medium: 'low',
-    high: 'medium',
-    max: 'high',
 };
 
 export const LOG_LEVELS = {
