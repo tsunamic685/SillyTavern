@@ -120,6 +120,18 @@ describe('chats', () => {
         const response = await post('/chats/export', { file: 'folder.jsonl', avatar_url: 'Bob.png', is_group: false, format: 'txt', exportfilename: 'chat.txt' });
         expect(response.status).toBe(500);
     });
+
+    test('groups only have chats of the group chats directory', async () => {
+        const chat = '{"user_name":"u","chat_metadata":{"a":1}}\n{"name":"x","mes":"private"}';
+        fs.mkdirSync(path.join(root, 'other'));
+        fs.writeFileSync(path.join(root, 'other', 'secret.jsonl'), chat);
+        fs.writeFileSync(path.join(directories.groupChats, 'own.jsonl'), chat);
+        fs.writeFileSync(path.join(directories.groups, 'g.json'), JSON.stringify({ id: 'g', chats: ['../../other/secret', 'own'] }));
+        const results = await (await post('/chats/search', { query: 'private', group_id: 'g' })).json();
+        expect(results.map(x => x.file_name)).toEqual(['own']);
+        const recent = await (await post('/chats/recent', { max: 10, metadata: true })).json();
+        expect(recent.filter(x => x.group).map(x => x.file_name)).toEqual(['own.jsonl']);
+    });
 });
 
 describe('damaged files and connections', () => {
