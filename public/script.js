@@ -11846,6 +11846,8 @@ jQuery(async function () {
             }
             if ((selected_group && !is_group_generating) || (this_chid !== undefined && !is_send_press) || fromSlashCommand) {
                 const showPopup = () => {
+                    // Otherwise it would cover the chat history until all chats are loaded
+                    hideMenu();
                     //this is just to avoid the shadow for past chat view when using /delchat
                     //however, the dialog popup still gets one..
                     if (!fromSlashCommand) {
