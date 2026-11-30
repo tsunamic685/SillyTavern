@@ -246,6 +246,11 @@ export function countLocalTokens(message) {
  * @returns {Promise<Record<string, number>|null>} Logit bias. Null if the backend failed to tokenize an entry.
  */
 export async function calculateLocalLogitBias(entries, settings) {
+    // Don't make every request wait for a backend that just failed
+    if (Date.now() - tokenizerFailedAt <= TOKENIZER_RETRY_DELAY) {
+        return null;
+    }
+
     /** @type {Record<string, number>} */
     const result = {};
 

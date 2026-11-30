@@ -69,7 +69,8 @@ import {
     uuidv4,
 } from './utils.js';
 import { countTokensOpenAIAsync, getTokenizerModel } from './tokenizers.js';
-import { addLocalBackendParams, calculateLocalLogitBias, getLocalTokenizerName, initLocalBackends, isLocalMediaSupported, isLocalTokenizerAvailable, refreshLocalCapabilities, updateLocalBackendControls } from './local-backends.js';
+import { addLocalBackendParams, calculateLocalLogitBias, getLocalBackend, getLocalTokenizerName, initLocalBackends, isLocalMediaSupported, refreshLocalCapabilities, updateLocalBackendControls } from './local-backends.js';
+import { isLocalBackend } from './local-backends-params.js';
 import { isMobile } from './RossAscends-mods.js';
 import { saveLogprobsForActiveMessage } from './logprobs.js';
 import { SlashCommandParser } from './slash-commands/SlashCommandParser.js';
@@ -3459,7 +3460,7 @@ function parseOpenAITextLogprobs(logprobs) {
  * @returns {Promise<Record<string, number>>} Logit bias
  */
 async function getLogitBias(settings) {
-    const localTokenizer = isLocalTokenizerAvailable(settings) ? getLocalTokenizerName(settings) : '';
+    const localTokenizer = isLocalBackend(getLocalBackend(settings)) ? getLocalTokenizerName(settings) : '';
 
     // Token IDs of one tokenizer have another meaning in others
     if (localTokenizer !== biasCacheTokenizer) {
@@ -3467,9 +3468,9 @@ async function getLogitBias(settings) {
         biasCacheTokenizer = localTokenizer;
     }
 
-    if (!biasCache && localTokenizer) {
-        biasCache = await calculateLocalLogitBias(settings.bias_presets[settings.bias_preset_selected], settings) ?? undefined;
-        // Other tokenizers would affect unrelated tokens
+    if (localTokenizer) {
+        biasCache ??= await calculateLocalLogitBias(settings.bias_presets[settings.bias_preset_selected], settings) ?? undefined;
+        // Other tokenizers would affect unrelated tokens, even if the local one can't be used at the moment
         return biasCache ?? {};
     }
 
