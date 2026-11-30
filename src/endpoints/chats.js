@@ -368,7 +368,43 @@ async function checkChatIntegrity(filePath, integritySlug) {
  * @typedef {object} ChatTextQuery
  * @property {string[]} fragments - Lowercase search fragments. A chat matches when every fragment
  * is contained in the text of at least one of its messages (not counting the header line).
+ * @property {(text: string) => boolean} [matchMessage] - If set, a chat matches when the function returns true for the
+ * lowercase text of at least one of its messages. It must only do so for texts that contain every fragment.
  */
+
+/** Matches the words of a text, without markup and punctuation */
+const WORD_REGEX = /[\p{L}\p{M}\p{N}]+/gu;
+
+/**
+ * Creates the text queries for a search with several words. They are tried in order until one of them finds a message.
+ * @param {string} query Search query
+ * @returns {ChatTextQuery[]} Text queries. Empty if the query doesn't have several words.
+ */
+export function createSentenceQueries(query) {
+    const text = query.trim().toLowerCase();
+    const words = text.match(WORD_REGEX) ?? [];
+    if (!/\s/.test(text) || words.length < 2) {
+        return [];
+    }
+
+    // Words in this order, regardless of the markup and punctuation between them.
+    // They can't contain special characters of regular expressions.
+    const sentence = new RegExp(words.join('[^\\p{L}\\p{M}\\p{N}]+'), 'u');
+    const fragments = [...new Set(words)];
+    return [
+        { fragments, matchMessage: text => sentence.test(text) },
+        { fragments, matchMessage: text => fragments.every(word => text.includes(word)) },
+    ];
+}
+
+/**
+ * Gets the fragment of a query that messages are searched for before the query is checked.
+ * @param {ChatTextQuery} query Text query with a function to match messages
+ * @returns {string} The longest fragment, as it's usually the rarest
+ */
+function getLongestFragment({ fragments }) {
+    return fragments.reduce((a, b) => b.length > a.length ? b : a);
+}
 
 /**
  * Cached summary of a chat file, valid for as long as the file's size and modification times are unchanged.
@@ -706,11 +742,13 @@ function valueMayContain(contents, valueStart, valueEnd, fragments, isRawQuery) 
  * A match is always confirmed by parsing, so a found match is certain. Not finding one is only certain
  * if every message is written in a way that is found here, which is checked at the end.
  * @param {Buffer} contents Raw file contents, or the start of them if `isPartial` is set
- * @param {string[]} fragments Lowercase search fragments, at least one
+ * @param {ChatTextQuery} query Text query with at least one fragment
  * @param {boolean} [isPartial=false] Whether the contents are only the start of the file
  * @returns {boolean|null} Whether the chat matches, or null if that can't be determined this way
  */
-function searchChatContents(contents, fragments, isPartial = false) {
+function searchChatContents(contents, query, isPartial = false) {
+    const { matchMessage } = query;
+    const fragments = matchMessage ? [getLongestFragment(query)] : query.fragments;
     let remainingFragments = fragments;
     let hasIrregularKeys = false;
     let lastParsedLineStart = -1;
@@ -745,6 +783,12 @@ function searchChatContents(contents, fragments, isPartial = false) {
         const jsonData = tryParse(line);
         if (jsonData) {
             const text = String(jsonData.mes || '').toLowerCase();
+            if (matchMessage) {
+                if (matchMessage(text)) {
+                    return true;
+                }
+                continue;
+            }
             remainingFragments = remainingFragments.filter(fragment => !text.includes(fragment));
             if (remainingFragments.length === 0) {
                 return true;
@@ -766,7 +810,7 @@ function searchChatContents(contents, fragments, isPartial = false) {
  * @property {number} size - File size in bytes
  * @property {number} mtimeMs - Modification time
  * @property {number} ctimeMs - Status change time
- * @property {Buffer} text - Lowercase message texts as UTF-8, separated by line feeds
+ * @property {Buffer} text - Lowercase message texts as UTF-8, separated by null characters
  * @property {boolean} isExact - Whether the text has exactly the messages that a line-by-line search checks.
  * Otherwise it may also have other texts, so a hit has to be confirmed by searching the file.
  * @property {number} lastUsed - When the entry was last used
@@ -784,6 +828,9 @@ function getSearchIndexCapacity() {
     chatSearchIndexCapacity ??= bytes.parse(getConfigValue('performance.chatSearchIndexCapacity', '100mb')) ?? 0;
     return chatSearchIndexCapacity;
 }
+
+/** Separates the messages in the text of an index entry, as messages can have several lines */
+const MESSAGE_SEPARATOR = '\0';
 
 /** Estimated memory used by an index entry besides its text */
 const CHAT_SEARCH_INDEX_ENTRY_OVERHEAD = 200;
@@ -951,8 +998,7 @@ function indexChatFile(pathToFile, stats, contents, protectedFiles) {
         isExact = true;
     }
 
-    // Search fragments never contain whitespace, so they can't match across the line feeds between texts
-    const joinedText = texts.join('\n');
+    const joinedText = texts.map(text => text.replaceAll(MESSAGE_SEPARATOR, ' ')).join(MESSAGE_SEPARATOR);
     // Lone surrogates would be replaced in UTF-8, which could cause false matches
     if (!joinedText.isWellFormed()) {
         return null;
@@ -977,14 +1023,38 @@ function indexChatFile(pathToFile, stats, contents, protectedFiles) {
 /**
  * Checks a search index entry for text query fragments.
  * @param {ChatSearchIndexEntry} entry Index entry
- * @param {Buffer[]} fragments Lowercase search fragments as UTF-8
+ * @param {ChatTextQuery} query Text query
+ * @param {Buffer[]} fragments Lowercase search fragments of the query as UTF-8
  * @returns {boolean|null} Whether the chat matches, or null if a hit has to be confirmed
  */
-function searchIndexEntry(entry, fragments) {
+function searchIndexEntry(entry, query, fragments) {
     if (!fragments.every(fragment => entry.text.includes(fragment))) {
         return false;
     }
+    if (query.matchMessage && !hasMatchingMessage(entry.text, query)) {
+        return false;
+    }
     return entry.isExact ? true : null;
+}
+
+/**
+ * Checks whether one of the messages in an index entry matches a query.
+ * @param {Buffer} text Message texts
+ * @param {ChatTextQuery} query Text query with a function to match messages
+ * @returns {boolean}
+ */
+function hasMatchingMessage(text, query) {
+    const fragment = Buffer.from(getLongestFragment(query), 'utf8');
+    for (let at = text.indexOf(fragment); at !== -1;) {
+        const start = text.lastIndexOf(0, at) + 1;
+        const nextSeparator = text.indexOf(0, at);
+        const end = nextSeparator === -1 ? text.length : nextSeparator;
+        if (query.matchMessage(text.toString('utf8', start, end))) {
+            return true;
+        }
+        at = text.indexOf(fragment, end);
+    }
+    return false;
 }
 
 /**
@@ -1109,10 +1179,11 @@ export async function getChatInfo(pathToFile, additionalData = {}, withMetadata 
         return applySummary(cached, false);
     }
 
+    const matchMessage = textQuery?.matchMessage;
+    /** @type {string[]} Fragments of a text query that weren't found yet. If messages are matched as a whole, the fragment they are searched for. */
+    let remainingFragments = matchMessage ? [getLongestFragment(textQuery)] : [...(textQuery?.fragments ?? [])];
     /** @type {Set<string>} Fragments that can't be looked up in a raw line */
-    const rawUnsearchable = new Set(textQuery ? textQuery.fragments.filter(f => !isRawSearchable(f)) : []);
-    /** @type {string[]} Fragments of a text query that weren't found yet */
-    let remainingFragments = textQuery ? [...textQuery.fragments] : [];
+    const rawUnsearchable = new Set(remainingFragments.filter(f => !isRawSearchable(f)));
     let hasAnyMatch = false;
 
     /**
@@ -1140,6 +1211,10 @@ export async function getChatInfo(pathToFile, additionalData = {}, withMetadata 
         const jsonData = tryParse(line);
         if (jsonData) {
             const text = String(jsonData.mes || '').toLowerCase();
+            if (matchMessage) {
+                hasAnyMatch = matchMessage(text);
+                return;
+            }
             remainingFragments = remainingFragments.filter(fragment => !text.includes(fragment));
             if (remainingFragments.length === 0) {
                 hasAnyMatch = true;
@@ -1152,12 +1227,12 @@ export async function getChatInfo(pathToFile, additionalData = {}, withMetadata 
         && textQuery.fragments.length > 0
         && stats.size <= CHAT_READ_AT_ONCE_MAX_SIZE;
     if (canSearchContents) {
-        // The index stores UTF-8, which can't represent lone surrogates in a fragment
-        const canUseIndex = getSearchIndexCapacity() > 0 && textQuery.fragments.every(fragment => fragment.isWellFormed());
+        // The index stores UTF-8, which can't represent lone surrogates in a fragment, and uses a separator
+        const canUseIndex = getSearchIndexCapacity() > 0 && textQuery.fragments.every(fragment => fragment.isWellFormed() && !fragment.includes(MESSAGE_SEPARATOR));
         const encodedFragments = canUseIndex ? textQuery.fragments.map(fragment => Buffer.from(fragment, 'utf8')) : [];
         let indexEntry = canUseIndex ? getSearchIndexEntry(pathToFile, stats) : null;
         if (indexEntry) {
-            const isMatch = searchIndexEntry(indexEntry, encodedFragments);
+            const isMatch = searchIndexEntry(indexEntry, textQuery, encodedFragments);
             if (isMatch !== null) {
                 return applySummary(cached, isMatch);
             }
@@ -1168,7 +1243,7 @@ export async function getChatInfo(pathToFile, additionalData = {}, withMetadata 
         try {
             if (!contents) {
                 // Chats often match early, so the start of a large file is searched before the rest is read
-                const checkHead = shouldIndex ? undefined : (/** @type {Buffer} */ head) => searchChatContents(head, textQuery.fragments, true) === true;
+                const checkHead = shouldIndex ? undefined : (/** @type {Buffer} */ head) => searchChatContents(head, textQuery, true) === true;
                 contents = await readChatFile(pathToFile, stats.size, signal, checkHead);
                 if (!contents) {
                     return applySummary(cached, true);
@@ -1185,12 +1260,12 @@ export async function getChatInfo(pathToFile, additionalData = {}, withMetadata 
         if (contents.length === stats.size) {
             if (shouldIndex) {
                 indexEntry = indexChatFile(pathToFile, stats, contents, searchedFiles);
-                const isMatch = indexEntry ? searchIndexEntry(indexEntry, encodedFragments) : null;
+                const isMatch = indexEntry ? searchIndexEntry(indexEntry, textQuery, encodedFragments) : null;
                 if (isMatch !== null) {
                     return applySummary(cached, isMatch);
                 }
             }
-            const isMatch = searchChatContents(contents, textQuery.fragments);
+            const isMatch = searchChatContents(contents, textQuery);
             if (isMatch !== null) {
                 return applySummary(cached, isMatch);
             }
@@ -1795,8 +1870,6 @@ router.post('/search', validateAvatarUrlMiddleware, async function (request, res
          * @property {number|string} [last_mes] - The timestamp of the last message
          * @property {string} [preview_message] - A preview of the last message
          */
-        const results = [];
-
         /** @type {string[]} */
         const fragments = query ? query.trim().toLowerCase().split(/\s+/).filter(x => x) : [];
 
@@ -1836,25 +1909,33 @@ router.post('/search', validateAvatarUrlMiddleware, async function (request, res
         const scanController = new AbortController();
         response.on('close', () => scanController.abort());
 
-        /** @type {ChatTextQuery|null} */
-        const matcher = query ? { fragments } : null;
         const searchedFiles = new Set(chatFiles);
 
-        // Read several files at once, so that waiting for the disk overlaps with processing.
-        // Results are still collected in the scan order.
-        /** @type {Map<number, Promise<{ value?: ChatInfo, error?: any }>>} */
-        const pending = new Map();
-        let nextFileIndex = 0;
-        const fillQueue = () => {
-            while (pending.size < SEARCH_CONCURRENCY && nextFileIndex < chatFiles.length) {
-                const index = nextFileIndex++;
-                const promise = getChatInfo(chatFiles[index], {}, false, matcher, { signal: scanController.signal, searchedFiles })
-                    .then(value => ({ value }), error => ({ error }));
-                pending.set(index, promise);
-            }
-        };
+        /**
+         * Scans the chat files.
+         * @param {ChatTextQuery|null} matcher Text query to match messages
+         * @returns {Promise<{ results: SearchChatResult[], hasMessageMatch: boolean }|null>} Results, and whether any
+         * message matched. Null if nobody is waiting for the results anymore.
+         */
+        const scan = async (matcher) => {
+            /** @type {SearchChatResult[]} */
+            const results = [];
+            let hasMessageMatch = false;
 
-        try {
+            // Read several files at once, so that waiting for the disk overlaps with processing.
+            // Results are still collected in the scan order.
+            /** @type {Map<number, Promise<{ value?: ChatInfo, error?: any }>>} */
+            const pending = new Map();
+            let nextFileIndex = 0;
+            const fillQueue = () => {
+                while (pending.size < SEARCH_CONCURRENCY && nextFileIndex < chatFiles.length) {
+                    const index = nextFileIndex++;
+                    const promise = getChatInfo(chatFiles[index], {}, false, matcher, { signal: scanController.signal, searchedFiles })
+                        .then(value => ({ value }), error => ({ error }));
+                    pending.set(index, promise);
+                }
+            };
+
             for (let index = 0; index < chatFiles.length; index++) {
                 if (hasLimit && results.length >= limit) {
                     break;
@@ -1865,8 +1946,7 @@ router.post('/search', validateAvatarUrlMiddleware, async function (request, res
                 pending.delete(index);
 
                 if (scanController.signal.aborted) {
-                    // Nobody is waiting for the results anymore
-                    return;
+                    return null;
                 }
 
                 if (error) {
@@ -1885,6 +1965,8 @@ router.post('/search', validateAvatarUrlMiddleware, async function (request, res
                     continue;
                 }
 
+                hasMessageMatch ||= chatInfo.match;
+
                 // If no search query or a match was found, include the chat in results
                 if (!query || hasMatch) {
                     results.push({
@@ -1894,6 +1976,29 @@ router.post('/search', validateAvatarUrlMiddleware, async function (request, res
                         last_mes: chatInfo.last_mes,
                         preview_message: getPreviewMessage(chatInfo.mes),
                     });
+                }
+            }
+
+            return { results, hasMessageMatch };
+        };
+
+        // Several words are searched as a sentence. If no chat has it, their order doesn't matter, but they have to be in
+        // the same message, as almost every long chat contains common words somewhere.
+        const sentenceQueries = query ? createSentenceQueries(String(query)) : [];
+        /** @type {(ChatTextQuery|null)[]} */
+        const matchers = sentenceQueries.length > 0 ? sentenceQueries : [query ? { fragments } : null];
+        /** @type {SearchChatResult[]} */
+        let results = [];
+
+        try {
+            for (const matcher of matchers) {
+                const scanned = await scan(matcher);
+                if (!scanned) {
+                    return;
+                }
+                results = scanned.results;
+                if (scanned.hasMessageMatch) {
+                    break;
                 }
             }
         } finally {
