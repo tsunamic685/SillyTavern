@@ -431,11 +431,18 @@ export async function getImageBuffers(zipFilePath) {
                     if (mimeType && mimeType.startsWith('image/') && !entry.fileName.startsWith('__MACOSX')) {
                         zipfile.openReadStream(entry, (err, readStream) => {
                             if (err) {
+                                zipfile.close();
                                 reject(err);
                             } else {
                                 const chunks = [];
                                 readStream.on('data', (chunk) => {
                                     chunks.push(chunk);
+                                });
+
+                                // Damaged files in the archive
+                                readStream.on('error', (err) => {
+                                    zipfile.close();
+                                    reject(err);
                                 });
 
                                 readStream.on('end', () => {
@@ -761,9 +768,18 @@ export async function forwardFetchResponse(from, to) {
     }
 
     if (from.body && to.socket) {
+        const socket = to.socket;
         from.body.pipe(to);
 
-        to.socket.on('close', function () {
+        // Piping doesn't forward errors, so the client would wait forever if the remote connection is lost
+        from.body.on('error', function (error) {
+            if (!socket.destroyed) {
+                console.warn('Streaming request failed:', error.message);
+                to.destroy();
+            }
+        });
+
+        socket.on('close', function () {
             if (from.body instanceof Readable) from.body.destroy(); // Close the remote stream
 
             to.end(); // End the Express response

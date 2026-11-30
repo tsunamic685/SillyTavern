@@ -20,6 +20,7 @@ import bodyParser from 'body-parser';
 
 // local library imports
 import './fetch-patch.js';
+import './async-errors.js';
 import { serverDirectory } from './server-directory.js';
 
 import { serverEvents, EVENT_NAMES } from './server-events.js';

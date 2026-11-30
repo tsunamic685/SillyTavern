@@ -56,6 +56,14 @@ async function parseOllamaStream(jsonStream, request, response) {
             response.end();
         });
 
+        // Otherwise the client would wait forever if the remote connection is lost
+        jsonStream.body.on('error', (error) => {
+            if (!request.socket.destroyed) {
+                console.warn('Streaming request failed:', error.message);
+                response.destroy();
+            }
+        });
+
         jsonStream.body.on('end', () => {
             console.info('Streaming request finished');
             response.write('data: [DONE]\n\n');
