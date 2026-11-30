@@ -17,7 +17,7 @@ import zlib from 'node:zlib';
 const gzip = promisify(zlib.gzip);
 const gunzip = promisify(zlib.gunzip);
 
-const MERGED_PREFIX = 'merged-';
+export const MERGED_PREFIX = 'merged-';
 const MERGED_EXTENSION = '.jsonl.gz';
 const MERGED_VERSION = 1;
 
@@ -267,7 +267,9 @@ function createMergedText(contents) {
  * @param {BackupContents[]} contents Contents of the backups
  */
 async function writeMergedFile(filePath, contents) {
-    const tempPath = `${filePath}.${process.pid}.tmp`;
+    // The name of the merged file can be too long for another extension
+    const tempName = crypto.createHash('sha1').update(path.basename(filePath)).digest('hex');
+    const tempPath = path.join(path.dirname(filePath), `${MERGED_PREFIX}${tempName}.${process.pid}.tmp`);
     try {
         const handle = await fs.promises.open(tempPath, 'w');
         try {

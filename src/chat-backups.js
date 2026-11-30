@@ -8,7 +8,7 @@ import zlib from 'node:zlib';
 import bytes from 'bytes';
 import sanitize from 'sanitize-filename';
 
-import { addMergedBackups, getMergedBackupsPath, parseMergedBackupsName, readMergedBackup, readMergedIndex, removeMergedBackups } from './merged-chat-backups.js';
+import { MERGED_PREFIX, addMergedBackups, getMergedBackupsPath, parseMergedBackupsName, readMergedBackup, readMergedIndex, removeMergedBackups } from './merged-chat-backups.js';
 import { generateTimestamp, getConfigValue } from './util.js';
 
 export const CHAT_BACKUPS_PREFIX = 'chat_';
@@ -525,7 +525,7 @@ export async function deleteLeftoverFiles(directory, prefix = CHAT_BACKUPS_PREFI
             continue;
         }
         const isBackup = parseChatBackupName(baseName, prefix) || parseMergedBackupsName(baseName, prefix) !== null
-            || (baseName.startsWith(prefix) && /^[\da-f]{40}$/.test(baseName.slice(prefix.length)));
+            || [prefix, MERGED_PREFIX].some(start => baseName.startsWith(start) && /^[\da-f]{40}$/.test(baseName.slice(start.length)));
         const filePath = path.join(directory, name);
         const stats = isBackup ? await fs.promises.stat(filePath).catch(() => null) : null;
         if (stats?.isFile() && stats.mtimeMs < processStart) {
