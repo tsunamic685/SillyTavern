@@ -35,7 +35,7 @@ async function rearrange(page, messages, found) {
         script.setCharacterId(script.characters.length - 1);
 
         const chat = messages.map(mes => ({ name: 'A', mes }));
-        await globalThis.vectors_rearrangeChat(chat, 0, () => { }, 'normal');
+        await window['vectors_rearrangeChat'](chat, 0, () => { }, 'normal');
         return { chat: chat.map(x => x.mes), prompt: script.extension_prompts['3_vectors'].value };
     }, messages);
 }

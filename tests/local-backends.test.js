@@ -1,3 +1,4 @@
+/* eslint-disable playwright/no-standalone-expect -- Jest test.each is not recognized by the shared Playwright rule. */
 import http from 'node:http';
 import { afterAll, beforeAll, describe, expect, test } from '@jest/globals';
 import { createLocalBackendParams, getLocalBackendParamNames, isLocalBackend, LOCAL_SAMPLERS, normalizeBackendUrl, normalizeLocalSamplers } from '../public/scripts/local-backends-params.js';
