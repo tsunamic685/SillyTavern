@@ -1,13 +1,14 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import process from 'node:process';
 import { promisify } from 'node:util';
 import zlib from 'node:zlib';
 
 import bytes from 'bytes';
 import sanitize from 'sanitize-filename';
 
-import { addMergedBackups, deleteLeftoverFiles, getMergedBackupsPath, parseMergedBackupsName, readMergedBackup, readMergedIndex, removeMergedBackups } from './merged-chat-backups.js';
+import { addMergedBackups, getMergedBackupsPath, parseMergedBackupsName, readMergedBackup, readMergedIndex, removeMergedBackups } from './merged-chat-backups.js';
 import { generateTimestamp, getConfigValue } from './util.js';
 
 export const CHAT_BACKUPS_PREFIX = 'chat_';
@@ -25,14 +26,17 @@ const SPACED_OUT_RECENT_BACKUPS = 10;
 /** Minimum time between checks of the total limits of all backups, since they need to look at every backup */
 const TOTAL_LIMITS_CHECK_INTERVAL = 60 * 1000;
 
-/** How long after the server start the existing backups are merged, if it's enabled */
-const MERGE_START_DELAY = 30 * 1000;
+/** How long after the server start leftover files are deleted, and the existing backups are merged, if it's enabled */
+const MAINTENANCE_START_DELAY = 30 * 1000;
 
 /** Number of the most recent backups of a chat that are never merged */
 const UNMERGED_RECENT_BACKUPS = 5;
 
-/** Number of older backups of a chat that are merged at once, so that the merged file isn't written for every backup */
+/** Number of older backups of a chat that are merged or deleted at once, so that the merged file isn't written for every backup */
 const MERGE_BATCH_SIZE = 5;
+
+/** Maximum length of a file name in common file systems */
+const MAX_FILE_NAME_LENGTH = 255;
 
 /**
  * Builds a stable filename key for a chat's backups.
@@ -202,6 +206,49 @@ export async function readChatBackupByName(directory, name, prefix = CHAT_BACKUP
 }
 
 /**
+ * Deletes a chat backup, wherever it's stored.
+ * @param {string} directory Backups directory
+ * @param {string} name Name of the backup
+ * @param {string} [prefix] File name prefix of the backups
+ * @returns {Promise<boolean>} Whether the backup existed
+ */
+export async function deleteChatBackup(directory, name, prefix = CHAT_BACKUPS_PREFIX) {
+    const filePath = path.join(directory, name);
+    const parsed = parseChatBackupName(name, prefix);
+    if (!parsed) {
+        const isFile = fs.existsSync(filePath);
+        isFile && await fs.promises.unlink(filePath);
+        return isFile;
+    }
+
+    /** @type {{ isDeleted: boolean, error?: any }} */
+    const result = { isDeleted: false };
+    // Not while the backups are being merged, or it would be merged after it was deleted
+    await runForChat(directory, parsed.key, async () => {
+        try {
+            if (fs.existsSync(filePath)) {
+                await fs.promises.unlink(filePath);
+                result.isDeleted = true;
+            }
+        } catch (error) {
+            result.error = error;
+            return;
+        }
+        try {
+            // If merging was interrupted, it may be there too
+            result.isDeleted = await deleteMergedChatBackup(directory, name, prefix) || result.isDeleted;
+        } catch (error) {
+            // The file was deleted, so a damaged merged file doesn't matter
+            result.error = result.isDeleted ? undefined : error;
+        }
+    });
+    if (result.error) {
+        throw result.error;
+    }
+    return result.isDeleted;
+}
+
+/**
  * Deletes a chat backup from the merged backups of its chat.
  * @param {string} directory Backups directory
  * @param {string} name Name of the backup
@@ -280,7 +327,10 @@ async function pruneChatBackups(directory, files, prefix) {
     let kept = spaceOut ? selectSpacedOutBackups(files, Date.now()) : files;
     kept = kept.slice(0, Math.max(numberOfBackups, 0));
     const keptNames = new Set(kept.map(file => file.name));
-    await deleteBackups(directory, files.filter(file => !keptNames.has(file.name)), prefix);
+    const deleted = files.filter(file => !keptNames.has(file.name));
+    // Deleting merged backups rewrites the whole merged file, which takes too long to do it for every new backup
+    const deletesMerged = kept.length === 0 || deleted.filter(file => file.merged).length >= MERGE_BATCH_SIZE;
+    await deleteBackups(directory, deletesMerged ? deleted : deleted.filter(file => !file.merged), prefix);
 }
 
 /** @type {Map<string, number>} When the total limits were last checked, per directory */
@@ -372,6 +422,18 @@ async function isSameAsNewestBackup(directory, key, newest, hash, prefix) {
 }
 
 /**
+ * Creates the name of a new backup.
+ * @param {string} key Backup key of the chat
+ * @param {string} prefix File name prefix of the backups
+ * @returns {string} File name
+ */
+function createBackupName(key, prefix) {
+    const name = `${prefix}${key}_${generateTimestamp()}.jsonl`;
+    // Very long names only have enough room without another extension
+    return getSettings().compress && name.length + '.gz'.length <= MAX_FILE_NAME_LENGTH ? `${name}.gz` : name;
+}
+
+/**
  * Writes a backup of a chat, skipping it if it's identical to the chat's newest backup,
  * and then deletes the chat's backups that are over the limits.
  * @param {string} directory Backups directory
@@ -380,26 +442,32 @@ async function isSameAsNewestBackup(directory, key, newest, hash, prefix) {
  * @param {string} prefix File name prefix of the backups
  */
 async function writeChatBackup(directory, key, data, prefix) {
-    const { compress } = getSettings();
     const files = await listChatBackups(directory, { key, prefix });
     const hash = hashBackup(data);
     if (await isSameAsNewestBackup(directory, key, files[0], hash, prefix)) {
         return;
     }
 
-    const name = `${prefix}${key}_${generateTimestamp()}.jsonl${compress ? '.gz' : ''}`;
+    const name = createBackupName(key, prefix);
+    const isCompressed = name.endsWith('.gz');
     const filePath = path.join(directory, name);
-    const contents = compress ? await gzip(data) : data;
-    // Write to a temporary file first, so that a partial backup is never left behind
-    const tempPath = `${filePath}.${process.pid}.tmp`;
-    await fs.promises.writeFile(tempPath, contents);
-    await fs.promises.rename(tempPath, filePath);
+    const contents = isCompressed ? await gzip(data) : data;
+    // Write to a temporary file first, so that a partial backup is never left behind. Its name is always short enough.
+    const tempName = crypto.createHash('sha1').update(name).digest('hex');
+    const tempPath = path.join(directory, `${prefix}${tempName}.${process.pid}.tmp`);
+    try {
+        await fs.promises.writeFile(tempPath, contents);
+        await fs.promises.rename(tempPath, filePath);
+    } catch (error) {
+        await fs.promises.rm(tempPath, { force: true }).catch(() => { });
+        throw error;
+    }
     lastBackups.set(`${directory}\0${key}`, { name, hash });
 
     const stats = await fs.promises.stat(filePath);
     // A backup written in the same second replaces the previous one of the same name
     const otherFiles = files.filter(file => file.name !== name);
-    await pruneChatBackups(directory, [{ name, key, isCompressed: compress, mtimeMs: stats.mtimeMs, size: stats.size }, ...otherFiles], prefix);
+    await pruneChatBackups(directory, [{ name, key, isCompressed, mtimeMs: stats.mtimeMs, size: stats.size }, ...otherFiles], prefix);
     await pruneAllBackups(directory, prefix);
 
     if (getSettings().mergeOld) {
@@ -440,6 +508,33 @@ export async function mergeOldChatBackups(directory, key, prefix = CHAT_BACKUPS_
 }
 
 /**
+ * Deletes temporary files that were left behind when the server was killed.
+ * @param {string} directory Backups directory
+ * @param {string} [prefix] File name prefix of the backups
+ */
+export async function deleteLeftoverFiles(directory, prefix = CHAT_BACKUPS_PREFIX) {
+    if (!fs.existsSync(directory)) {
+        return;
+    }
+
+    // Newer files may still be in use. Process IDs can't tell, as they are often the same in containers.
+    const processStart = Date.now() - process.uptime() * 1000;
+    for (const name of await fs.promises.readdir(directory)) {
+        const baseName = /^(.+)\.\d+\.tmp$/.exec(name)?.[1];
+        if (!baseName) {
+            continue;
+        }
+        const isBackup = parseChatBackupName(baseName, prefix) || parseMergedBackupsName(baseName, prefix) !== null
+            || (baseName.startsWith(prefix) && /^[\da-f]{40}$/.test(baseName.slice(prefix.length)));
+        const filePath = path.join(directory, name);
+        const stats = isBackup ? await fs.promises.stat(filePath).catch(() => null) : null;
+        if (stats?.isFile() && stats.mtimeMs < processStart) {
+            await fs.promises.rm(filePath, { force: true });
+        }
+    }
+}
+
+/**
  * Merges the older backups of all chats, if it's enabled.
  * @param {string} directory Backups directory
  * @param {string} [prefix] File name prefix of the backups
@@ -449,8 +544,6 @@ export async function mergeAllOldChatBackups(directory, prefix = CHAT_BACKUPS_PR
     if (!isBackupEnabled() || !getSettings().mergeOld || !fs.existsSync(directory)) {
         return 0;
     }
-
-    await deleteLeftoverFiles(directory, prefix);
 
     /** @type {Map<string, number>} */
     const counts = new Map();
@@ -485,9 +578,8 @@ function writeChatBackupSync(directory, key, data, prefix) {
     if (last && last.hash === hashBackup(data)) {
         return;
     }
-    const { compress } = getSettings();
-    const filePath = path.join(directory, `${prefix}${key}_${generateTimestamp()}.jsonl${compress ? '.gz' : ''}`);
-    fs.writeFileSync(filePath, compress ? zlib.gzipSync(data) : data);
+    const name = createBackupName(key, prefix);
+    fs.writeFileSync(path.join(directory, name), name.endsWith('.gz') ? zlib.gzipSync(data) : data);
 }
 
 /** @type {Map<string, Promise<any>>} Backups being written, per chat, so that backups of a chat are written one at a time */
@@ -549,23 +641,25 @@ function runForChat(directory, key, run) {
 }
 
 /**
- * Merges the older backups of all chats a while after the server started, if it's enabled.
+ * Deletes temporary files that were left behind a while after the server started, and merges the older backups of all
+ * chats, if it's enabled.
  * @param {string[]} directories Backups directories
  */
-export function scheduleChatBackupMerging(directories) {
-    if (!isBackupEnabled() || !getSettings().mergeOld) {
+export function scheduleChatBackupMaintenance(directories) {
+    if (!isBackupEnabled()) {
         return;
     }
     setTimeout(async () => {
         for (const directory of directories) {
             try {
+                await deleteLeftoverFiles(directory);
                 const merged = await mergeAllOldChatBackups(directory);
                 merged > 0 && console.info(`Merged ${merged} chat backups in ${directory}`);
             } catch (error) {
-                console.error('Could not merge chat backups in', directory, error);
+                console.error('Could not clean up or merge chat backups in', directory, error);
             }
         }
-    }, MERGE_START_DELAY).unref();
+    }, MAINTENANCE_START_DELAY).unref();
 }
 
 /**

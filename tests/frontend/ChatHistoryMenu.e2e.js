@@ -11,6 +11,12 @@ test.describe('Chat history', () => {
 
         // Don't change the settings of the user
         await page.route('**/api/settings/save', route => route.fulfill({ json: { result: 'ok' } }));
+        // Otherwise a new user is greeted by a dialog that covers the menu
+        await page.route('**/api/settings/get', async (route) => {
+            const response = await route.fetch();
+            const data = await response.json();
+            await route.fulfill({ response, json: { ...data, settings: JSON.stringify({ ...JSON.parse(data.settings), firstRun: false }) } });
+        });
         await page.route('**/api/chats/search', async (route) => {
             const { limit } = route.request().postDataJSON();
             if (!limit) {

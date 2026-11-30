@@ -203,11 +203,68 @@ describe('merging chat backups', () => {
     });
 
     test('deletes temporary files that were left behind', async () => {
-        fs.writeFileSync(path.join(directory, `${mergedName}.1.tmp`), 'x');
-        fs.writeFileSync(path.join(directory, `${mergedName}.${process.pid}.tmp`), 'x');
-        fs.writeFileSync(path.join(directory, 'other.1.tmp'), 'x');
+        const hash = 'a'.repeat(40);
+        const leftovers = [`${mergedName}.1.tmp`, `${mergedName}.${process.pid}.tmp`, `chat_${hash}.1.tmp`, 'chat_bob_20260101-000000.jsonl.gz.1.tmp'];
+        const others = ['other.1.tmp', 'chat_other.1.tmp', 'chat_bob_20260101-000000.jsonl.gz'];
+        for (const name of [...leftovers, ...others]) {
+            fs.writeFileSync(path.join(directory, name), 'x');
+            fs.utimesSync(path.join(directory, name), 1767225600, 1767225600);
+        }
+        // Still being written
+        fs.writeFileSync(path.join(directory, `${mergedName}.2.tmp`), 'x');
+        await backups.deleteLeftoverFiles(directory);
+        expect(files()).toEqual([...others, `${mergedName}.2.tmp`].sort());
+        await backups.deleteLeftoverFiles(path.join(directory, 'missing'));
+    });
+
+    test('does not rewrite the merged file for every new backup at the limit', async () => {
+        process.env.SILLYTAVERN_BACKUPS_COMMON_NUMBEROFBACKUPS = '20';
+        createBackups(20);
         await backups.mergeAllOldChatBackups(directory);
-        expect(files()).toEqual(['other.1.tmp', `${mergedName}.${process.pid}.tmp`].sort());
+        const original = fs.readFileSync(path.join(directory, mergedName));
+        for (let i = 0; i < 4; i++) {
+            // Backups in the same second have the same name
+            const name = `chat_bob_20260201-00000${i}.jsonl.gz`;
+            fs.writeFileSync(path.join(directory, name), zlib.gzipSync(String(i)));
+            fs.utimesSync(path.join(directory, name), 1769904000 + i, 1769904000 + i);
+        }
+        await backups.backupChat(directory, 'bob', 'newest');
+        // 5 over the limit, so they are deleted, and 5 more are merged
+        expect(await backups.listChatBackups(directory, { key: 'bob' })).toHaveLength(20);
+        expect(fs.readFileSync(path.join(directory, mergedName)).equals(original)).toBe(false);
+
+        const rewritten = fs.readFileSync(path.join(directory, mergedName));
+        await new Promise(resolve => setTimeout(resolve, 1100));
+        await backups.backupChat(directory, 'bob', 'one more');
+        expect(await backups.listChatBackups(directory, { key: 'bob' })).toHaveLength(21);
+        expect(fs.readFileSync(path.join(directory, mergedName)).equals(rewritten)).toBe(true);
+    });
+
+    test('deletes backups while they are being merged', async () => {
+        for (let delay = 0; delay < 20; delay++) {
+            fs.rmSync(directory, { recursive: true });
+            fs.mkdirSync(directory);
+            const [, name] = createBackups(20).keys();
+            const merging = backups.mergeAllOldChatBackups(directory);
+            await new Promise(resolve => setTimeout(resolve, delay));
+            expect(await backups.deleteChatBackup(directory, name)).toBe(true);
+            await merging;
+            expect((await backups.listChatBackups(directory)).map(x => x.name)).not.toContain(name);
+        }
+    });
+
+    test('deletes other backups if the merged file is damaged', async () => {
+        const names = [...createBackups(20).keys()];
+        await backups.mergeAllOldChatBackups(directory);
+        const mergedPath = path.join(directory, mergedName);
+        fs.writeFileSync(mergedPath, fs.readFileSync(mergedPath).subarray(0, -2000));
+        expect(await backups.deleteChatBackup(directory, names[19])).toBe(true);
+        await expect(backups.deleteChatBackup(directory, names[0])).rejects.toThrow();
+        fs.writeFileSync(mergedPath, 'x');
+        expect(await backups.deleteChatBackup(directory, names[18])).toBe(true);
+        expect(files()).not.toContain(names[18]);
+        expect(files()).toContain(mergedName);
+        expect(await backups.deleteChatBackup(directory, 'chat_old.jsonl')).toBe(false);
     });
 
     test('backups and merging at the same time keep everything', async () => {

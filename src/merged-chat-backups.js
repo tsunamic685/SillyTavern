@@ -356,11 +356,16 @@ export async function addMergedBackups(filePath, contents) {
  */
 export async function removeMergedBackups(filePath, names) {
     return await runChange(filePath, async () => {
-        const merged = await readAllMerged(filePath);
-        const kept = merged.filter(x => !names.includes(x.name));
-        if (kept.length === merged.length) {
+        if (!fs.existsSync(filePath)) {
             return false;
         }
+        // Reading the other contents takes longer, and fails if they are damaged
+        const { backups } = await readMergedIndex(filePath);
+        if (!backups.some(x => names.includes(x.name))) {
+            return false;
+        }
+        const merged = await readAllMerged(filePath);
+        const kept = merged.filter(x => !names.includes(x.name));
         if (kept.length > 0) {
             await writeMergedFile(filePath, kept);
         } else {
@@ -369,20 +374,6 @@ export async function removeMergedBackups(filePath, names) {
         }
         return true;
     });
-}
-
-/**
- * Deletes temporary files of merged backups that were left behind when the server was killed.
- * @param {string} directory Backups directory
- * @param {string} prefix File name prefix of the backups
- */
-export async function deleteLeftoverFiles(directory, prefix) {
-    for (const name of await fs.promises.readdir(directory)) {
-        const match = /^(.+)\.(\d+)\.tmp$/.exec(name);
-        if (match && parseMergedBackupsName(match[1], prefix) !== null && Number(match[2]) !== process.pid) {
-            await fs.promises.rm(path.join(directory, name), { force: true });
-        }
-    }
 }
 
 /**

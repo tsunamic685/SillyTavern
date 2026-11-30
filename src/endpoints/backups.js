@@ -1,11 +1,11 @@
 import express from 'express';
-import fs, { promises as fsPromises } from 'node:fs';
+import fs from 'node:fs';
 import path from 'node:path';
 import { pipeline } from 'node:stream';
 import zlib from 'node:zlib';
 import sanitize from 'sanitize-filename';
 import { CHAT_BACKUPS_PREFIX, getChatInfo } from './chats.js';
-import { deleteMergedChatBackup, listChatBackups, readChatBackupByName } from '../chat-backups.js';
+import { deleteChatBackup, listChatBackups, readChatBackupByName } from '../chat-backups.js';
 import { formatBytes } from '../util.js';
 
 export const router = express.Router();
@@ -66,15 +66,8 @@ router.post('/chat/delete', async (request, response) => {
             return response.sendStatus(400);
         }
 
-        if (!fs.existsSync(filePath)) {
-            const isDeleted = await deleteMergedChatBackup(request.user.directories.backups, path.basename(filePath));
-            return response.sendStatus(isDeleted ? 200 : 404);
-        }
-
-        await fsPromises.unlink(filePath);
-        // If merging was interrupted, it may be there too
-        await deleteMergedChatBackup(request.user.directories.backups, path.basename(filePath));
-        return response.sendStatus(200);
+        const isDeleted = await deleteChatBackup(request.user.directories.backups, path.basename(filePath));
+        return response.sendStatus(isDeleted ? 200 : 404);
     } catch (error) {
         console.error(error);
         return response.sendStatus(500);
