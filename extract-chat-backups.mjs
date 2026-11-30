@@ -122,7 +122,9 @@ function writeBackup(directory, { name, mtimeMs, data }) {
         throw new Error(`Another file already exists: ${name}`);
     }
 
-    const tempPath = `${filePath}.${process.pid}.tmp`;
+    // The name of the backup can be too long for another extension
+    const tempName = crypto.createHash('sha1').update(name).digest('hex');
+    const tempPath = path.join(directory, `chat_${tempName}.${process.pid}.tmp`);
     try {
         fs.writeFileSync(tempPath, data, { flush: true });
         if (!fs.readFileSync(tempPath).equals(data)) {

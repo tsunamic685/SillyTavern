@@ -204,8 +204,8 @@ describe('merging chat backups', () => {
 
     test('deletes temporary files that were left behind', async () => {
         const hash = 'a'.repeat(40);
-        const leftovers = [`${mergedName}.1.tmp`, `${mergedName}.${process.pid}.tmp`, `chat_${hash}.1.tmp`, 'chat_bob_20260101-000000.jsonl.gz.1.tmp'];
-        const others = ['other.1.tmp', 'chat_other.1.tmp', 'chat_bob_20260101-000000.jsonl.gz'];
+        const leftovers = [`${mergedName}.1.tmp`, `${mergedName}.${process.pid}.tmp`, `chat_${hash}.1.tmp`, `merged-${hash}.1.tmp`, 'chat_bob_20260101-000000.jsonl.gz.1.tmp'];
+        const others = ['other.1.tmp', 'merged-other.1.tmp', 'chat_other.1.tmp', 'chat_bob_20260101-000000.jsonl.gz'];
         for (const name of [...leftovers, ...others]) {
             fs.writeFileSync(path.join(directory, name), 'x');
             fs.utimesSync(path.join(directory, name), 1767225600, 1767225600);
@@ -303,6 +303,15 @@ describe('extracting chat backups', () => {
             expect(Math.round(fs.statSync(filePath).mtimeMs / 1000)).toBe(1767225600 + i * 3600);
         });
         expect(run('--yes').output).toContain('no compressed chat backups');
+    });
+
+    test('merges and extracts backups with very long names', async () => {
+        // The names with their extension have the maximum length of 255
+        const key = 'x'.repeat(255 - 'chat__20260101-000000.jsonl.gz'.length);
+        const created = createBackups(12, key);
+        expect(await backups.mergeAllOldChatBackups(directory)).toBe(7);
+        expect(run('--yes').code).toBe(0);
+        expect(files()).toEqual([...created.keys()].map(x => x.replace(/\.gz$/, '')).sort());
     });
 
     test('changes nothing without confirmation or with --dry-run', async () => {
