@@ -72,6 +72,7 @@ import {
 import { countTokensOpenAIAsync, getTokenizerModel } from './tokenizers.js';
 import { addLocalBackendParams, calculateLocalLogitBias, getLocalBackend, getLocalTokenizerName, initLocalBackends, isLocalMediaSupported, refreshLocalCapabilities, updateLocalBackendControls } from './local-backends.js';
 import { isLocalBackend } from './local-backends-params.js';
+import { getNanoGptEffort, getXaiEffort, isClaude5Model, isXaiEffortModel } from './reasoning-effort.js';
 import { isMobile } from './RossAscends-mods.js';
 import { saveLogprobsForActiveMessage } from './logprobs.js';
 import { SlashCommandParser } from './slash-commands/SlashCommandParser.js';
@@ -2583,6 +2584,7 @@ function getReasoningEffort(settings = null, model = null) {
         chat_completion_sources.CHUTES,
         chat_completion_sources.DEEPSEEK,
         chat_completion_sources.FIREWORKS,
+        chat_completion_sources.NANOGPT,
     ];
 
     if (!reasoningEffortSources.includes(settings.chat_completion_source)) {
@@ -2615,6 +2617,15 @@ function getReasoningEffort(settings = null, model = null) {
             }
         }
 
+        if (settings.chat_completion_source === chat_completion_sources.NANOGPT) {
+            const currentModel = Array.isArray(model_list) ? model_list.find(m => m.id === model) : null;
+            return getNanoGptEffort(settings.reasoning_effort, model, currentModel?.reasoning_efforts);
+        }
+
+        if (settings.chat_completion_source === chat_completion_sources.XAI) {
+            return getXaiEffort(settings.reasoning_effort, model);
+        }
+
         if (settings.chat_completion_source === chat_completion_sources.CUSTOM && /^koboldcpp\/(.+)$/.test(model)) {
             switch (settings.reasoning_effort) {
                 case reasoning_effort_types.auto:
@@ -2639,11 +2650,18 @@ function getReasoningEffort(settings = null, model = null) {
                 return undefined;
             case reasoning_effort_types.min:
                 if (chat_completion_sources.OPENROUTER === settings.chat_completion_source && !settings.show_thoughts) {
+                    // Most Claude 5 models always think and reject "none"
+                    if (isClaude5Model(model)) {
+                        const currentModel = Array.isArray(model_list) ? model_list.find(m => m.id === model) : null;
+                        if (!currentModel?.reasoning?.supported_efforts?.includes('none')) {
+                            return reasoning_effort_types.low;
+                        }
+                    }
                     return 'none';
                 }
 
                 if ([chat_completion_sources.OPENAI, chat_completion_sources.AZURE_OPENAI].includes(settings.chat_completion_source)) {
-                    if (/^(?:gpt-5\.(?:4|5|6)|gpt-6-(?:sol|luna)|gpt-6\.1-terra)/.test(model)) {
+                    if (/^(?:gpt-5\.(?:1|2)(?!.*chat-latest)|gpt-5\.(?:4|5|6)|gpt-6-(?:sol|luna)|gpt-6\.1-terra)/.test(model)) {
                         return 'none';
                     }
                     if (/^gpt-5/.test(model)) {
@@ -3025,8 +3043,7 @@ export async function createGenerationParameters(settings, model, type, messages
             delete generate_data.presence_penalty;
             delete generate_data.frequency_penalty;
             delete generate_data.stop;
-        } else {
-            // As of 2025/09/21, only grok-3-mini accepts reasoning_effort
+        } else if (!isXaiEffortModel(model)) {
             delete generate_data.reasoning_effort;
         }
 
@@ -3172,15 +3189,17 @@ export async function createGenerationParameters(settings, model, type, messages
     // Claude Fable / Claude 5 models removed sampling parameters and reject them with HTTP 400,
     // including via OpenAI-compatible proxies. Unanchored to also match prefixed ids
     // like 'anthropic/claude-fable-5' or 'anthropic/claude-opus-5'.
-    if (/claude-(fable|opus-5|sonnet-5|haiku-5)/.test(model)) {
+    if (isClaude5Model(model)) {
         delete generate_data.temperature;
         delete generate_data.top_p;
         delete generate_data.top_k;
         delete generate_data.frequency_penalty;
         delete generate_data.presence_penalty;
-        // Keep reasoning_effort for the native Claude source, where the backend maps it to
-        // adaptive thinking; proxies may translate it into a thinking budget that these models reject.
-        if (settings.chat_completion_source !== chat_completion_sources.CLAUDE) {
+        // Keep reasoning_effort for the native Claude source, where the backend maps it to adaptive thinking,
+        // and for OpenRouter and NanoGPT, which do the same. Other proxies may translate it into a thinking
+        // budget that these models reject.
+        const claudeEffortSources = [chat_completion_sources.CLAUDE, chat_completion_sources.OPENROUTER, chat_completion_sources.NANOGPT];
+        if (!claudeEffortSources.includes(settings.chat_completion_source)) {
             delete generate_data.reasoning_effort;
         }
     }

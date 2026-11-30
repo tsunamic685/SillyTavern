@@ -1216,7 +1216,10 @@ async function sendXaiRequest(request, response) {
         }
 
         if (request.body.reasoning_effort) {
-            bodyParams['reasoning_effort'] = request.body.reasoning_effort === 'high' ? 'high' : 'low';
+            // grok-3-mini only accepts two levels
+            bodyParams['reasoning_effort'] = String(request.body.model).includes('grok-3-mini')
+                ? (request.body.reasoning_effort === 'high' ? 'high' : 'low')
+                : request.body.reasoning_effort;
         }
 
         if (request.body.json_schema) {
@@ -2517,8 +2520,8 @@ router.post('/generate', async function (request, response) {
             if (request.body.repetition_penalty !== undefined) {
                 bodyParams['repetition_penalty'] = request.body.repetition_penalty;
             }
-            if (request.body.reasoning_effort) {
-                const effort = NANOGPT_REASONING_EFFORT_MAP[request.body.reasoning_effort];
+            if (request.body.reasoning_effort && request.body.reasoning_effort !== 'auto') {
+                const effort = NANOGPT_REASONING_EFFORT_MAP[request.body.reasoning_effort] ?? request.body.reasoning_effort;
                 bodyParams['reasoning'] = { effort: effort };
             }
 
