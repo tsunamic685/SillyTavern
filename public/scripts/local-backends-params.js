@@ -139,6 +139,16 @@ function isActive(key, samplers) {
 }
 
 /**
+ * Efforts that have another name in the requests of a backend.
+ * KoboldCpp limits the thinking to a part of the response length unless the effort is 'xhigh'.
+ * @type {Record<string, Record<string, string>>}
+ */
+const REASONING_EFFORTS = {
+    [LLAMACPP]: { min: 'low', max: 'high' },
+    [KOBOLDCPP]: { min: 'minimal', max: 'xhigh' },
+};
+
+/**
  * @typedef {object} LocalBackendOptions
  * @property {any} [samplers] Sampler settings
  * @property {number} [topK] Top K
@@ -194,7 +204,7 @@ export function createLocalBackendParams(backend, { samplers, topK = 0, minP = 0
     }
 
     if (thinking !== THINKING_MODES.OFF && reasoningEffort && reasoningEffort !== 'auto') {
-        params.reasoning_effort = { min: 'low', max: 'high' }[reasoningEffort] ?? reasoningEffort;
+        params.reasoning_effort = REASONING_EFFORTS[backend][reasoningEffort] ?? reasoningEffort;
     }
 
     return params;

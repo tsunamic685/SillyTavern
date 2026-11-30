@@ -57,6 +57,9 @@ describe('local backend parameters', () => {
         expect(createLocalBackendParams('llamacpp', { samplers: { thinking: 'off' }, reasoningEffort: 'high' })).toMatchObject({ chat_template_kwargs: { enable_thinking: false } });
         expect(createLocalBackendParams('llamacpp', { samplers: { thinking: 'off' }, reasoningEffort: 'high' })).not.toHaveProperty('reasoning_effort');
         expect(createLocalBackendParams('llamacpp', { samplers: { thinking: 'on' }, reasoningEffort: 'max' })).toMatchObject({ chat_template_kwargs: { enable_thinking: true }, reasoning_effort: 'high' });
+        expect(createLocalBackendParams('koboldcpp', { reasoningEffort: 'min' })).toMatchObject({ reasoning_effort: 'minimal' });
+        expect(createLocalBackendParams('koboldcpp', { reasoningEffort: 'high' })).toMatchObject({ reasoning_effort: 'high' });
+        expect(createLocalBackendParams('koboldcpp', { reasoningEffort: 'max' })).toMatchObject({ reasoning_effort: 'xhigh' });
         expect(createLocalBackendParams('koboldcpp', { reasoningEffort: 'auto' })).not.toHaveProperty('reasoning_effort');
         expect(createLocalBackendParams('koboldcpp', { isPrefill: true })).toMatchObject({ chat_template_kwargs: { enable_thinking: false } });
         expect(createLocalBackendParams('koboldcpp', { isPrefill: true, samplers: { thinking: 'on' } })).toMatchObject({ chat_template_kwargs: { enable_thinking: true } });
