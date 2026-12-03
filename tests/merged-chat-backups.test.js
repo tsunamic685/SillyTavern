@@ -1,4 +1,4 @@
-import { beforeEach, afterAll, describe, test, expect } from '@jest/globals';
+import { beforeEach, afterAll, describe, test, expect, jest } from '@jest/globals';
 import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -281,6 +281,56 @@ describe('merging chat backups', () => {
             expect(await backups.readChatBackupByName(directory, file.name)).not.toBeNull();
         }
     });
+
+    test('deletes leftover temporary files from pre-overwrite backups', async () => {
+        const preOverwriteTmp = `chat_pre_overwrite_${'a'.repeat(40)}.1.tmp`;
+        const filePath = path.join(directory, preOverwriteTmp);
+        fs.writeFileSync(filePath, 'x');
+        fs.utimesSync(filePath, 1767225600, 1767225600);
+        await backups.deleteLeftoverFiles(directory);
+        expect(files()).not.toContain(preOverwriteTmp);
+    });
+
+    test('keeps merged backups listed if a duplicate standalone file vanishes before stat', async () => {
+        const created = createBackups(12);
+        await backups.mergeAllOldChatBackups(directory);
+        const [firstName, firstData] = [...created][0];
+        const firstPath = path.join(directory, firstName);
+        fs.writeFileSync(firstPath, zlib.gzipSync(firstData));
+
+        const origStat = fs.promises.stat;
+        const statSpy = jest.spyOn(fs.promises, 'stat').mockImplementation(async (target, ...args) => {
+            if (target === firstPath) {
+                const error = new Error('ENOENT');
+                /** @type {any} */ (error).code = 'ENOENT';
+                throw error;
+            }
+            return origStat(target, ...args);
+        });
+        try {
+            const list = await backups.listChatBackups(directory, { key: 'bob' });
+            expect(list.map(x => x.name)).toContain(firstName);
+        } finally {
+            statSpy.mockRestore();
+        }
+    });
+
+    test('stops merging remaining chats when exiting, and writes sync backup after newest was deleted', async () => {
+        createBackups(12, 'bob');
+        createBackups(12, 'alice');
+        backups.setChatBackupsExiting();
+        expect(await backups.mergeAllOldChatBackups(directory)).toBe(0);
+
+        backups.resetChatBackupsForTests();
+        await backups.backupChat(directory, 'carol', 'same-data');
+        const [{ name }] = await backups.listChatBackups(directory, { key: 'carol' });
+        await backups.deleteChatBackup(directory, name);
+        expect(await backups.listChatBackups(directory, { key: 'carol' })).toHaveLength(0);
+
+        backups.setChatBackupsExiting();
+        backups.backupChat(directory, 'carol', 'same-data');
+        expect(await backups.listChatBackups(directory, { key: 'carol' })).toHaveLength(1);
+    });
 });
 
 describe('extracting chat backups', () => {
@@ -349,10 +399,32 @@ describe('extracting chat backups', () => {
         const filePath = path.join(directory, mergedName);
         const contents = fs.readFileSync(filePath);
         fs.writeFileSync(filePath, contents.subarray(0, Math.floor(contents.length * 0.9)));
+        expect(run('--dry-run').code).toBe(1);
         expect(run('--yes').code).toBe(1);
         expect(files()).toContain(mergedName);
         const extracted = files().filter(x => x.endsWith('.jsonl'));
         expect(extracted.length).toBeGreaterThan(5);
+        for (const name of extracted) {
+            expect(fs.readFileSync(path.join(directory, name)).equals(created.get(`${name}.gz`))).toBe(true);
+        }
+    });
+
+    test('skips entries with invalid ranges instead of aborting intact backups', async () => {
+        const created = createBackups(12);
+        await backups.mergeAllOldChatBackups(directory);
+        const filePath = path.join(directory, mergedName);
+        const text = zlib.gunzipSync(fs.readFileSync(filePath)).toString('utf8');
+        const newline = text.indexOf('\n');
+        const index = JSON.parse(text.slice(0, newline));
+        index.backups[0].ranges = null;
+        index.backups[1].mtimeMs = 'not-a-number';
+        fs.writeFileSync(filePath, zlib.gzipSync(`${JSON.stringify(index)}${text.slice(newline)}`));
+
+        expect(run('--dry-run').code).toBe(1);
+        expect(run('--yes').code).toBe(1);
+        const extracted = files().filter(x => x.endsWith('.jsonl'));
+        expect(extracted).toHaveLength(11);
+        expect(extracted).not.toContain(index.backups[0].name.replace(/\.gz$/, ''));
         for (const name of extracted) {
             expect(fs.readFileSync(path.join(directory, name)).equals(created.get(`${name}.gz`))).toBe(true);
         }

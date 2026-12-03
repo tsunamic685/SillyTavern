@@ -91,6 +91,10 @@ function readBackups(filePath, isMerged) {
             errors.push(`Invalid file name: ${name}`);
             continue;
         }
+        if (!Array.isArray(backup?.ranges) || !backup.ranges.every(r => Array.isArray(r) && r.length === 2 && Number.isInteger(r[0]) && Number.isInteger(r[1]) && r[0] >= 0 && r[1] >= r[0])) {
+            errors.push(`Backup has invalid ranges: ${name}`);
+            continue;
+        }
         const chatLines = [];
         for (const [first, last] of backup.ranges) {
             for (let i = first; i <= last && i < lines.length; i++) {
@@ -130,7 +134,9 @@ function writeBackup(directory, { name, mtimeMs, data }) {
         if (!fs.readFileSync(tempPath).equals(data)) {
             throw new Error(`File was not written correctly: ${name}`);
         }
-        fs.utimesSync(tempPath, mtimeMs / 1000, mtimeMs / 1000);
+        if (Number.isFinite(mtimeMs)) {
+            fs.utimesSync(tempPath, mtimeMs / 1000, mtimeMs / 1000);
+        }
         fs.renameSync(tempPath, filePath);
     } finally {
         fs.rmSync(tempPath, { force: true });
@@ -179,13 +185,30 @@ async function main(args) {
     let backupCount = 0;
     let totalSize = 0;
     let unreadable = 0;
+    let damaged = 0;
     for (const { directory, single, merged } of directories) {
-        for (const name of [...single, ...merged]) {
+        const seenNames = new Set();
+        const files = [
+            ...single.map(name => ({ name, isMerged: false })),
+            ...merged.map(name => ({ name, isMerged: true })),
+        ];
+        for (const { name, isMerged } of files) {
             try {
-                const { backups, errors } = readBackups(path.join(directory, name), merged.includes(name));
+                const { backups, errors } = readBackups(path.join(directory, name), isMerged);
                 errors.forEach(error => console.error(`Can't be extracted: ${path.join(directory, name)}: ${error}`));
-                backupCount += backups.length;
-                totalSize += backups.reduce((sum, x) => sum + (fs.existsSync(path.join(directory, x.name)) ? 0 : x.data.length), 0);
+                if (errors.length > 0) {
+                    damaged++;
+                }
+                for (const backup of backups) {
+                    if (seenNames.has(backup.name)) {
+                        continue;
+                    }
+                    seenNames.add(backup.name);
+                    backupCount++;
+                    if (!fs.existsSync(path.join(directory, backup.name))) {
+                        totalSize += backup.data.length;
+                    }
+                }
             } catch (error) {
                 unreadable++;
                 console.error(`Can't be extracted: ${path.join(directory, name)}: ${error.message}`);
@@ -199,7 +222,7 @@ async function main(args) {
     console.log(`Extracting them needs ${formatSize(totalSize)} (${formatSize(freeBytes)} free).`);
     console.log(options.has('--keep') ? 'The compressed files are kept.' : 'The compressed files are deleted after they were extracted.');
     if (options.has('--dry-run')) {
-        return unreadable > 0 ? 1 : 0;
+        return unreadable > 0 || damaged > 0 ? 1 : 0;
     }
     if (totalSize > freeBytes) {
         console.error('There is not enough free space.');
@@ -222,11 +245,15 @@ async function main(args) {
     let existing = 0;
     let failures = 0;
     for (const { directory, single, merged } of directories) {
-        for (const name of [...single, ...merged]) {
+        const files = [
+            ...single.map(name => ({ name, isMerged: false })),
+            ...merged.map(name => ({ name, isMerged: true })),
+        ];
+        for (const { name, isMerged } of files) {
             const filePath = path.join(directory, name);
             let hasErrors = true;
             try {
-                const { backups, errors } = readBackups(filePath, merged.includes(name));
+                const { backups, errors } = readBackups(filePath, isMerged);
                 for (const backup of backups) {
                     writeBackup(directory, backup) ? written++ : existing++;
                 }
