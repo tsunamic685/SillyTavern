@@ -59,13 +59,11 @@ Or get in touch with the developers directly:
 
 ## Disclaimer
 
-* This fork is provided as is, without warranty of any kind, under the [AGPL-3.0 license](../LICENSE). Use it at your own risk.
-* **Back up your `data` folder** before switching to this fork or back to the original.
-* The original SillyTavern can't read compressed or merged chat backups (`.jsonl.gz`). If you need them there, run `extract-chat-backups.sh` (or `extract-chat-backups.bat` on Windows) before switching back. See [how to extract chat backups](https://github.com/tsunamic685/SillyTavern/wiki/Chat-backups#switching-back-to-the-original-sillytavern).
-* Many of the changes were written with the help of AI (Claude). They were tested, but may still contain errors.
-* Performance improvements depend on your device, browser and data.
-* Flex and Priority processing depend on the provider and model, and can change the price and speed of requests. Check your provider's pricing.
-* Please don't report issues with this fork to the SillyTavern team, unless they also happen in the original version.
+* Provided as is under the [AGPL-3.0 license](../LICENSE). Back up your `data` folder before switching to or from this fork.
+* Upstream SillyTavern can't read compressed or merged backups (`.jsonl.gz`). Run `extract-chat-backups.sh` (or `.bat` on Windows) before switching back — see [Chat backups](https://github.com/tsunamic685/SillyTavern/wiki/Chat-backups#switching-back-to-the-original-sillytavern).
+* Many changes were AI-assisted (Claude).
+* Flex and Priority service tiers affect provider billing and latency — check your provider's pricing.
+* Don't report fork-specific issues to the upstream SillyTavern team.
 
 ## Screenshots
 

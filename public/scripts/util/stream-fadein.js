@@ -69,20 +69,15 @@ export function applyStreamFadeIn(messageTextElement, htmlContent) {
     morphdom(messageTextElement, targetElement);
 }
 
-/**
- * Gets whether each <details> element inside an element is open, in document order.
- * @param {HTMLElement} element Element to look in
- * @returns {boolean[]} Open state of each <details> element
- */
+/** @param {HTMLElement} element */
 function getDetailsState(element) {
     return Array.from(element.querySelectorAll('details'), details => details.open);
 }
 
 /**
- * Applies saved open states to the <details> elements inside an element, matching them by position.
- * Elements beyond the saved states are new and keep their own state.
- * @param {HTMLElement} element Element to look in
- * @param {boolean[]} states Open state of each <details> element
+ * Restores `<details>` open state by document order; new trailing blocks keep their default state.
+ * @param {HTMLElement} element
+ * @param {boolean[]} states
  */
 function restoreDetailsState(element, states) {
     if (states.length === 0) {
@@ -95,11 +90,10 @@ function restoreDetailsState(element, states) {
 }
 
 /**
- * Replaces the content of a streaming message element. Every update re-renders the whole message,
- * so <details> blocks keep the open or closed state they had before the update, instead of closing again.
- * @param {HTMLElement} element Message text element
- * @param {string} htmlContent New HTML content
- * @param {boolean} fadeIn Whether to apply the stream fade-in effect
+ * Updates streaming message HTML while preserving `<details>` open/closed state.
+ * @param {HTMLElement} element
+ * @param {string} htmlContent
+ * @param {boolean} fadeIn
  */
 export function updateStreamingContent(element, htmlContent, fadeIn) {
     if (fadeIn) {

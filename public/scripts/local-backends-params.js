@@ -1,16 +1,15 @@
 /**
- * Definitions of the local backends that can be used with the Custom (OpenAI-compatible) source, and the conversion of
- * sampler settings to their request parameters. Has no dependencies, so that it can be used in unit tests.
+ * Local backend definitions and request parameter builders (kept dependency-free for shared server/client/test use).
  */
 
-/** @enum {string} Local backends */
+/** @enum {string} */
 export const LOCAL_BACKENDS = Object.freeze({
     GENERIC: 'generic',
     LLAMACPP: 'llamacpp',
     KOBOLDCPP: 'koboldcpp',
 });
 
-/** @enum {string} Whether the model should think */
+/** @enum {string} */
 export const THINKING_MODES = Object.freeze({
     AUTO: 'auto',
     ON: 'on',
@@ -21,17 +20,17 @@ const { LLAMACPP, KOBOLDCPP } = LOCAL_BACKENDS;
 
 /**
  * @typedef {object} LocalSampler
- * @property {string} key Setting name
- * @property {string} label Label
- * @property {'range'|'select'|'list'|'json_list'|'text'} type Type of the control
- * @property {any} default Default value, which is neutral unless the sampler depends on another one
- * @property {number} [min] Minimum value
- * @property {number} [max] Maximum value
- * @property {number} [step] Step of the value
- * @property {string[]} [options] Labels of the select options. Values are their indexes.
- * @property {string} [requires] Only sent if the sampler with this key is active
- * @property {string} [hint] Description
- * @property {Record<string, string>} params Parameter name for each backend that supports the sampler
+ * @property {string} key
+ * @property {string} label
+ * @property {'range'|'select'|'list'|'json_list'|'text'} type
+ * @property {any} default Neutral unless dependent on another sampler
+ * @property {number} [min]
+ * @property {number} [max]
+ * @property {number} [step]
+ * @property {string[]} [options] Select option labels (values are indexes)
+ * @property {string} [requires] Parent sampler key that must be active
+ * @property {string} [hint]
+ * @property {Record<string, string>} params Backend parameter names
  */
 
 /** @type {LocalSampler[]} */
@@ -62,35 +61,30 @@ export const LOCAL_SAMPLERS = [
     { key: 'grammar', label: 'Grammar (GBNF)', type: 'text', default: '', hint: 'Not used with function calling or structured output', params: { [LLAMACPP]: 'grammar', [KOBOLDCPP]: 'grammar' } },
 ];
 
-/** Parameter names of settings that other Chat Completion sources use too */
+/** Shared Chat Completion sampler mappings */
 const SHARED_PARAMS = {
     top_k: { [LLAMACPP]: 'top_k', [KOBOLDCPP]: 'top_k' },
     min_p: { [LLAMACPP]: 'min_p', [KOBOLDCPP]: 'min_p' },
     repetition_penalty: { [LLAMACPP]: 'repeat_penalty', [KOBOLDCPP]: 'rep_pen' },
 };
 
-/**
- * Checks whether a value is a local backend with its own parameters.
- * @param {any} backend Value to check
- * @returns {boolean}
- */
+/** @param {any} backend */
 export function isLocalBackend(backend) {
     return backend === LLAMACPP || backend === KOBOLDCPP;
 }
 
 /**
- * Gets a comparable form of a server URL.
- * @param {string} url Server URL
- * @returns {string} Server URL without a trailing slash and the /v1 suffix
+ * Strips trailing slashes and `/v1` so server URLs compare consistently.
+ * @param {string} url
  */
 export function normalizeBackendUrl(url) {
     return String(url ?? '').trim().replace(/\/+$/, '').replace(/\/v1$/, '');
 }
 
 /**
- * Gets sampler settings with defaults for missing or invalid values.
- * @param {any} settings Saved settings
- * @returns {Record<string, any>} A new object with all settings
+ * Returns a fresh sampler settings object with defaults for missing or invalid values.
+ * @param {any} settings
+ * @returns {Record<string, any>}
  */
 export function normalizeLocalSamplers(settings) {
     const thinking = Object.values(THINKING_MODES).includes(settings?.thinking) ? settings.thinking : THINKING_MODES.AUTO;
@@ -105,10 +99,9 @@ export function normalizeLocalSamplers(settings) {
 }
 
 /**
- * Parses a list of strings.
- * @param {LocalSampler} sampler Sampler
- * @param {string} value Setting value
- * @returns {string[]|undefined} Strings. Undefined if the list is empty or invalid.
+ * @param {LocalSampler} sampler
+ * @param {string} value
+ * @returns {string[]|undefined}
  */
 function parseList(sampler, value) {
     let list = [];
@@ -129,18 +122,15 @@ function parseList(sampler, value) {
 }
 
 /**
- * Checks whether a sampler has any effect.
- * @param {string} key Sampler key
- * @param {Record<string, any>} samplers Sampler settings
- * @returns {boolean}
+ * @param {string} key
+ * @param {Record<string, any>} samplers
  */
 function isActive(key, samplers) {
     return key === 'adaptive_target' ? samplers[key] >= 0 : samplers[key] > 0;
 }
 
 /**
- * Efforts that have another name in the requests of a backend.
- * KoboldCpp limits the thinking to a part of the response length unless the effort is 'xhigh'.
+ * Per-backend reasoning effort overrides (KoboldCpp caps thinking length unless effort is 'xhigh').
  * @type {Record<string, Record<string, string>>}
  */
 const REASONING_EFFORTS = {
@@ -150,13 +140,13 @@ const REASONING_EFFORTS = {
 
 /**
  * @typedef {object} LocalBackendOptions
- * @property {any} [samplers] Sampler settings
- * @property {number} [topK] Top K
- * @property {number} [minP] Min P
- * @property {number} [repetitionPenalty] Repetition penalty
- * @property {string} [reasoningEffort] Reasoning effort setting
- * @property {boolean} [hasGrammarConflict] Whether the request has tools or a JSON schema
- * @property {boolean} [isPrefill] Whether the last message is the start of the response
+ * @property {any} [samplers]
+ * @property {number} [topK]
+ * @property {number} [minP]
+ * @property {number} [repetitionPenalty]
+ * @property {string} [reasoningEffort]
+ * @property {boolean} [hasGrammarConflict]
+ * @property {boolean} [isPrefill]
  */
 
 /**

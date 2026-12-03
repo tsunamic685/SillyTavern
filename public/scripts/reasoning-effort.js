@@ -1,33 +1,27 @@
-/** Effort levels of NanoGPT, from the lowest to the highest */
 const NANOGPT_EFFORTS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
 
-/** xAI models that support the reasoning effort in addition to grok-3-mini. Doesn't match grok-4.20. */
+// Grok 4.3/4.5/4.6/4.7 (excludes grok-4.20)
 const XAI_EFFORT_MODELS = /grok-4\.(?:3|5|6|7)(?!\d)/;
 
 /**
- * Checks whether a model is a Claude 5 or Fable model. Unanchored to also match prefixed IDs like 'anthropic/claude-opus-5'.
- * @param {string} model Model ID
- * @returns {boolean}
+ * Matches Claude 5 / Fable models, including provider-prefixed IDs (e.g. 'anthropic/claude-opus-5').
+ * @param {string} model
  */
 export function isClaude5Model(model) {
     return /claude-(fable|opus-5|sonnet-5|haiku-5)/.test(model);
 }
 
-/**
- * Checks whether a xAI model supports the reasoning effort.
- * @param {string} model Model ID
- * @returns {boolean}
- */
+/** @param {string} model */
 export function isXaiEffortModel(model) {
     return model.includes('grok-3-mini') || XAI_EFFORT_MODELS.test(model);
 }
 
 /**
- * Gets the reasoning effort for xAI.
+ * Maps reasoning effort for xAI models.
  * @see https://docs.x.ai/developers/model-capabilities/text/reasoning
- * @param {string} effort Reasoning effort setting
- * @param {string} model Model ID
- * @returns {string|undefined} Reasoning effort, if any
+ * @param {string} effort
+ * @param {string} model
+ * @returns {string|undefined}
  */
 export function getXaiEffort(effort, model) {
     if (effort === 'auto') {
@@ -46,12 +40,12 @@ export function getXaiEffort(effort, model) {
 }
 
 /**
- * Gets the reasoning effort for NanoGPT. Uses the nearest level if the model is known to not support the selected one.
+ * Maps reasoning effort for NanoGPT, snapping to the nearest supported level when known.
  * @see https://docs.nano-gpt.com/api-reference/miscellaneous/extended-thinking
- * @param {string} effort Reasoning effort setting
- * @param {string} model Model ID
- * @param {string[]} [modelEfforts] Levels that the model supports, if known
- * @returns {string|undefined} Reasoning effort, if any
+ * @param {string} effort
+ * @param {string} model
+ * @param {string[]} [modelEfforts]
+ * @returns {string|undefined}
  */
 export function getNanoGptEffort(effort, model, modelEfforts) {
     if (!effort || effort === 'auto') {
