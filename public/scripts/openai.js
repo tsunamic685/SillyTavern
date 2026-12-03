@@ -4455,7 +4455,8 @@ function loadOpenAISettings(data, settings) {
 
     for (const key of Object.keys(default_settings)) {
         const defaultValue = default_settings[key];
-        oai_settings[key] = settings[key] ?? (defaultValue && typeof defaultValue === 'object' ? structuredClone(defaultValue) : defaultValue);
+        // Only the fork's own object settings are copied, so that upstream settings keep upstream's behaviour
+        oai_settings[key] = settings[key] ?? (['custom_backends', 'local_samplers'].includes(key) ? structuredClone(defaultValue) : defaultValue);
         const settingToUpdate = Object.values(settingsToUpdate).find(([_, k]) => k === key);
         if (settingToUpdate) {
             const [selector] = settingToUpdate;

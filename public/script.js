@@ -8788,7 +8788,7 @@ async function displayChats(searchQuery, currentChat, displayName, avatarImg, se
     const chatListElement = $('#select_chat_div');
 
     /**
-     * Rows that are already in the list. Rows are only added, so that the list doesn't move while the user looks at it.
+     * Rows that are already in the list. They are kept in place (only rows of chats that are gone are removed), so that the list doesn't move while the user looks at it.
      * @type {Map<string, JQuery<HTMLElement>>}
      */
     const rows = new Map();
@@ -8830,7 +8830,7 @@ async function displayChats(searchQuery, currentChat, displayName, avatarImg, se
      * @param {boolean} options.hasMore Whether to show the "Load more" button
      * @param {boolean} options.isPartial Whether more chats of this page are still being loaded
      * @param {string[]} options.highlightNames Chat names to highlight
-     * @returns {Promise<void>}
+     * @returns {Promise<JQuery<HTMLElement>|null>} The highlighted row that was added, if any
      */
     const renderChats = async (chats, { hasMore, isPartial, highlightNames }) => {
         if (rows.size === 0) {
