@@ -372,8 +372,26 @@ async function checkChatIntegrity(filePath, integritySlug) {
  * lowercase text of at least one of its messages. It must only do so for texts that contain every fragment.
  */
 
-/** Matches the words of a text, without markup and punctuation */
-const WORD_REGEX = /[\p{L}\p{M}\p{N}]+/gu;
+/**
+ * Separates the words of a query: whitespace, markup and punctuation. Symbols are part of the words (c++, $100, ❤),
+ * and so is the punctuation that is commonly part of a term (c#, 100%, at&t, @name).
+ */
+const QUERY_SEPARATOR_REGEX = /(?:\s|(?![#%&@])\p{P})+/u;
+
+/**
+ * Matches what is between two words of a sentence in a message, such as markup and punctuation.
+ * Marks belong to the character before them, as in the emoji variation of a symbol.
+ */
+const SENTENCE_GAP = '(?:[^\\p{L}\\p{M}\\p{N}]\\p{M}*)+';
+
+/**
+ * Escapes the special characters of a regular expression with the unicode flag.
+ * @param {string} text Text
+ * @returns {string}
+ */
+function escapeRegExp(text) {
+    return text.replace(/[\\^$.*+?()[\]{}|/]/g, '\\$&');
+}
 
 /**
  * Creates the text queries for a search with several words. They are tried in order until one of them finds a message.
@@ -382,14 +400,15 @@ const WORD_REGEX = /[\p{L}\p{M}\p{N}]+/gu;
  */
 export function createSentenceQueries(query) {
     const text = query.trim().toLowerCase();
-    const words = text.match(WORD_REGEX) ?? [];
+    const words = text.split(QUERY_SEPARATOR_REGEX).filter(word => word);
     if (!/\s/.test(text) || words.length < 2) {
         return [];
     }
 
-    // Words in this order, regardless of the markup and punctuation between them.
-    // They can't contain special characters of regular expressions.
-    const sentence = new RegExp(words.join('[^\\p{L}\\p{M}\\p{N}]+'), 'u');
+    // Words in this order, regardless of the markup and punctuation between them. The first word can't be the end of
+    // another word, but the last one can be the start of one, as it may not be typed out yet.
+    const start = /^[\p{L}\p{M}\p{N}]/u.test(words[0]) ? '(?<![\\p{L}\\p{M}\\p{N}])' : '';
+    const sentence = new RegExp(start + words.map(escapeRegExp).join(SENTENCE_GAP), 'u');
     const fragments = [...new Set(words)];
     return [
         { fragments, matchMessage: text => sentence.test(text) },
@@ -1914,10 +1933,12 @@ router.post('/search', validateAvatarUrlMiddleware, async function (request, res
         /**
          * Scans the chat files.
          * @param {ChatTextQuery|null} matcher Text query to match messages
+         * @param {boolean} needsMessageMatch Whether to keep scanning after reaching the limit until a message matches,
+         * so that whether one does doesn't depend on the limit
          * @returns {Promise<{ results: SearchChatResult[], hasMessageMatch: boolean }|null>} Results, and whether any
          * message matched. Null if nobody is waiting for the results anymore.
          */
-        const scan = async (matcher) => {
+        const scan = async (matcher, needsMessageMatch) => {
             /** @type {SearchChatResult[]} */
             const results = [];
             let hasMessageMatch = false;
@@ -1937,7 +1958,8 @@ router.post('/search', validateAvatarUrlMiddleware, async function (request, res
             };
 
             for (let index = 0; index < chatFiles.length; index++) {
-                if (hasLimit && results.length >= limit) {
+                const isFull = hasLimit && results.length >= limit;
+                if (isFull && (hasMessageMatch || !needsMessageMatch)) {
                     break;
                 }
 
@@ -1968,7 +1990,7 @@ router.post('/search', validateAvatarUrlMiddleware, async function (request, res
                 hasMessageMatch ||= chatInfo.match;
 
                 // If no search query or a match was found, include the chat in results
-                if (!query || hasMatch) {
+                if ((!query || hasMatch) && !isFull) {
                     results.push({
                         file_name: chatInfo.file_id,
                         file_size: chatInfo.file_size,
@@ -1983,7 +2005,8 @@ router.post('/search', validateAvatarUrlMiddleware, async function (request, res
         };
 
         // Several words are searched as a sentence. If no chat has it, their order doesn't matter, but they have to be in
-        // the same message, as almost every long chat contains common words somewhere.
+        // the same message, as almost every long chat contains common words somewhere. Which of these applies depends on
+        // all chats, not only on those within the limit, so that loading more results doesn't change it.
         const sentenceQueries = query ? createSentenceQueries(String(query)) : [];
         /** @type {(ChatTextQuery|null)[]} */
         const matchers = sentenceQueries.length > 0 ? sentenceQueries : [query ? { fragments } : null];
@@ -1991,8 +2014,9 @@ router.post('/search', validateAvatarUrlMiddleware, async function (request, res
         let results = [];
 
         try {
-            for (const matcher of matchers) {
-                const scanned = await scan(matcher);
+            for (const [index, matcher] of matchers.entries()) {
+                // A scan only stops early once a message matched, so it leaves no reads behind for the next one
+                const scanned = await scan(matcher, index < matchers.length - 1);
                 if (!scanned) {
                     return;
                 }

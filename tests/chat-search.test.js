@@ -112,6 +112,47 @@ describe('Chat search', () => {
         expect(await search('*She* walked **through**')).toEqual(['markup']);
     });
 
+    test('symbols of a sentence have to match', async () => {
+        writeChat('cpp', ['I write C++ code.']);
+        writeChat('csharp', ['I write C# code.']);
+        writeChat('c', ['I write C code.']);
+        writeChat('heart', ['I ❤️ you']);
+        writeChat('comma', ['I, you']);
+        writeChat('dollars', ['It costs $100, a fair price.']);
+        writeChat('number', ['Room 100 price list']);
+        expect(await search('c++ code')).toEqual(['cpp']);
+        expect(await search('C# code')).toEqual(['csharp']);
+        expect(await search('i ❤️ you')).toEqual(['heart']);
+        // Symbols in a message are skipped like markup when the query doesn't have them
+        expect(await search('i you')).toEqual(['comma', 'heart']);
+        expect(await search('costs $100 a fair')).toEqual(['dollars']);
+        expect(await search('100 price')).toEqual(['number']);
+    });
+
+    test('a sentence starts at the start of a word', async () => {
+        writeChat('she', ['She walked home.']);
+        writeChat('he', ['He walked home.']);
+        expect(await search('he walked')).toEqual(['he']);
+        expect(await search('"he walk')).toEqual(['he']);
+        expect(await search('she walked')).toEqual(['she']);
+    });
+
+    test('whether a sentence is found does not depend on the limit', async () => {
+        // Newest first. The names have the sentence, but only one message has it.
+        const chatTimes = { 'she walked 1': 4000, 'reordered': 3000, 'she walked 2': 2000, 'sentence': 1000 };
+        writeChat('she walked 1', ['Nothing']);
+        writeChat('reordered', ['Walked, she did.']);
+        writeChat('she walked 2', ['Nothing']);
+        writeChat('sentence', ['She walked away.']);
+        for (const [name, time] of Object.entries(chatTimes)) {
+            fs.utimesSync(path.join(root, 'chats', 'Test', `${name}.jsonl`), time, time);
+        }
+        expect(await search('she walked', { limit: 2 })).toEqual(['she walked 1', 'she walked 2']);
+        expect(await search('she walked', { limit: 3 })).toEqual(['sentence', 'she walked 1', 'she walked 2']);
+        expect(await search('she walked', { limit: 10 })).toEqual(['sentence', 'she walked 1', 'she walked 2']);
+        expect(await search('she walked')).toEqual(['sentence', 'she walked 1', 'she walked 2']);
+    });
+
     test('words in another order have to be in the same message', async () => {
         writeChat('same', ['Hello.', 'The dragon slept under a castle.']);
         writeChat('different', ['The dragon slept.', 'They saw a castle.']);
@@ -168,7 +209,7 @@ describe('Chat search', () => {
     });
 
     test('every way of reading a chat finds the same messages', async () => {
-        const words = ['the', 'a', 'she', 'door', 'old', 'café', 'ΣΊΣΥΦΟΣ', 'don’t', 'İstanbul', '"quoted"', 'line\nbreak', 'back\\slash', '😀'];
+        const words = ['the', 'a', 'she', 'door', 'old', 'café', 'ΣΊΣΥΦΟΣ', 'don’t', 'İstanbul', '"quoted"', 'line\nbreak', 'back\\slash', '😀', 'c++', 'c#', '$5', '100%', 'at&t', '❤️', 'he'];
         let seed = 1;
         const random = (/** @type {number} */ max) => {
             seed = (seed * 48271) % 2147483647;
@@ -178,7 +219,7 @@ describe('Chat search', () => {
         const filePath = path.join(root, 'chat.jsonl');
         let found = 0;
 
-        for (let i = 0; i < 150; i++) {
+        for (let i = 0; i < 300; i++) {
             const messages = Array.from({ length: 1 + random(4) }, () => makeText(1 + random(8)));
             const escapeLines = random(3) === 0;
             fs.writeFileSync(filePath, serialize(messages, text => escapeLines ? text.replace(/[^\x20-\x7E]/g, x => `\\u${x.charCodeAt(0).toString(16).padStart(4, '0')}`) : text));
