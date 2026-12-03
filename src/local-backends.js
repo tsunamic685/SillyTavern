@@ -1,4 +1,5 @@
 import fetch from 'node-fetch';
+import { LOCAL_BACKENDS, getLocalBackendParamNames } from '../public/scripts/local-backends-params.js';
 import { trimV1 } from './util.js';
 
 /**
@@ -6,18 +7,8 @@ import { trimV1 } from './util.js';
  * @type {Record<string, Set<string>>}
  */
 export const LOCAL_BACKEND_PARAMS = {
-    llamacpp: new Set([
-        'top_k', 'min_p', 'repeat_penalty', 'repeat_last_n', 'typical_p', 'top_n_sigma', 'xtc_probability', 'xtc_threshold',
-        'dry_multiplier', 'dry_base', 'dry_allowed_length', 'dry_penalty_last_n', 'dry_sequence_breakers', 'dynatemp_range',
-        'dynatemp_exponent', 'adaptive_target', 'adaptive_decay', 'mirostat', 'mirostat_tau', 'mirostat_eta', 'grammar',
-        'chat_template_kwargs', 'reasoning_effort',
-    ]),
-    koboldcpp: new Set([
-        'top_k', 'min_p', 'rep_pen', 'rep_pen_range', 'rep_pen_slope', 'typical', 'top_a', 'tfs', 'nsigma', 'xtc_probability',
-        'xtc_threshold', 'dry_multiplier', 'dry_base', 'dry_allowed_length', 'dry_penalty_last_n', 'dry_sequence_breakers',
-        'dynatemp_range', 'dynatemp_exponent', 'smoothing_factor', 'smoothing_curve', 'adaptive_target', 'adaptive_decay',
-        'mirostat_mode', 'mirostat_tau', 'mirostat_eta', 'banned_strings', 'grammar', 'chat_template_kwargs', 'reasoning_effort',
-    ]),
+    [LOCAL_BACKENDS.LLAMACPP]: new Set(getLocalBackendParamNames(LOCAL_BACKENDS.LLAMACPP)),
+    [LOCAL_BACKENDS.KOBOLDCPP]: new Set(getLocalBackendParamNames(LOCAL_BACKENDS.KOBOLDCPP)),
 };
 
 /**
@@ -145,7 +136,7 @@ export function removeLocalBackendPrefill(backend, messages, json) {
         return;
     }
 
-    for (const choice of json?.choices ?? []) {
+    for (const choice of Array.isArray(json?.choices) ? json.choices : []) {
         const content = choice?.message?.content;
         if (typeof content !== 'string') {
             continue;

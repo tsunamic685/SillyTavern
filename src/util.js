@@ -788,7 +788,7 @@ export async function forwardFetchResponse(from, to, { transformErrorText } = {}
 
         // Piping doesn't forward errors, so the client would wait forever if the remote connection is lost
         from.body.on('error', function (error) {
-            if (!socket.destroyed) {
+            if (!socket.destroyed && !to.writableEnded) {
                 console.warn('Streaming request failed:', error.message);
                 to.destroy();
             }
@@ -930,7 +930,7 @@ export function excludeKeysByYaml(obj, yamlString) {
  * @returns {string} Trimmed string
  */
 export function trimV1(str) {
-    return String(str ?? '').replace(/\/$/, '').replace(/\/v1$/, '');
+    return String(str ?? '').replace(/\/+$/, '').replace(/\/v1$/, '');
 }
 
 /**

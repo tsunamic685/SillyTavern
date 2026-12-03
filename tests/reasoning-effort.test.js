@@ -29,6 +29,14 @@ describe('reasoning effort', () => {
         expect(nano(['low', 'medium', 'high', 'xhigh', 'max'], 'anthropic/claude-opus-5.5')).toEqual([undefined, 'low', 'low', 'medium', 'high', 'max']);
     });
 
+    test('NanoGPT ignores empty or unrecognized effort values', () => {
+        for (const effort of [undefined, '', 'unknown', 'toString']) {
+            expect(getNanoGptEffort(effort, 'model', ['low', 'medium', 'high'])).toBeUndefined();
+        }
+        expect(getNanoGptEffort('', 'model', undefined)).toBeUndefined();
+        expect(getNanoGptEffort(undefined, 'model', undefined)).toBeUndefined();
+    });
+
     test('xAI gets the levels of the model', () => {
         const xai = (model) => SETTINGS.map(x => getXaiEffort(x, model));
         expect(xai('grok-4.7')).toEqual([undefined, 'low', 'low', 'medium', 'high', 'xhigh']);
