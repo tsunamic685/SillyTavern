@@ -2352,7 +2352,7 @@
     "Auto (usually Standard)": "自動（通常為標準）",
     "Flex (cheaper, slower)": "Flex（較便宜，較慢）",
     "Priority (faster, pricier)": "Priority（較快，較貴）",
-    "Request a processing tier from providers that support it (e.g. recent Google Gemini and OpenAI models). Auto doesn't request a specific tier and leaves the choice to your account or provider defaults. This is usually the Standard tier, with regular speed and pricing. Flex is cheaper but may be slower or queued. Priority is faster but billed at a higher rate. Unsupported providers may ignore it or reject the request.": "向支援此功能的供應商請求處理層級（例如較新的 Google Gemini 和 OpenAI 模型）。「自動」不會請求特定層級，而是使用您的帳戶或供應商的預設設定，通常是標準層級，速度和價格均為一般水準。Flex 較便宜，但可能較慢或需要排隊。Priority 較快，但費率較高。不支援的供應商可能會忽略此設定或拒絕請求。",
+    "Processing tier for providers that support it (e.g. Gemini, OpenAI). Auto uses the provider default; unsupported providers may ignore or reject other values.": "適用於支援此功能的供應商（如 Gemini、OpenAI）的處理層級。自動將使用供應商預設值；不支援的供應商可能會忽略或拒絕其他選項。",
     "Allow": "允許",
     "Forbid": "禁止",
     "Aphrodite only. Determines the order of samplers. Skew is always applied post-softmax, so it's not included here.": "僅限 Aphrodite 使用。決定取樣器的順序。偏移總是在 softmax 後應用，因此不包括在此。",

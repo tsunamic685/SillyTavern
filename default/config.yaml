@@ -228,21 +228,14 @@ backups:
     checkIntegrity: true
     # Maximum number of chat backups to keep per user (starting from the most recent). Set to -1 to keep all backups.
     maxTotalBackups: -1
-    # Maximum total size of all chat backups per user, such as '5gb' (starting from the most recent). Set to 0 for no limit.
+    # Maximum total size of chat backups per user (e.g. '5gb'), keeping the most recent. Set to 0 for no limit.
     maxTotalSize: 0
-    # Compress new chat backups with gzip, which usually makes them several times smaller.
-    # Backups that are identical to the chat's previous backup are never saved again.
+    # Gzip-compress new chat backups. Identical consecutive backups are skipped.
     compress: true
-    # Space out older backups over time instead of keeping only the most recent ones: the 10 most recent backups
-    # of a chat, then the newest one of each hour for a day, of each day for a month, and of each week before that.
-    # The number of backups per chat is still limited by backups.common.numberOfBackups.
+    # Keep the 10 most recent backups per chat, then thin older ones to hourly (1 day), daily (1 month), and weekly.
     spaceOutOldBackups: false
-    # Merge older backups into one file per chat, in which messages that are the same are only stored once. This makes the
-    # backups much smaller, and the data folder faster to archive. The 5 most recent backups of a chat are not merged.
-    # Merged backups over the limit are deleted a few at a time, so a chat can have up to 4 more backups than that.
-    # This changes existing backups: backups that were merged are deleted after the merged file was verified.
-    # Merged backups are still shown in the list of chat backups, but the original SillyTavern can't read them.
-    # Run "extract-chat-backups.sh" or "extract-chat-backups.bat" before switching back.
+    # Deduplicate and merge older backups (beyond the 5 most recent) into one file per chat.
+    # Modifies existing backups; run extract-chat-backups before switching back to upstream SillyTavern.
     mergeOldBackups: false
     # Interval in milliseconds to throttle chat backups per user
     throttleInterval: 10000
@@ -268,8 +261,7 @@ performance:
   lazyLoadCharacters: false
   # The maximum amount of memory that parsed character cards can use. Set to 0 to disable memory caching.
   memoryCacheCapacity: '100mb'
-  # The maximum amount of memory that the chat search index can use. It holds the text of chat messages,
-  # so searching chats doesn't need to read the chat files again. Set to 0 to disable the index.
+  # Maximum memory for the in-memory chat search index. Set to 0 to disable.
   chatSearchIndexCapacity: '100mb'
   # Enables disk caching for character cards. Improves performances with large card libraries.
   useDiskCache: true

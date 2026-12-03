@@ -1369,7 +1369,7 @@
     "Auto (usually Standard)": "Auto (généralement Standard)",
     "Flex (cheaper, slower)": "Flex (moins cher, plus lent)",
     "Priority (faster, pricier)": "Priority (plus rapide, plus cher)",
-    "Request a processing tier from providers that support it (e.g. recent Google Gemini and OpenAI models). Auto doesn't request a specific tier and leaves the choice to your account or provider defaults. This is usually the Standard tier, with regular speed and pricing. Flex is cheaper but may be slower or queued. Priority is faster but billed at a higher rate. Unsupported providers may ignore it or reject the request.": "Demande un niveau de traitement aux fournisseurs qui le prennent en charge (par ex. les modèles récents Google Gemini et OpenAI). Auto ne demande aucun niveau particulier et laisse le choix aux paramètres par défaut de votre compte ou du fournisseur. Il s'agit généralement du niveau Standard, avec une vitesse et un tarif normaux. Flex est moins cher, mais peut être plus lent ou mis en file d'attente. Priority est plus rapide, mais facturé à un tarif plus élevé. Les fournisseurs non compatibles peuvent ignorer cette option ou rejeter la requête.",
+    "Processing tier for providers that support it (e.g. Gemini, OpenAI). Auto uses the provider default; unsupported providers may ignore or reject other values.": "Niveau de traitement pour les fournisseurs compatibles (ex. Gemini, OpenAI). Auto utilise le paramètre par défaut du fournisseur ; les autres peuvent ignorer ou rejeter d'autres valeurs.",
     "Allow": "Autoriser",
     "Forbid": "Interdire",
     "Auxiliary": "Auxiliaire",
