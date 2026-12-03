@@ -6,12 +6,8 @@ import { promisify } from 'node:util';
 import zlib from 'node:zlib';
 
 /**
- * Merged chat backups: several backups of a chat in one file, where lines that are the same are only stored once.
- *
- * The file is compressed with gzip. Its first line is a JSON object that lists the backups, and the other lines are the
- * lines of the chats. The contents of a backup are the lines of its ranges, joined with line breaks.
- *
- * The files don't start with the prefix of other chat backups, as the original SillyTavern deletes old files by their prefix.
+ * Merged chat backups: gzipped JSONL storing an index on line 1 followed by deduplicated chat lines.
+ * Uses a distinct prefix (`merged-`) so upstream SillyTavern's prefix-based backup pruning won't touch them.
  */
 
 const gzip = promisify(zlib.gzip);
@@ -49,21 +45,18 @@ const MAX_PREVIEW_LENGTH = 400;
  */
 
 /**
- * Gets the path of the merged backups of a chat.
- * @param {string} directory Backups directory
- * @param {string} key Backup key of the chat
- * @param {string} prefix File name prefix of the backups
- * @returns {string}
+ * @param {string} directory
+ * @param {string} key
+ * @param {string} prefix
  */
 export function getMergedBackupsPath(directory, key, prefix) {
     return path.join(directory, `${MERGED_PREFIX}${prefix}${key}${MERGED_EXTENSION}`);
 }
 
 /**
- * Gets the backup key of a merged file.
- * @param {string} fileName File name
- * @param {string} prefix File name prefix of the backups
- * @returns {string|null} Backup key, or null if it isn't a merged file
+ * Extracts the backup key from a merged backup filename, or null if it isn't one.
+ * @param {string} fileName
+ * @param {string} prefix
  */
 export function parseMergedBackupsName(fileName, prefix) {
     const start = `${MERGED_PREFIX}${prefix}`;
@@ -72,19 +65,14 @@ export function parseMergedBackupsName(fileName, prefix) {
         : null;
 }
 
-/**
- * Gets a hash of backup contents.
- * @param {Buffer} data Contents
- * @returns {string}
- */
+/** @param {Buffer} data */
 function getHash(data) {
     return crypto.createHash('sha256').update(data).digest('hex');
 }
 
 /**
- * Parses the first line of a merged file.
- * @param {string} line First line
- * @returns {MergedBackup[]} Backups
+ * @param {string} line
+ * @returns {MergedBackup[]}
  */
 function parseIndex(line) {
     const index = JSON.parse(line);
@@ -103,16 +91,13 @@ function parseIndex(line) {
     return index.backups;
 }
 
-/**
- * Cached lists of the backups in merged files, valid for as long as the files are unchanged.
- * @type {Map<string, { size: number, mtimeMs: number, backups: MergedBackup[] }>}
- */
+/** @type {Map<string, { size: number, mtimeMs: number, backups: MergedBackup[] }>} */
 const indexCache = new Map();
 
 /**
- * Reads the list of the backups in a merged file. Only decompresses the start of the file.
- * @param {string} filePath Path to the merged file
- * @returns {Promise<{ backups: MergedBackup[], size: number }>} Backups and the size of the file
+ * Reads the header index of a merged file without decompressing the rest.
+ * @param {string} filePath
+ * @returns {Promise<{ backups: MergedBackup[], size: number }>}
  */
 export async function readMergedIndex(filePath) {
     let stats;
@@ -162,9 +147,8 @@ export async function readMergedIndex(filePath) {
 }
 
 /**
- * Reads a merged file.
- * @param {string} filePath Path to the merged file
- * @returns {Promise<{ backups: MergedBackup[], lines: string[] }>} Backups and chat lines
+ * @param {string} filePath
+ * @returns {Promise<{ backups: MergedBackup[], lines: string[] }>}
  */
 async function readMergedFile(filePath) {
     const text = (await gunzip(await fs.promises.readFile(filePath))).toString('utf8');
@@ -174,10 +158,10 @@ async function readMergedFile(filePath) {
 }
 
 /**
- * Gets the contents of a backup, and checks that they are what was merged.
- * @param {MergedBackup} backup Backup
- * @param {string[]} lines Chat lines of the merged file
- * @returns {Buffer} Contents
+ * Reconstructs and SHA-256 verifies a single backup's bytes from merged lines.
+ * @param {MergedBackup} backup
+ * @param {string[]} lines
+ * @returns {Buffer}
  */
 function getContents(backup, lines) {
     const result = [];
@@ -197,9 +181,8 @@ function getContents(backup, lines) {
 }
 
 /**
- * Gets information about the chat in a backup, like for chats that are not merged.
- * @param {string[]} lines Lines of the chat
- * @param {number} mtimeMs Modification time
+ * @param {string[]} lines
+ * @param {number} mtimeMs
  * @returns {{ chat_items: number, mes: string, last_mes: number|string }}
  */
 function getChatSummary(lines, mtimeMs) {
@@ -229,8 +212,7 @@ function getChatSummary(lines, mtimeMs) {
 }
 
 /**
- * Creates the contents of a merged file.
- * @param {BackupContents[]} contents Contents of the backups
+ * @param {BackupContents[]} contents
  * @returns {string}
  */
 function createMergedText(contents) {

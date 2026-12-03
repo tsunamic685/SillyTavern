@@ -1,23 +1,19 @@
 import { animation_duration } from '../script.js';
 
-/** Keeps a closing drawer displayed until its animation is finished */
 const CLOSING_CLASS = 'closingDrawer';
-/** Time after which a drawer is closed even if its animation didn't finish, such as in a background tab */
+/** Fallback timeout in case an animation stalls (e.g. background tab) */
 const FINISH_TIMEOUT = 200;
 
 /**
  * @typedef {object} DrawerAnimation
- * @property {Animation} animation - Animation that reveals the drawer. It plays backwards to close it.
- * @property {number} timeout - Timeout to finish the animation
+ * @property {Animation} animation
+ * @property {number} timeout
  */
 
 /** @type {Map<HTMLElement, DrawerAnimation>} */
 const drawerAnimations = new Map();
 
-/**
- * Removes the animation of a drawer, and hides the drawer if it's closing.
- * @param {HTMLElement} drawer Drawer
- */
+/** @param {HTMLElement} drawer */
 function finishDrawerAnimation(drawer) {
     const drawerAnimation = drawerAnimations.get(drawer);
     drawerAnimations.delete(drawer);
@@ -30,10 +26,9 @@ function finishDrawerAnimation(drawer) {
 }
 
 /**
- * Slides a drawer open or closed. The drawer is clipped, so that its content doesn't need a layout on every frame, and
- * the animation doesn't depend on the size of the drawer. A running animation continues in the other direction.
- * @param {HTMLElement} drawer Drawer
- * @param {boolean} isOpen Whether the drawer is being opened
+ * Slides a drawer open or closed using `clip-path` (avoiding per-frame reflow), reversing in-flight animations.
+ * @param {HTMLElement} drawer
+ * @param {boolean} isOpen
  */
 function animateDrawer(drawer, isOpen) {
     if (!animation_duration) {

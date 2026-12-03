@@ -1,8 +1,8 @@
 import Layer from 'express/lib/router/layer.js';
 
 /**
- * Passes errors of async request handlers to Express, like errors of other handlers. Express 4 ignores the promises that
- * handlers return, so an error in one of them would be an unhandled rejection, which shuts the server down.
+ * Forward rejected promises from async handlers to Express 4's error middleware
+ * instead of letting them become unhandled rejections.
  */
 Layer.prototype.handle_request = function handleRequest(request, response, next) {
     const handler = this.handle;
