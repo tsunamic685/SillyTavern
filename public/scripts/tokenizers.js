@@ -820,7 +820,7 @@ export function countTokensOpenAI(messages, full = false) {
         const model = getTokenizerModel();
         const isLocal = isLocalTokenizerAvailable();
 
-        if (model === 'claude' || isLocal) {
+        if (model === 'claude') {
             full = true;
         }
 
@@ -830,8 +830,12 @@ export function countTokensOpenAI(messages, full = false) {
         const localCount = isLocal && typeof cachedCount !== 'number' ? countLocalTokens(message) : null;
 
         if (typeof cachedCount === 'number') {
+            if (isLocal) {
+                full = true;
+            }
             token_count += cachedCount;
         } else if (typeof localCount === 'number') {
+            full = true;
             token_count += localCount;
             cacheObject[cacheKey] = localCount;
             isTokenCacheDirty = true;
@@ -879,7 +883,7 @@ export async function countTokensOpenAIAsync(messages, full = false) {
         const model = getTokenizerModel();
         const isLocal = isLocalTokenizerAvailable();
 
-        if (model === 'claude' || isLocal) {
+        if (model === 'claude') {
             full = true;
         }
 
@@ -889,8 +893,12 @@ export async function countTokensOpenAIAsync(messages, full = false) {
         const localCount = isLocal && typeof cachedCount !== 'number' ? await countLocalTokensAsync(message) : null;
 
         if (typeof cachedCount === 'number') {
+            if (isLocal) {
+                full = true;
+            }
             token_count += cachedCount;
         } else if (typeof localCount === 'number') {
+            full = true;
             token_count += localCount;
             cacheObject[cacheKey] = localCount;
             isTokenCacheDirty = true;

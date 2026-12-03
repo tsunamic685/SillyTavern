@@ -147,6 +147,8 @@ describe('local backend requests', () => {
         reply = { status: 200, body: { tokens: [1, 2] } };
         expect(await tokenizeWithLocalBackend('llamacpp', { url, headers: {} }, 'a', 'm')).toEqual([1, 2]);
         expect(received).toMatchObject({ url: '/tokenize', body: { model: 'm', content: 'a', add_special: false } });
+        expect(await tokenizeWithLocalBackend('llamacpp', { url: `${url}//`, headers: {} }, 'a', 'm')).toEqual([1, 2]);
+        expect(received.url).toBe('/tokenize');
 
         reply = { status: 200, body: { value: 2, ids: [3, 4] } };
         expect(await tokenizeWithLocalBackend('koboldcpp', { url, headers: {} }, 'a')).toEqual([3, 4]);

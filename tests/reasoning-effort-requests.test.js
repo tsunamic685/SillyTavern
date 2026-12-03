@@ -71,6 +71,12 @@ describe('reasoning effort of requests', () => {
         expect(await generate({ chat_completion_source: 'nanogpt', model: 'm', reasoning_effort: 'auto' })).not.toHaveProperty('reasoning');
     });
 
+    test('service_tier auto is omitted, and NanoGPT maps priority to fast', async () => {
+        expect(await generate({ chat_completion_source: 'nanogpt', model: 'm', service_tier: 'auto' })).not.toHaveProperty('service_tier');
+        expect((await generate({ chat_completion_source: 'nanogpt', model: 'm', service_tier: 'priority' })).service_tier).toBe('fast');
+        expect((await generate({ chat_completion_source: 'nanogpt', model: 'm', service_tier: 'flex' })).service_tier).toBe('flex');
+    });
+
     test('only grok-3-mini is limited to two levels', async () => {
         const xai = async (model, reasoning_effort) => (await generate({ chat_completion_source: 'xai', model, reasoning_effort })).reasoning_effort;
         expect(await xai('grok-4.7', 'medium')).toBe('medium');

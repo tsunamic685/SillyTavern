@@ -159,13 +159,21 @@ class BackupsBrowser {
 
         /** @type {import('../../src/endpoints/chats.js').ChatInfo[]} */
         const backupsList = [];
+        let offset = 0;
+        const onDeleteBackup = (fileName) => {
+            const index = backupsList.findIndex(item => item.file_name === fileName);
+            if (index !== -1) {
+                backupsList.splice(index, 1);
+                offset = Math.max(0, offset - 1);
+            }
+        };
         const loadPage = async () => {
             try {
                 // One more than shown, to know whether there are more
                 const response = await fetch('/api/backups/chat/get', {
                     method: 'POST',
                     headers: getRequestHeaders(),
-                    body: JSON.stringify({ limit: BACKUPS_PAGE_SIZE + 1, offset: backupsList.length }),
+                    body: JSON.stringify({ limit: BACKUPS_PAGE_SIZE + 1, offset }),
                     signal,
                 });
 
@@ -177,10 +185,12 @@ class BackupsBrowser {
                 /** @type {import('../../src/endpoints/chats.js').ChatInfo[]} */
                 const page = await response.json();
                 const hasMore = page.length > BACKUPS_PAGE_SIZE;
+                const pageItems = page.slice(0, BACKUPS_PAGE_SIZE);
+                offset += pageItems.length;
                 // Backups that were created in the meantime move the others to the next page
                 const names = new Set(backupsList.map(backup => backup.file_name));
-                backupsList.push(...page.slice(0, BACKUPS_PAGE_SIZE).filter(backup => !names.has(backup.file_name)));
-                this.renderBackupsListItems(backupsList, hasMore ? loadPage : null);
+                backupsList.push(...pageItems.filter(backup => !names.has(backup.file_name)));
+                this.renderBackupsListItems(backupsList, hasMore ? loadPage : null, onDeleteBackup);
             } catch (error) {
                 // Closing the list aborts loading
                 if (error?.name !== 'AbortError') {
@@ -196,13 +206,15 @@ class BackupsBrowser {
      * Renders the list of backups.
      * @param {import('../../src/endpoints/chats.js').ChatInfo[]} backupsList Backups to show
      * @param {(() => Promise<void>)|null} loadMore Loads more backups, or null if there are no more
+     * @param {(fileName: string) => void} [onDeleteBackup] Called after a backup is deleted
      */
-    renderBackupsListItems(backupsList, loadMore) {
+    renderBackupsListItems(backupsList, loadMore, onDeleteBackup = null) {
         this.#backupsListElement.innerHTML = '';
 
         for (const backup of [...backupsList].sort((a, b) => sortMoments(timestampToMoment(a.last_mes), timestampToMoment(b.last_mes)))) {
             const listItem = document.createElement('div');
             listItem.classList.add('chatBackupsListItem');
+            listItem.dataset.fileName = backup.file_name;
 
             const backupName = document.createElement('div');
             backupName.textContent = backup.file_name;
@@ -233,10 +245,31 @@ class BackupsBrowser {
             deleteButton.classList.add('right_menu_button', 'fa-solid', 'fa-trash');
             deleteButton.title = t`Delete backup`;
             deleteButton.addEventListener('click', async () => {
-                const isDeleted = await this.deleteBackup(backup.file_name);
-                if (isDeleted) {
-                    listItem.remove();
-                    backupsList.splice(backupsList.indexOf(backup), 1);
+                if (deleteButton.classList.contains('disabled')) {
+                    return;
+                }
+                deleteButton.classList.add('disabled');
+                try {
+                    const isDeleted = await this.deleteBackup(backup.file_name);
+                    if (isDeleted) {
+                        if (onDeleteBackup) {
+                            onDeleteBackup(backup.file_name);
+                        } else {
+                            const index = backupsList.indexOf(backup);
+                            if (index !== -1) {
+                                backupsList.splice(index, 1);
+                            }
+                        }
+                        // Remove matching DOM item even if the list was re-rendered while deleting
+                        listItem.remove();
+                        for (const item of this.#backupsListElement.querySelectorAll('.chatBackupsListItem')) {
+                            if (item instanceof HTMLElement && item.dataset.fileName === backup.file_name) {
+                                item.remove();
+                            }
+                        }
+                    }
+                } finally {
+                    deleteButton.classList.remove('disabled');
                 }
             });
 

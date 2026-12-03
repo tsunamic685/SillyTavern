@@ -21,7 +21,7 @@ Layer.prototype.handle_request = function handleRequest(request, response, next)
                     console.error('Error after the response was sent:', error);
                     return;
                 }
-                next(error ?? new Error('Request handler failed'));
+                next(error && error !== 'route' && error !== 'router' ? error : new Error('Request handler failed'));
             });
         }
     } catch (error) {
