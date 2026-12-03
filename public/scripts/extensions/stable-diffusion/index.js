@@ -632,8 +632,11 @@ async function waitForSettingOptions() {
 
 async function loadSettingOptions() {
     const load = fetchSettingOptions();
-    // Supersede any slow initial startup load so waiters observe the latest load
-    settingOptionsPromise = load.catch(error => console.error('Could not load image generation options', error));
+    // Supersede any slow initial startup load so waiters observe the latest load, but don't wait longer than for the first one
+    settingOptionsPromise = Promise.race([
+        load.catch(error => console.error('Could not load image generation options', error)),
+        delay(SETTING_OPTIONS_TIMEOUT),
+    ]);
     return await load;
 }
 

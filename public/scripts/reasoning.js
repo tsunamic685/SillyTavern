@@ -556,7 +556,7 @@ export class ReasoningHandler {
             await eventSource.emit(event_types.STREAM_REASONING_DONE, this.reasoning, this.getDuration(), messageId, this.state);
         }
 
-        this.updateDom(messageId, { skipUnchanged: true });
+        this.updateDom(messageId);
     }
 
     /**
