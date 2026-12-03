@@ -564,15 +564,44 @@ async function getManifests(names) {
     return obj;
 }
 
+/** @type {Set<string>} Extension asset URLs that already have a preload link in document.head */
+const preloadedExtensionUrls = new Set();
+
 /**
  * Starts downloading the scripts and styles of the extensions that can be activated. Extensions are activated one by one,
  * so without this, every extension would have to wait for its own downloads. Doesn't run or apply the files.
+ * @param {[string, ExtensionManifest][]} extensions Extensions in activation order
+ * @param {string[]} extensionNames Names of all discovered extensions
+ * @param {string} clientVersion Current client version
  * @returns {void}
  */
-function preloadExtensions() {
-    for (const [name, manifest] of Object.entries(manifests)) {
-        const isMissingModules = Array.isArray(manifest.requires) && !isSubsetOf(modules, manifest.requires);
-        if (activeExtensions.has(name) || extension_settings.disabledExtensions.includes(name) || isMissingModules) {
+function preloadExtensions(extensions, extensionNames, clientVersion) {
+    /**
+     * Adds a preload link to the document once per URL.
+     * @param {Partial<HTMLLinkElement> & { href: string }} properties Link properties
+     */
+    function addPreloadLink(properties) {
+        if (preloadedExtensionUrls.has(properties.href)) {
+            return;
+        }
+        preloadedExtensionUrls.add(properties.href);
+        document.head.appendChild(Object.assign(document.createElement('link'), properties));
+    }
+
+    for (const [name, manifest] of extensions) {
+        if (activeExtensions.has(name) || extension_settings.disabledExtensions.includes(name)) {
+            continue;
+        }
+        if (manifest.minimum_client_version !== undefined && !versionCompare(clientVersion, manifest.minimum_client_version)) {
+            continue;
+        }
+        if (Array.isArray(manifest.requires) && !isSubsetOf(modules, manifest.requires)) {
+            continue;
+        }
+        if (Array.isArray(manifest.dependencies) && (
+            !isSubsetOf(extensionNames, manifest.dependencies)
+            || manifest.dependencies.some(dep => extension_settings.disabledExtensions.includes(dep))
+        )) {
             continue;
         }
 
@@ -584,14 +613,6 @@ function preloadExtensions() {
             addPreloadLink({ rel: 'preload', as: 'style', href: `/scripts/extensions/${name}/${manifest.css}` });
         }
     }
-
-    /**
-     * Adds a preload link to the document.
-     * @param {Partial<HTMLLinkElement>} properties Link properties
-     */
-    function addPreloadLink(properties) {
-        document.head.appendChild(Object.assign(document.createElement('link'), properties));
-    }
 }
 
 /**
@@ -600,10 +621,10 @@ function preloadExtensions() {
  */
 async function activateExtensions() {
     extensionLoadErrors.clear();
-    preloadExtensions();
     const clientVersion = CLIENT_VERSION.split(':')[1];
     const extensions = Object.entries(manifests).sort((a, b) => sortManifestsByOrder(a[1], b[1]));
     const extensionNames = extensions.map(x => x[0]);
+    preloadExtensions(extensions, extensionNames, clientVersion);
     const promises = [];
 
     for (let entry of extensions) {

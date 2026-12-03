@@ -3004,7 +3004,10 @@ export async function createGenerationParameters(settings, model, type, messages
         generate_data.custom_auth = getCustomAuth(settings);
         addLocalBackendParams(generate_data, settings, { jsonSchema });
         if (generate_data.custom_backend) {
-            generate_data.stop = getCustomStoppingStrings(); // Local backends don't limit the number of stop strings.
+            const stop = getCustomStoppingStrings(); // Local backends don't limit the number of stop strings.
+            if (stop.length) {
+                generate_data.stop = stop;
+            }
         }
     }
 
@@ -4451,7 +4454,9 @@ function loadOpenAISettings(data, settings) {
     migrateChatCompletionSettings(settings);
 
     for (const key of Object.keys(default_settings)) {
-        oai_settings[key] = settings[key] ?? default_settings[key];
+        const defaultValue = default_settings[key];
+        // Only the fork's own object settings are copied, so that upstream settings keep upstream's behaviour
+        oai_settings[key] = settings[key] ?? (['custom_backends', 'local_samplers'].includes(key) ? structuredClone(defaultValue) : defaultValue);
         const settingToUpdate = Object.values(settingsToUpdate).find(([_, k]) => k === key);
         if (settingToUpdate) {
             const [selector] = settingToUpdate;
@@ -5186,9 +5191,13 @@ function onSettingsPresetChange() {
                     continue;
                 }
 
-                // Extensions don't need UI updates and shouldn't fallback to current settings
+                // Extensions and local samplers don't need UI updates here and shouldn't carry over from the previous preset
                 if (key === 'extensions') {
                     oai_settings.extensions = preset.extensions || {};
+                    continue;
+                }
+                if (key === 'local_samplers') {
+                    oai_settings.local_samplers = preset.local_samplers || {};
                     continue;
                 }
 

@@ -41,10 +41,15 @@ function animateDrawer(drawer, isOpen) {
         return;
     }
 
-    drawer.classList.toggle(CLOSING_CLASS, !isOpen);
-
     const duration = animation_duration * 2;
     let drawerAnimation = drawerAnimations.get(drawer);
+    if (drawerAnimation && drawerAnimation.animation.playState !== 'running') {
+        finishDrawerAnimation(drawer);
+        drawerAnimation = undefined;
+    }
+
+    drawer.classList.toggle(CLOSING_CLASS, !isOpen);
+
     if (drawerAnimation) {
         clearTimeout(drawerAnimation.timeout);
         drawerAnimation.animation.reverse();
@@ -56,7 +61,11 @@ function animateDrawer(drawer, isOpen) {
         if (!isOpen) {
             animation.reverse();
         }
-        animation.onfinish = () => finishDrawerAnimation(drawer);
+        animation.onfinish = () => {
+            if (drawerAnimations.get(drawer)?.animation === animation && animation.playState === 'finished') {
+                finishDrawerAnimation(drawer);
+            }
+        };
         drawerAnimation = { animation, timeout: 0 };
         drawerAnimations.set(drawer, drawerAnimation);
     }

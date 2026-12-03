@@ -5524,9 +5524,9 @@ body:not(.caption) .mes_img_caption {
 
 }
 
-body:has(.drawer-content.maximized) #top-settings-holder:has(.drawer-content.openDrawer:not(.fillLeft):not(.fillRight)),
-body:has(.drawer-content.open) #top-settings-holder:has(.drawer-content.openDrawer:not(.fillLeft):not(.fillRight)),
-body:has(#character_popup.open) #top-settings-holder:has(.drawer-content.openDrawer:not(.fillLeft):not(.fillRight)) {
+body:has(.drawer-content.maximized) #top-settings-holder:has(.drawer-content:is(.openDrawer, .closingDrawer):not(.fillLeft):not(.fillRight)),
+body:has(.drawer-content.open) #top-settings-holder:has(.drawer-content:is(.openDrawer, .closingDrawer):not(.fillLeft):not(.fillRight)),
+body:has(#character_popup.open) #top-settings-holder:has(.drawer-content:is(.openDrawer, .closingDrawer):not(.fillLeft):not(.fillRight)) {
     z-index: 4005;
 }
 

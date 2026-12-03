@@ -204,7 +204,8 @@ export function createLocalBackendParams(backend, { samplers, topK = 0, minP = 0
     }
 
     if (thinking !== THINKING_MODES.OFF && reasoningEffort && reasoningEffort !== 'auto') {
-        params.reasoning_effort = REASONING_EFFORTS[backend][reasoningEffort] ?? reasoningEffort;
+        const mapped = REASONING_EFFORTS[backend];
+        params.reasoning_effort = Object.hasOwn(mapped, reasoningEffort) ? mapped[reasoningEffort] : reasoningEffort;
     }
 
     return params;
