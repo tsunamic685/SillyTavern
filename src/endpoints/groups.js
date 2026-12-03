@@ -8,6 +8,7 @@ import { sync as writeFileAtomicSync, default as writeFileAtomic } from 'write-f
 
 import { color, tryParse } from '../util.js';
 import { getFileNameValidationFunction } from '../middleware/validateFileName.js';
+import { invalidateChatCache } from './chats.js';
 
 export const router = express.Router();
 
@@ -222,6 +223,7 @@ router.post('/delete', getFileNameValidationFunction('id'), async (request, resp
 
                 if (fs.existsSync(pathToFile)) {
                     fs.unlinkSync(pathToFile);
+                    invalidateChatCache(pathToFile);
                 }
             }
         }

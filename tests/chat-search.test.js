@@ -1,4 +1,4 @@
-import { beforeAll, afterAll, beforeEach, afterEach, describe, test, expect } from '@jest/globals';
+import { beforeAll, afterAll, beforeEach, afterEach, describe, test, expect, jest } from '@jest/globals';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -258,5 +258,58 @@ describe('Chat search', () => {
         }
         expect(found[1]).toBeGreaterThan(10);
         expect(found[2]).toBeGreaterThan(10);
+    });
+
+    test('repeated symbols do not cause catastrophic backtracking', () => {
+        const query = chats.createSentenceQuery(`${'= '.repeat(25)}x`);
+        expect(query).not.toBeNull();
+        const divider = `${'='.repeat(20_000)} y x`;
+        const start = performance.now();
+        expect(query.rankMessage(divider)).toBe(1);
+        expect(performance.now() - start).toBeLessThan(100);
+        expect(query.rankMessage(`${'='.repeat(50)} x`)).toBe(2);
+
+        const heartQuery = chats.createSentenceQuery('a \u2764 b');
+        expect(heartQuery.rankMessage('a \u2764\uFE0F\u2764 b')).toBe(2);
+        expect(heartQuery.rankMessage('a \u2764\uFE0F b')).toBe(1);
+    });
+
+    test('whitespace-only queries use cached summaries without streaming files', async () => {
+        writeChat('one', ['Hello world']);
+        writeChat('two', ['Another message']);
+        expect(await search('')).toEqual(['one', 'two']);
+
+        const streamSpy = jest.spyOn(fs, 'createReadStream');
+        try {
+            expect(await search('   ')).toEqual(['one', 'two']);
+            expect(streamSpy).not.toHaveBeenCalled();
+        } finally {
+            streamSpy.mockRestore();
+        }
+    });
+
+    test('saving a chat with the same size invalidates cached summary and search index', async () => {
+        const filePath = path.join(root, 'chats', 'Test', 'same-size.jsonl');
+        await chats.trySaveChat(
+            [{ chat_metadata: {}, user_name: 'User' }, { name: 'Char', mes: 'alpha beta' }],
+            filePath,
+            true,
+            'test',
+            'Test',
+            path.join(root, 'backups'),
+        );
+        expect(await search('alpha beta')).toEqual(['same-size']);
+
+        // Overwrite with identical byte length via trySaveChat within the same timestamp tick
+        await chats.trySaveChat(
+            [{ chat_metadata: {}, user_name: 'User' }, { name: 'Char', mes: 'gamma delt' }],
+            filePath,
+            true,
+            'test',
+            'Test',
+            path.join(root, 'backups'),
+        );
+        expect(await search('alpha beta')).toEqual([]);
+        expect(await search('gamma delt')).toEqual(['same-size']);
     });
 });

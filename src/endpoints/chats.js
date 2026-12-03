@@ -386,15 +386,152 @@ const QUERY_SEPARATOR_REGEX = /(?:\s|(?![#%&@])\p{P})+/u;
  * Matches what is between two words of a sentence in a message, such as markup and punctuation.
  * Marks belong to the character before them, as in the emoji variation of a symbol.
  */
-const SENTENCE_GAP = '(?:[^\\p{L}\\p{M}\\p{N}]\\p{M}*)+';
+const SENTENCE_GAP_STICKY = /(?:[^\p{L}\p{M}\p{N}]\p{M}*)+/uy;
+const WORD_CHAR_REGEX = /^[\p{L}\p{M}\p{N}]$/u;
+const MARK_REGEX = /^\p{M}$/u;
+const LETTER_OR_NUMBER_REGEX = /[\p{L}\p{N}]/u;
 
 /**
- * Escapes the special characters of a regular expression with the unicode flag.
+ * Checks whether an index falls in the middle of a UTF-16 surrogate pair.
  * @param {string} text Text
+ * @param {number} index Code-unit index
+ * @returns {boolean}
+ */
+function isSurrogateSplit(text, index) {
+    if (index <= 0 || index >= text.length) {
+        return false;
+    }
+    const prev = text.charCodeAt(index - 1);
+    const next = text.charCodeAt(index);
+    return prev >= 0xD800 && prev <= 0xDBFF && next >= 0xDC00 && next <= 0xDFFF;
+}
+
+/**
+ * Gets the Unicode character starting at an index.
+ * @param {string} text Text
+ * @param {number} index Code-unit index
  * @returns {string}
  */
-function escapeRegExp(text) {
-    return text.replace(/[\\^$.*+?()[\]{}|/]/g, '\\$&');
+function codePointCharAt(text, index) {
+    const codePoint = text.codePointAt(index);
+    return codePoint === undefined ? '' : String.fromCodePoint(codePoint);
+}
+
+/**
+ * Gets the Unicode character immediately preceding an index.
+ * @param {string} text Text
+ * @param {number} index Code-unit index
+ * @returns {string}
+ */
+function prevCodePointChar(text, index) {
+    if (index <= 0) {
+        return '';
+    }
+    const prev = text.charCodeAt(index - 1);
+    if (index >= 2 && prev >= 0xDC00 && prev <= 0xDFFF) {
+        const high = text.charCodeAt(index - 2);
+        if (high >= 0xD800 && high <= 0xDBFF) {
+            return text.slice(index - 2, index);
+        }
+    }
+    return text[index - 1];
+}
+
+/**
+ * Gets the index right after the Unicode character starting at `index`.
+ * @param {string} text Text
+ * @param {number} index Code-unit index
+ * @returns {number}
+ */
+function nextCodePointIndex(text, index) {
+    const codePoint = text.codePointAt(index);
+    return index + (codePoint !== undefined && codePoint > 0xFFFF ? 2 : 1);
+}
+
+/**
+ * Creates a linear-time matcher that checks whether a text contains `words` in order separated by
+ * non-word characters (equivalent to joining them with `SENTENCE_GAP`, without exponential regex backtracking
+ * when symbols or `#%&@` are repeated).
+ * @param {string[]} words Lowercase words
+ * @returns {(text: string) => boolean}
+ */
+function createSentenceMatcher(words) {
+    // The first word can't be the end of another word, but the last one can be the start of one, as it may not be typed out yet.
+    const needsWordStart = /^[\p{L}\p{M}\p{N}]/u.test(words[0]);
+    const wordMeta = words.map(word => ({
+        word,
+        firstLN: word.search(LETTER_OR_NUMBER_REGEX),
+    }));
+    const firstWord = wordMeta[0];
+
+    return (text) => {
+        for (let p0 = text.indexOf(firstWord.word); p0 !== -1;) {
+            if (isSurrogateSplit(text, p0) || isSurrogateSplit(text, p0 + firstWord.word.length)) {
+                p0 = text.indexOf(firstWord.word, p0 + 1);
+                continue;
+            }
+            if (needsWordStart && p0 > 0 && WORD_CHAR_REGEX.test(prevCodePointChar(text, p0))) {
+                p0 = text.indexOf(firstWord.word, p0 + 1);
+                continue;
+            }
+
+            let pos = p0 + firstWord.word.length;
+            let firstGapEnd = -1;
+            let matched = true;
+            for (let i = 1; i < wordMeta.length; i++) {
+                SENTENCE_GAP_STICKY.lastIndex = pos;
+                if (!SENTENCE_GAP_STICKY.exec(text)) {
+                    matched = false;
+                    break;
+                }
+                const gapEnd = SENTENCE_GAP_STICKY.lastIndex;
+                if (i === 1) {
+                    firstGapEnd = gapEnd;
+                }
+                const minStart = nextCodePointIndex(text, pos);
+                const { word, firstLN } = wordMeta[i];
+                const isLast = i === wordMeta.length - 1;
+
+                if (firstLN !== -1) {
+                    // Since [pos, gapEnd) has no letters/numbers and text[gapEnd] is the first one,
+                    // any word containing a letter/number can only match at gapEnd - firstLN.
+                    const p = gapEnd - firstLN;
+                    if (p < minStart || p > gapEnd || isSurrogateSplit(text, p) || !text.startsWith(word, p) || isSurrogateSplit(text, p + word.length)) {
+                        matched = false;
+                        break;
+                    }
+                    pos = p + word.length;
+                } else {
+                    // A symbol-only word stays inside the current gap run, so the earliest valid match
+                    // (not followed by a combining mark if another gap is needed) dominates all later ones.
+                    let found = -1;
+                    for (let p = text.indexOf(word, minStart); p !== -1 && p <= gapEnd; p = text.indexOf(word, p + 1)) {
+                        const end = p + word.length;
+                        if (isSurrogateSplit(text, p) || isSurrogateSplit(text, end)) {
+                            continue;
+                        }
+                        if (!isLast && (end >= gapEnd || MARK_REGEX.test(codePointCharAt(text, end)))) {
+                            continue;
+                        }
+                        found = end;
+                        break;
+                    }
+                    if (found === -1) {
+                        matched = false;
+                        break;
+                    }
+                    pos = found;
+                }
+            }
+            if (matched) {
+                return true;
+            }
+            // If words[0] has no letters/numbers and entered a gap run, no later match in that same gap run can succeed
+            const nextFrom = firstWord.firstLN === -1 && firstGapEnd > p0 ? firstGapEnd : p0 + 1;
+            p0 = text.indexOf(firstWord.word, nextFrom);
+        }
+        return false;
+    };
 }
 
 /**
@@ -410,14 +547,11 @@ export function createSentenceQuery(query) {
         return null;
     }
 
-    // Words in this order, regardless of the markup and punctuation between them. The first word can't be the end of
-    // another word, but the last one can be the start of one, as it may not be typed out yet.
-    const start = /^[\p{L}\p{M}\p{N}]/u.test(words[0]) ? '(?<![\\p{L}\\p{M}\\p{N}])' : '';
-    const sentence = new RegExp(start + words.map(escapeRegExp).join(SENTENCE_GAP), 'u');
+    const matchesSentence = createSentenceMatcher(words);
     const fragments = [...new Set(words)];
     return {
         fragments,
-        rankMessage: text => !fragments.every(word => text.includes(word)) ? 0 : sentence.test(text) ? 2 : 1,
+        rankMessage: text => !fragments.every(word => text.includes(word)) ? 0 : matchesSentence(text) ? 2 : 1,
         maxRank: 2,
     };
 }
@@ -442,9 +576,10 @@ function getLongestFragment({ fragments }) {
 }
 
 /**
- * Cached summary of a chat file, valid for as long as the file's size and modification times are unchanged.
+ * Cached summary of a chat file, valid for as long as the file's size, inode and modification times are unchanged.
  * @typedef {object} ChatInfoCacheEntry
  * @property {number} size - File size in bytes
+ * @property {number} ino - File inode
  * @property {number} mtimeMs - Modification time
  * @property {number} ctimeMs - Status change time
  * @property {number} chat_items - Number of chat items
@@ -469,7 +604,7 @@ function getCachedChatInfo(pathToFile, stats) {
     if (!entry) {
         return null;
     }
-    if (entry.size !== stats.size || entry.mtimeMs !== stats.mtimeMs || entry.ctimeMs !== stats.ctimeMs) {
+    if (entry.size !== stats.size || entry.ino !== stats.ino || entry.mtimeMs !== stats.mtimeMs || entry.ctimeMs !== stats.ctimeMs) {
         chatInfoCache.delete(pathToFile);
         return null;
     }
@@ -640,6 +775,7 @@ function createChatSummary(pathToFile, stats, lineCount, lastLine) {
     /** @type {ChatInfoCacheEntry} */
     const summary = {
         size: stats.size,
+        ino: stats.ino,
         mtimeMs: stats.mtimeMs,
         ctimeMs: stats.ctimeMs,
         chat_items: 0,
@@ -821,7 +957,7 @@ function searchChatContents(contents, query, isPartial = false) {
             const text = String(jsonData.mes || '').toLowerCase();
             if (rankMessage) {
                 rank = Math.max(rank, rankMessage(text));
-                if (rank === maxRank) {
+                if (rank >= maxRank) {
                     return rank;
                 }
                 continue;
@@ -845,6 +981,7 @@ function searchChatContents(contents, query, isPartial = false) {
  * The lowercase message texts of a chat file, used to search it without reading the file.
  * @typedef {object} ChatSearchIndexEntry
  * @property {number} size - File size in bytes
+ * @property {number} ino - File inode
  * @property {number} mtimeMs - Modification time
  * @property {number} ctimeMs - Status change time
  * @property {Buffer} text - Lowercase message texts as UTF-8, separated by null characters
@@ -878,8 +1015,8 @@ const CHAT_SEARCH_INDEX_MIN_AGE_TO_EVICT = 60_000;
 /** @type {Map<string, ChatSearchIndexEntry>} In least recently used order */
 const chatSearchIndex = new Map();
 let chatSearchIndexSize = 0;
-/** Whether an entry didn't fit since the last entry was removed, so indexing more files would be wasted */
-let isChatSearchIndexFull = false;
+/** Smallest entry size within capacity that didn't fit since the last entry was removed */
+let minFailedIndexEntrySize = Infinity;
 
 /**
  * Gets the memory used by an index entry.
@@ -899,8 +1036,17 @@ function deleteSearchIndexEntry(pathToFile) {
     if (entry) {
         chatSearchIndex.delete(pathToFile);
         chatSearchIndexSize -= getSearchIndexEntrySize(entry);
-        isChatSearchIndexFull = false;
+        minFailedIndexEntrySize = Infinity;
     }
+}
+
+/**
+ * Removes a chat file from the summary cache and search index.
+ * @param {string} pathToFile Path to the chat file
+ */
+export function invalidateChatCache(pathToFile) {
+    chatInfoCache.delete(pathToFile);
+    deleteSearchIndexEntry(pathToFile);
 }
 
 /**
@@ -914,7 +1060,7 @@ function getSearchIndexEntry(pathToFile, stats) {
     if (!entry) {
         return null;
     }
-    if (entry.size !== stats.size || entry.mtimeMs !== stats.mtimeMs || entry.ctimeMs !== stats.ctimeMs) {
+    if (entry.size !== stats.size || entry.ino !== stats.ino || entry.mtimeMs !== stats.mtimeMs || entry.ctimeMs !== stats.ctimeMs) {
         deleteSearchIndexEntry(pathToFile);
         return null;
     }
@@ -972,19 +1118,34 @@ function makeSearchIndexRoom(size, protectedFiles) {
 /**
  * Checks whether it's worth indexing another file.
  * @param {Set<string>} protectedFiles Files whose entries must be kept
+ * @param {number} [fileSize=0] Size of the file in bytes
  * @returns {boolean}
  */
-function hasSearchIndexRoom(protectedFiles) {
-    if (getSearchIndexCapacity() <= 0) {
+function hasSearchIndexRoom(protectedFiles, fileSize = 0) {
+    const capacity = getSearchIndexCapacity();
+    if (capacity <= 0) {
         return false;
     }
-    if (!isChatSearchIndexFull && chatSearchIndexSize < getSearchIndexCapacity()) {
+    const free = capacity - chatSearchIndexSize;
+    if (minFailedIndexEntrySize === Infinity && free > CHAT_SEARCH_INDEX_ENTRY_OVERHEAD) {
+        return true;
+    }
+    const estimated = fileSize > 0 ? fileSize + CHAT_SEARCH_INDEX_ENTRY_OVERHEAD : CHAT_SEARCH_INDEX_ENTRY_OVERHEAD;
+    const needed = minFailedIndexEntrySize < Infinity ? Math.min(minFailedIndexEntrySize, estimated) : estimated;
+    if (needed > capacity) {
+        return false;
+    }
+    let available = free;
+    if (available >= needed) {
         return true;
     }
     const now = Date.now();
     for (const [pathToFile, entry] of chatSearchIndex) {
         if (isSearchIndexEntryEvictable(pathToFile, entry, protectedFiles, now)) {
-            return true;
+            available += getSearchIndexEntrySize(entry);
+            if (available >= needed) {
+                return true;
+            }
         }
     }
     return false;
@@ -1046,13 +1207,14 @@ function indexChatFile(pathToFile, stats, contents, protectedFiles) {
     encodedText.copy(text);
 
     /** @type {ChatSearchIndexEntry} */
-    const entry = { size: stats.size, mtimeMs: stats.mtimeMs, ctimeMs: stats.ctimeMs, text, isExact, lastUsed: Date.now() };
+    const entry = { size: stats.size, ino: stats.ino, mtimeMs: stats.mtimeMs, ctimeMs: stats.ctimeMs, text, isExact, lastUsed: Date.now() };
+    const entrySize = getSearchIndexEntrySize(entry);
     deleteSearchIndexEntry(pathToFile);
-    if (makeSearchIndexRoom(getSearchIndexEntrySize(entry), protectedFiles)) {
+    if (makeSearchIndexRoom(entrySize, protectedFiles)) {
         chatSearchIndex.set(pathToFile, entry);
-        chatSearchIndexSize += getSearchIndexEntrySize(entry);
-    } else {
-        isChatSearchIndexFull = true;
+        chatSearchIndexSize += entrySize;
+    } else if (entrySize <= getSearchIndexCapacity()) {
+        minFailedIndexEntrySize = Math.min(minFailedIndexEntrySize, entrySize);
     }
     return entry;
 }
@@ -1142,6 +1304,7 @@ export async function getChatInfo(pathToFile, additionalData = {}, withMetadata 
 
     const chatData = {
         match: false,
+        ...(textQuery ? { match_rank: 0 } : {}),
         file_id: parsedPath.name,
         file_name: parsedPath.base,
         file_size: formatBytes(stats.size),
@@ -1284,12 +1447,12 @@ export async function getChatInfo(pathToFile, additionalData = {}, withMetadata 
             }
         }
         // Indexing a file needs all of it
-        const shouldIndex = canUseIndex && !indexEntry && hasSearchIndexRoom(searchedFiles);
+        const shouldIndex = canUseIndex && !indexEntry && hasSearchIndexRoom(searchedFiles, stats.size);
 
         try {
             if (!contents) {
                 // Chats often match early, so the start of a large file is searched before the rest is read
-                const checkHead = shouldIndex ? undefined : (/** @type {Buffer} */ head) => searchChatContents(head, textQuery, true) === maxRank;
+                const checkHead = shouldIndex ? undefined : (/** @type {Buffer} */ head) => searchChatContents(head, textQuery, true) >= maxRank;
                 contents = await readChatFile(pathToFile, stats.size, signal, checkHead);
                 if (!contents) {
                     return applySummary(cached, maxRank);
@@ -1400,7 +1563,7 @@ export async function getChatInfo(pathToFile, additionalData = {}, withMetadata 
             lastLine = line;
 
             // Everything else is already known from the summary
-            if (cached && (!needsMatch || matchRank === maxRank)) {
+            if (cached && (!needsMatch || matchRank >= maxRank)) {
                 finish(res, applySummary(cached, matchRank));
             }
         });
@@ -1466,6 +1629,7 @@ export async function trySaveChat(chatData, filePath, skipIntegrityCheck = false
     }
 
     tryWriteFileSync(filePath, jsonlData);
+    invalidateChatCache(filePath);
     getBackupFunction(handle, cardName)(backupDirectory, cardName, jsonlData);
 }
 
@@ -1570,6 +1734,8 @@ router.post('/rename', validateAvatarUrlMiddleware, async function (request, res
 
         fs.copyFileSync(pathToOriginalFile, pathToRenamedFile);
         fs.unlinkSync(pathToOriginalFile);
+        invalidateChatCache(pathToOriginalFile);
+        invalidateChatCache(pathToRenamedFile);
         console.info('Successfully renamed chat file.');
         return response.send({ ok: true, sanitizedFileName });
     } catch (error) {
@@ -1592,6 +1758,7 @@ router.post('/delete', validateAvatarUrlMiddleware, function (request, response)
         }
         //Return success if the file was deleted.
         if (tryDeleteFile(chatFilePath)) {
+            invalidateChatCache(chatFilePath);
             return response.send({ ok: true });
         } else {
             console.error('The chat file was not deleted.');
@@ -1849,6 +2016,7 @@ router.post('/group/delete', (request, response) => {
 
         //Return success if the file was deleted.
         if (tryDeleteFile(chatFilePath)) {
+            invalidateChatCache(chatFilePath);
             return response.send({ ok: true });
         } else {
             console.error('The group chat file was not deleted.');
@@ -1947,9 +2115,10 @@ router.post('/search', validateAvatarUrlMiddleware, async function (request, res
 
         // Several words are searched as a sentence. If no chat has it, their order doesn't matter, but they have to be in
         // the same message, as almost every long chat contains common words somewhere.
+        const trimmedQuery = query ? String(query).trim() : '';
         /** @type {ChatTextQuery|null} */
-        const matcher = query
-            ? createSentenceQuery(String(query)) ?? { fragments: String(query).trim().toLowerCase().split(/\s+/).filter(x => x), maxRank: 1 }
+        const matcher = trimmedQuery
+            ? createSentenceQuery(trimmedQuery) ?? { fragments: trimmedQuery.toLowerCase().split(/\s+/).filter(x => x), maxRank: 1 }
             : null;
         const maxRank = matcher ? matcher.maxRank : 1;
 
@@ -2045,7 +2214,7 @@ router.post('/search', validateAvatarUrlMiddleware, async function (request, res
                     continue;
                 }
 
-                showsOnlyBest ||= messageRank === maxRank;
+                showsOnlyBest ||= messageRank >= maxRank;
                 /** @type {SearchChatResult} */
                 const result = {
                     file_name: chatInfo.file_id,
@@ -2054,7 +2223,7 @@ router.post('/search', validateAvatarUrlMiddleware, async function (request, res
                     last_mes: chatInfo.last_mes,
                     preview_message: getPreviewMessage(chatInfo.mes),
                 };
-                if (rank === maxRank && (!hasLimit || bestResults.length < limit)) {
+                if (rank >= maxRank && (!hasLimit || bestResults.length < limit)) {
                     bestResults.push(result);
                 }
                 if (!showsOnlyBest && (!hasLimit || otherResults.length < limit)) {
