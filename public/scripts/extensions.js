@@ -564,18 +564,29 @@ async function getManifests(names) {
     return obj;
 }
 
+/** @type {Set<string>} Extension asset URLs that already have a preload link in document.head */
+const preloadedExtensionUrls = new Set();
+
 /**
- * Starts downloading the scripts and styles of the extensions that can be activated. Extensions are activated one by one,
+ * Starts downloading the scripts and styles of the extensions that will be activated. Extensions are activated one by one,
  * so without this, every extension would have to wait for its own downloads. Doesn't run or apply the files.
+ * @param {[string, ExtensionManifest][]} extensions Eligible extensions in activation order
  * @returns {void}
  */
-function preloadExtensions() {
-    for (const [name, manifest] of Object.entries(manifests)) {
-        const isMissingModules = Array.isArray(manifest.requires) && !isSubsetOf(modules, manifest.requires);
-        if (activeExtensions.has(name) || extension_settings.disabledExtensions.includes(name) || isMissingModules) {
-            continue;
+function preloadExtensions(extensions) {
+    /**
+     * Adds a preload link to the document once per URL.
+     * @param {Partial<HTMLLinkElement> & { href: string }} properties Link properties
+     */
+    function addPreloadLink(properties) {
+        if (preloadedExtensionUrls.has(properties.href)) {
+            return;
         }
+        preloadedExtensionUrls.add(properties.href);
+        document.head.appendChild(Object.assign(document.createElement('link'), properties));
+    }
 
+    for (const [name, manifest] of extensions) {
         if (manifest.js) {
             addPreloadLink({ rel: 'modulepreload', href: `/scripts/extensions/${name}/${manifest.js}` });
         }
@@ -583,14 +594,6 @@ function preloadExtensions() {
         if (manifest.css) {
             addPreloadLink({ rel: 'preload', as: 'style', href: `/scripts/extensions/${name}/${manifest.css}` });
         }
-    }
-
-    /**
-     * Adds a preload link to the document.
-     * @param {Partial<HTMLLinkElement>} properties Link properties
-     */
-    function addPreloadLink(properties) {
-        document.head.appendChild(Object.assign(document.createElement('link'), properties));
     }
 }
 
@@ -600,15 +603,14 @@ function preloadExtensions() {
  */
 async function activateExtensions() {
     extensionLoadErrors.clear();
-    preloadExtensions();
     const clientVersion = CLIENT_VERSION.split(':')[1];
     const extensions = Object.entries(manifests).sort((a, b) => sortManifestsByOrder(a[1], b[1]));
     const extensionNames = extensions.map(x => x[0]);
+    /** @type {[string, ExtensionManifest][]} */
+    const eligibleExtensions = [];
     const promises = [];
 
-    for (let entry of extensions) {
-        const name = entry[0];
-        const manifest = entry[1];
+    for (const [name, manifest] of extensions) {
         const extrasRequirements = manifest.requires;
         const extensionDependencies = manifest.dependencies;
         const minClientVersion = manifest.minimum_client_version;
@@ -660,24 +662,7 @@ async function activateExtensions() {
         const isDisabled = extension_settings.disabledExtensions.includes(name);
 
         if (meetsModuleRequirements && meetsExtensionDeps && meetsClientMinimumVersion && !isDisabled) {
-            try {
-                console.debug('Activating extension', name);
-                const promise = addExtensionLocale(name, manifest).finally(() =>
-                    Promise.all([addExtensionScript(name, manifest), addExtensionStyle(name, manifest)]),
-                );
-                await promise
-                    .then(() => {
-                        activeExtensions.add(name);
-                        return callExtensionHook(name, 'activate');
-                    })
-                    .catch(err => {
-                        console.log('Could not activate extension', name, err);
-                        extensionLoadErrors.add(t`Extension "${displayName}" failed to load: ${err}`);
-                    });
-                promises.push(promise);
-            } catch (error) {
-                console.error('Could not activate extension', name, error);
-            }
+            eligibleExtensions.push([name, manifest]);
         } else if (!meetsModuleRequirements && !isDisabled) {
             console.warn(t`Extension "${name}" did not load. Missing required Extras module(s): "${missingModules.join(', ')}"`);
             extensionLoadErrors.add(t`Extension "${displayName}" did not load. Missing required Extras module(s): "${missingModules.join(', ')}"`);
@@ -692,6 +677,30 @@ async function activateExtensions() {
         } else if (!meetsClientMinimumVersion && !isDisabled) {
             console.warn(t`Extension "${name}" did not load. Requires ST client version ${minClientVersion}, but current version is ${clientVersion}.`);
             extensionLoadErrors.add(t`Extension "${displayName}" did not load. Requires ST client version ${minClientVersion}, but current version is ${clientVersion}.`);
+        }
+    }
+
+    preloadExtensions(eligibleExtensions);
+
+    for (const [name, manifest] of eligibleExtensions) {
+        const displayName = manifest.display_name || name;
+        try {
+            console.debug('Activating extension', name);
+            const promise = addExtensionLocale(name, manifest).finally(() =>
+                Promise.all([addExtensionScript(name, manifest), addExtensionStyle(name, manifest)]),
+            );
+            await promise
+                .then(() => {
+                    activeExtensions.add(name);
+                    return callExtensionHook(name, 'activate');
+                })
+                .catch(err => {
+                    console.log('Could not activate extension', name, err);
+                    extensionLoadErrors.add(t`Extension "${displayName}" failed to load: ${err}`);
+                });
+            promises.push(promise);
+        } catch (error) {
+            console.error('Could not activate extension', name, error);
         }
     }
 

@@ -71,8 +71,11 @@ const MODULE_NAME = 'sd';
 const SETTING_OPTIONS_TIMEOUT = 5000;
 /** @type {Promise<void>?} The first load of the setting options */
 let settingOptionsPromise = null;
-/** Whether the first load of the setting options finished or took too long */
-let settingOptionsLoaded = false;
+let samplersLoadId = 0;
+let modelsLoadId = 0;
+let schedulersLoadId = 0;
+let vaesLoadId = 0;
+let comfyWorkflowsLoadId = 0;
 // This is a 1x1 transparent PNG
 const PNG_PIXEL = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=';
 
@@ -622,17 +625,16 @@ async function waitForSettingOptions() {
     settingOptionsPromise ??= Promise.race([
         fetchSettingOptions().catch(error => console.error('Could not load image generation options', error)),
         delay(SETTING_OPTIONS_TIMEOUT),
-    ]).then(() => {
-        settingOptionsLoaded = true;
-    });
+    ]);
 
     await settingOptionsPromise;
 }
 
 async function loadSettingOptions() {
-    // Loading the options twice at the same time would duplicate them
-    await waitForSettingOptions();
-    return await fetchSettingOptions();
+    const load = fetchSettingOptions();
+    // Supersede any slow initial startup load so waiters observe the latest load
+    settingOptionsPromise = load.catch(error => console.error('Could not load image generation options', error));
+    return await load;
 }
 
 async function fetchSettingOptions() {
@@ -1163,10 +1165,6 @@ function onSwapDimensionsClick() {
 }
 
 async function onSourceChange() {
-    if (!settingOptionsLoaded) {
-        await waitForSettingOptions();
-    }
-
     extension_settings.sd.source = $('#sd_source').find(':selected').val();
     extension_settings.sd.model = null;
     extension_settings.sd.sampler = null;
@@ -1705,7 +1703,7 @@ async function updateExtrasRemoteModel() {
 }
 
 async function loadSamplers() {
-    $('#sd_sampler').empty();
+    const loadId = ++samplersLoadId;
     let samplers = [];
 
     switch (extension_settings.sd.source) {
@@ -1783,6 +1781,11 @@ async function loadSamplers() {
             break;
     }
 
+    if (loadId !== samplersLoadId) {
+        return;
+    }
+
+    $('#sd_sampler').empty();
     for (const sampler of samplers) {
         const option = document.createElement('option');
         option.innerText = sampler;
@@ -1958,7 +1961,7 @@ async function loadComfySamplers() {
 }
 
 async function loadModels() {
-    $('#sd_model').empty();
+    const loadId = ++modelsLoadId;
     let models = [];
 
     switch (extension_settings.sd.source) {
@@ -2036,12 +2039,17 @@ async function loadModels() {
             break;
     }
 
+    if (loadId !== modelsLoadId) {
+        return;
+    }
+
     if (extension_settings.sd.source === sources.electronhub) {
         ensureElectronHubQualitySelect(models);
     }
 
     switchModelSpecificControls(extension_settings.sd.model);
 
+    $('#sd_model').empty();
     for (const model of models) {
         const option = document.createElement('option');
         option.innerText = model.text;
@@ -2602,7 +2610,7 @@ async function loadComfyModels() {
 }
 
 async function loadSchedulers() {
-    $('#sd_scheduler').empty();
+    const loadId = ++schedulersLoadId;
     let schedulers = [];
 
     switch (extension_settings.sd.source) {
@@ -2680,6 +2688,11 @@ async function loadSchedulers() {
             break;
     }
 
+    if (loadId !== schedulersLoadId) {
+        return;
+    }
+
+    $('#sd_scheduler').empty();
     for (const scheduler of schedulers) {
         const option = document.createElement('option');
         option.innerText = scheduler;
@@ -2725,7 +2738,7 @@ async function loadSdcppSchedulers() {
 }
 
 async function loadVaes() {
-    $('#sd_vae').empty();
+    const loadId = ++vaesLoadId;
     let vaes = [];
 
     switch (extension_settings.sd.source) {
@@ -2803,6 +2816,11 @@ async function loadVaes() {
             break;
     }
 
+    if (loadId !== vaesLoadId) {
+        return;
+    }
+
+    $('#sd_vae').empty();
     for (const vae of vaes) {
         const option = document.createElement('option');
         option.innerText = vae;
@@ -2867,8 +2885,8 @@ async function loadComfyVaes() {
 }
 
 async function loadComfyWorkflows() {
+    const loadId = ++comfyWorkflowsLoadId;
     try {
-        $('#sd_comfy_workflow').empty();
         const result = await fetch('/api/sd/comfy/workflows', {
             method: 'POST',
             headers: getRequestHeaders(),
@@ -2876,10 +2894,17 @@ async function loadComfyWorkflows() {
                 url: extension_settings.sd.comfy_url,
             }),
         });
+        if (loadId !== comfyWorkflowsLoadId) {
+            return;
+        }
+        $('#sd_comfy_workflow').empty();
         if (!result.ok) {
             throw new Error('ComfyUI returned an error.');
         }
         const workflows = await result.json();
+        if (loadId !== comfyWorkflowsLoadId) {
+            return;
+        }
         for (const workflow of workflows) {
             const option = document.createElement('option');
             option.innerText = workflow;
