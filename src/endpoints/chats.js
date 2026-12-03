@@ -372,7 +372,8 @@ async function checkChatIntegrity(filePath, integritySlug) {
  * @property {(text: string) => number} [rankMessage] - If set, ranks the lowercase text of each message (not counting the
  * header line) from 0 (no match) to `maxRank`. The rank of a chat is the highest of its messages, and it matches if that is
  * above 0. Only texts that contain every fragment may be ranked above 0.
- * @property {number} [maxRank] - The highest rank that `rankMessage` gives. Required with it.
+ * @property {number} maxRank - The highest rank: what `rankMessage` gives at most, or 1 without it. A chat is only searched
+ * until a message has it.
  */
 
 /**
@@ -422,12 +423,13 @@ export function createSentenceQuery(query) {
 }
 
 /**
- * Gets the highest rank of a text query. Once a message has it, the rest of the chat doesn't need to be searched.
+ * Ranks a text by a query like the text of a single message.
  * @param {ChatTextQuery} query Text query
- * @returns {number}
+ * @param {string} text Lowercase text
+ * @returns {number} Rank, 0 if it doesn't match
  */
-function getMaxRank(query) {
-    return query.rankMessage ? query.maxRank : 1;
+function rankText(query, text) {
+    return query.rankMessage ? query.rankMessage(text) : Number(query.fragments.every(fragment => text.includes(fragment)));
 }
 
 /**
@@ -780,8 +782,7 @@ function valueMayContain(contents, valueStart, valueEnd, fragments, isRawQuery) 
  * @returns {number|null} Rank of the chat (0 if it doesn't match), or null if that can't be determined this way
  */
 function searchChatContents(contents, query, isPartial = false) {
-    const { rankMessage } = query;
-    const maxRank = getMaxRank(query);
+    const { rankMessage, maxRank } = query;
     const fragments = rankMessage ? [getLongestFragment(query)] : query.fragments;
     let rank = 0;
     let remainingFragments = fragments;
@@ -1067,7 +1068,9 @@ function searchIndexEntry(entry, query, fragments) {
     if (!fragments.every(fragment => entry.text.includes(fragment))) {
         return 0;
     }
-    const rank = query.rankMessage ? rankIndexMessages(entry.text, query) : 1;
+    // Messages that rank above 0 contain every fragment, so they are found by the longest one, which is usually the rarest
+    const longestFragment = fragments.reduce((a, b) => b.length > a.length ? b : a);
+    const rank = query.rankMessage ? rankIndexMessages(entry.text, query, longestFragment) : 1;
     // An entry that isn't exact may have more texts than the messages, so it can only rule a match out
     return rank === 0 || entry.isExact ? rank : null;
 }
@@ -1076,10 +1079,10 @@ function searchIndexEntry(entry, query, fragments) {
  * Ranks the messages in an index entry by a query.
  * @param {Buffer} text Message texts
  * @param {ChatTextQuery} query Text query with a function to rank messages
+ * @param {Buffer} fragment A fragment of the query as UTF-8, to find the messages that may match
  * @returns {number} The highest rank of a message
  */
-function rankIndexMessages(text, query) {
-    const fragment = Buffer.from(getLongestFragment(query), 'utf8');
+function rankIndexMessages(text, query, fragment) {
     let rank = 0;
     for (let at = text.indexOf(fragment); at !== -1 && rank < query.maxRank;) {
         const start = text.lastIndexOf(0, at) + 1;
@@ -1113,8 +1116,11 @@ export async function getChatInfo(pathToFile, additionalData = {}, withMetadata 
     const matchFunction = typeof matcher === 'function' ? matcher : null;
     const textQuery = !matchFunction && Array.isArray(matcher?.fragments) ? matcher : null;
     const hasMatcher = !!(matchFunction || textQuery);
+    if (textQuery && !(textQuery.maxRank >= 1)) {
+        throw new TypeError('A text query needs a maximum rank');
+    }
     // Messages are searched until a message has this rank
-    const maxRank = textQuery ? getMaxRank(textQuery) : 1;
+    const maxRank = textQuery ? textQuery.maxRank : 1;
 
     // A chat that is deleted while a scan is running is not an error: treat it like a corrupted chat and move on.
     const chatVanished = () => {
@@ -1914,9 +1920,9 @@ router.post('/search', validateAvatarUrlMiddleware, async function (request, res
         // the same message, as almost every long chat contains common words somewhere.
         /** @type {ChatTextQuery|null} */
         const matcher = query
-            ? createSentenceQuery(String(query)) ?? { fragments: String(query).trim().toLowerCase().split(/\s+/).filter(x => x) }
+            ? createSentenceQuery(String(query)) ?? { fragments: String(query).trim().toLowerCase().split(/\s+/).filter(x => x), maxRank: 1 }
             : null;
-        const maxRank = matcher ? getMaxRank(matcher) : 1;
+        const maxRank = matcher ? matcher.maxRank : 1;
 
         /**
          * Ranks the name of a chat like a message.
@@ -1924,13 +1930,8 @@ router.post('/search', validateAvatarUrlMiddleware, async function (request, res
          * @returns {number} Rank, 0 if it doesn't match
          */
         const rankName = (name) => {
-            if (!matcher) {
-                return maxRank;
-            }
-            const text = name.toLowerCase();
-            return matcher.rankMessage ? matcher.rankMessage(text) : Number(matcher.fragments.every(fragment => text.includes(fragment)));
+            return matcher ? rankText(matcher, name.toLowerCase()) : maxRank;
         };
-
 
         // When a limit is requested, scan the most recently modified files first and stop early
         // once enough results are found, so that large chat histories don't need to be read in full.
