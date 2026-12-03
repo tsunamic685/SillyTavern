@@ -1,4 +1,4 @@
-import { beforeAll, afterAll, beforeEach, afterEach, describe, test, expect } from '@jest/globals';
+import { beforeAll, afterAll, beforeEach, afterEach, describe, test, expect, jest } from '@jest/globals';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -160,5 +160,26 @@ describe('/groups/all', () => {
         expect(group.date_last_chat).toBe(6000 * 1000);
         expect(groups.find(x => x.id === 'empty')).toMatchObject({ chat_size: 0, date_last_chat: 0 });
         expect(groups).toHaveLength(2);
+    });
+
+    test('keeps a group if one of its chats vanishes before stat', async () => {
+        const vanishedPath = path.join(directories.groupChats, 'g1.jsonl');
+        const origStatSync = fs.statSync;
+        const statSpy = jest.spyOn(fs, 'statSync').mockImplementation((target, ...args) => {
+            if (target === vanishedPath) {
+                const error = new Error('ENOENT');
+                /** @type {any} */ (error).code = 'ENOENT';
+                throw error;
+            }
+            return origStatSync(target, ...args);
+        });
+        try {
+            const groups = await post('/groups/all');
+            const group = groups.find(x => x.id === 'group');
+            expect(group).toBeDefined();
+            expect(group.chat_size).toBe(origStatSync(path.join(directories.groupChats, 'g2.jsonl')).size);
+        } finally {
+            statSpy.mockRestore();
+        }
     });
 });
