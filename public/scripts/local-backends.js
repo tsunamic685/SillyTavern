@@ -141,10 +141,8 @@ export async function refreshLocalCapabilities() {
 }
 
 /**
- * Creates request options for tokenizing a text. Throws an error if no key was chosen for the connection.
- * @param {string} text Text to tokenize
- * @param {object} settings Chat Completion settings
- * @returns {object} Request options
+ * @param {string} text
+ * @param {object} settings
  */
 function getTokenizerRequest(text, settings) {
     return {
@@ -163,20 +161,16 @@ function getTokenizerRequest(text, settings) {
     };
 }
 
-/**
- * Remembers that the local backend failed to tokenize a text.
- * @param {any} error Error
- */
+/** @param {any} error */
 function onTokenizerError(error) {
     tokenizerFailedAt = Date.now();
     console.warn('The local backend could not tokenize a text. Using another tokenizer for now.', error);
 }
 
 /**
- * Tokenizes a text with the local backend.
- * @param {string} text Text to tokenize
- * @param {object} [settings] Chat Completion settings
- * @returns {Promise<number[]|null>} Token IDs. Null if the backend failed to tokenize the text.
+ * @param {string} text
+ * @param {object} [settings]
+ * @returns {Promise<number[]|null>}
  */
 export async function getLocalTokensAsync(text, settings = oai_settings) {
     if (!text) {
@@ -193,9 +187,8 @@ export async function getLocalTokensAsync(text, settings = oai_settings) {
 }
 
 /**
- * Tokenizes a text with the local backend synchronously.
- * @param {string} text Text to tokenize
- * @returns {number[]|null} Token IDs. Null if the backend failed to tokenize the text.
+ * @param {string} text
+ * @returns {number[]|null}
  */
 export function getLocalTokens(text) {
     if (!text) {
@@ -217,11 +210,7 @@ export function getLocalTokens(text) {
     return ids;
 }
 
-/**
- * Gets the text of a message that should be tokenized.
- * @param {object} message Message
- * @returns {string} Text
- */
+/** @param {object} message */
 function getMessageText(message) {
     return Object.entries(message)
         .filter(([key]) => key !== 'role')
@@ -231,28 +220,25 @@ function getMessageText(message) {
 }
 
 /**
- * Gets the token count of a message from its tokens.
- * @param {object} message Message
- * @param {number[]|null} tokens Tokens of the message text
- * @returns {number|null} Token count
+ * @param {object} message
+ * @param {number[]|null} tokens
+ * @returns {number|null}
  */
 function getMessageTokenCount(message, tokens) {
     return tokens ? tokens.length + (message.role ? TOKENS_PER_MESSAGE : 0) : null;
 }
 
 /**
- * Counts the tokens of a message with the local backend.
- * @param {object} message Message
- * @returns {Promise<number|null>} Token count. Null if the backend failed to tokenize the message.
+ * @param {object} message
+ * @returns {Promise<number|null>}
  */
 export async function countLocalTokensAsync(message) {
     return getMessageTokenCount(message, await getLocalTokensAsync(getMessageText(message)));
 }
 
 /**
- * Counts the tokens of a message with the local backend synchronously.
- * @param {object} message Message
- * @returns {number|null} Token count. Null if the backend failed to tokenize the message.
+ * @param {object} message
+ * @returns {number|null}
  */
 export function countLocalTokens(message) {
     return getMessageTokenCount(message, getLocalTokens(getMessageText(message)));
