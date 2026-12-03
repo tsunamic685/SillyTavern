@@ -674,7 +674,7 @@
                                     </div>
                                 </div>
                                 <div data-source="openrouter,nanogpt" class="range-block">
-                                    <div class="range-block-title" data-i18n="[title]Request a processing tier from providers that support it (e.g. recent Google Gemini and OpenAI models). Auto doesn't request a specific tier and leaves the choice to your account or provider defaults. This is usually the Standard tier, with regular speed and pricing. Flex is cheaper but may be slower or queued. Priority is faster but billed at a higher rate. Unsupported providers may ignore it or reject the request." title="Request a processing tier from providers that support it (e.g. recent Google Gemini and OpenAI models). Auto doesn't request a specific tier and leaves the choice to your account or provider defaults. This is usually the Standard tier, with regular speed and pricing. Flex is cheaper but may be slower or queued. Priority is faster but billed at a higher rate. Unsupported providers may ignore it or reject the request.">
+                                    <div class="range-block-title" data-i18n="[title]Processing tier for providers that support it (e.g. Gemini, OpenAI). Auto uses the provider default; unsupported providers may ignore or reject other values." title="Processing tier for providers that support it (e.g. Gemini, OpenAI). Auto uses the provider default; unsupported providers may ignore or reject other values.">
                                         <span data-i18n="Service Tier">Service Tier</span>
                                     </div>
                                     <div class="wide100p">
@@ -3901,7 +3901,7 @@
                                 </select>
                             </div>
                             <div>
-                                <small data-i18n="Shows the settings of the backend and uses its tokenizer. Saved for this endpoint URL.">Shows the settings of the backend and uses its tokenizer. Saved for this endpoint URL.</small>
+                                <small data-i18n="Enables backend-specific samplers and tokenizer. Saved per endpoint URL.">Enables backend-specific samplers and tokenizer. Saved per endpoint URL.</small>
                             </div>
                             </div>
                             <div id="custom_key_block">
@@ -6806,7 +6806,7 @@
                         <i class="fa-solid fa-file-import"></i>
                         <span data-i18n="Import Chat">Import Chat</span>
                     </div>
-                    <select id="select_chat_limit" class="text_pole widthFitContent margin0" title="Maximum number of chats to show. Showing fewer chats makes opening and searching the chat history faster." data-i18n="[title]Maximum number of chats to show. Showing fewer chats makes opening and searching the chat history faster.">
+                    <select id="select_chat_limit" class="text_pole widthFitContent margin0" title="Maximum chats to load at once. Lower values speed up opening and searching chat history." data-i18n="[title]Maximum chats to load at once. Lower values speed up opening and searching chat history.">
                         <option value="10">10</option>
                         <option value="25">25</option>
                         <option value="50">50</option>
@@ -8323,8 +8323,7 @@
     <script src="lib/polyfill.js"></script>
     <script src="lib/jquery-3.5.1.min.js"></script>
     <script>
-        // Delegated event handlers check their selectors with jQuery's selector engine on every event, which keeps only
-        // 50 compiled selectors by default. With more delegated handlers than that, every input and click recompiled them.
+        // Raise jQuery's compiled selector cache (default 50) so delegated handlers aren't recompiled on every event.
         jQuery.expr.cacheLength = 1000;
     </script>
     <script src="lib/jquery-ui.min.js"></script>

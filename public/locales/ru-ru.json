@@ -2428,7 +2428,7 @@
     "Auto (usually Standard)": "Авто (обычно Standard)",
     "Flex (cheaper, slower)": "Flex (дешевле, медленнее)",
     "Priority (faster, pricier)": "Priority (быстрее, дороже)",
-    "Request a processing tier from providers that support it (e.g. recent Google Gemini and OpenAI models). Auto doesn't request a specific tier and leaves the choice to your account or provider defaults. This is usually the Standard tier, with regular speed and pricing. Flex is cheaper but may be slower or queued. Priority is faster but billed at a higher rate. Unsupported providers may ignore it or reject the request.": "Запрашивать уровень обработки у провайдеров, которые его поддерживают (например, для новых моделей Google Gemini и OpenAI). «Авто» не запрашивает конкретный уровень и оставляет выбор настройкам вашего аккаунта или провайдера по умолчанию. Обычно это уровень Standard с обычной скоростью и ценой. Flex дешевле, но может работать медленнее или ставить запросы в очередь. Priority быстрее, но стоит дороже. Провайдеры без поддержки могут проигнорировать эту настройку или отклонить запрос.",
+    "Processing tier for providers that support it (e.g. Gemini, OpenAI). Auto uses the provider default; unsupported providers may ignore or reject other values.": "Уровень обработки для поддерживающих его провайдеров (например, Gemini, OpenAI). «Авто» использует значение по умолчанию; неподдерживающие провайдеры могут игнорировать или отклонять другие значения.",
     "Max prompt cost:": "Макс. стоимость промпта:",
     "Unknown": "Неизвестно",
     "enable_functions_desc_4": "Не работает, если выбрана постобработка промпта с отключенными функциями!",
