@@ -61,7 +61,7 @@ Or get in touch with the developers directly:
 
 * Provided as is under the [AGPL-3.0 license](../LICENSE). Back up your `data` folder before switching to or from this fork.
 * Upstream SillyTavern can't read compressed or merged backups (`.jsonl.gz`). Run `extract-chat-backups.sh` (or `.bat` on Windows) before switching back — see [Chat backups](https://github.com/tsunamic685/SillyTavern/wiki/Chat-backups#switching-back-to-the-original-sillytavern).
-* Many changes were AI-assisted (Claude).
+* Many changes were AI-assisted (Claude / Gemini).
 * Flex and Priority service tiers affect provider billing and latency — check your provider's pricing.
 * Don't report fork-specific issues to the upstream SillyTavern team.
 
