@@ -20,22 +20,11 @@ const HOUR = 60 * 60 * 1000;
 const DAY = 24 * HOUR;
 const WEEK = 7 * DAY;
 
-/** Number of the most recent backups of a chat that are always kept when spacing out old backups */
 const SPACED_OUT_RECENT_BACKUPS = 10;
-
-/** Minimum time between checks of the total limits of all backups, since they need to look at every backup */
 const TOTAL_LIMITS_CHECK_INTERVAL = 60 * 1000;
-
-/** How long after the server start leftover files are deleted, and the existing backups are merged, if it's enabled */
 const MAINTENANCE_START_DELAY = 30 * 1000;
-
-/** Number of the most recent backups of a chat that are never merged */
 const UNMERGED_RECENT_BACKUPS = 5;
-
-/** Number of older backups of a chat that are merged or deleted at once, so that the merged file isn't written for every backup */
 const MERGE_BATCH_SIZE = 5;
-
-/** Maximum length of a file name in common file systems */
 const MAX_FILE_NAME_LENGTH = 255;
 
 /**
@@ -56,26 +45,25 @@ export function getBackupKey(name) {
 }
 
 /**
- * Gets an ID for the backups of a chat. Another prefix can be a part of the key with the default prefix, such as
- * "chat_pre_overwrite_" and "bob", which is "chat_" and "pre_overwrite_bob". Both are the same files, so they have the same ID.
- * @param {string} directory Backups directory
- * @param {string} key Backup key of the chat
- * @param {string} prefix File name prefix of the backups
- * @returns {string}
+ * Builds a chat lock ID. Prefixes like `chat_pre_overwrite_` + `bob` intentionally share an ID
+ * with `chat_` + `pre_overwrite_bob` since they refer to the same files.
+ * @param {string} directory
+ * @param {string} key
+ * @param {string} prefix
  */
 function getChatId(directory, key, prefix) {
     return `${directory}\0${prefix}${key}`;
 }
 
 /**
- * Settings of chat backups. Read on first use, so that importing this module doesn't need the config.
+ * Lazy-loaded backup settings (avoids reading config at import time).
  * @typedef {object} ChatBackupSettings
- * @property {number} numberOfBackups - Maximum number of backups per chat
- * @property {number} maxTotalBackups - Maximum number of all chat backups, or a negative number for no limit
- * @property {number} maxTotalSize - Maximum size of all chat backups in bytes, or 0 for no limit
- * @property {boolean} compress - Whether new backups are compressed
- * @property {boolean} spaceOut - Whether older backups are spaced out over time
- * @property {boolean} mergeOld - Whether older backups are merged into one file per chat
+ * @property {number} numberOfBackups
+ * @property {number} maxTotalBackups
+ * @property {number} maxTotalSize
+ * @property {boolean} compress
+ * @property {boolean} spaceOut
+ * @property {boolean} mergeOld
  */
 
 /** @type {ChatBackupSettings|null} */
@@ -83,19 +71,12 @@ let settings = null;
 /** @type {boolean|null} */
 let isEnabled = null;
 
-/**
- * Checks whether chat backups are enabled.
- * @returns {boolean}
- */
 function isBackupEnabled() {
     isEnabled ??= !!getConfigValue('backups.chat.enabled', true, 'boolean');
     return isEnabled;
 }
 
-/**
- * Gets the settings of chat backups.
- * @returns {ChatBackupSettings}
- */
+/** @returns {ChatBackupSettings} */
 function getSettings() {
     settings ??= {
         numberOfBackups: Number(getConfigValue('backups.common.numberOfBackups', 50, 'number')),
@@ -430,22 +411,17 @@ async function pruneAllBackups(directory, prefix) {
  */
 const lastBackups = new Map();
 
-/**
- * Gets a hash of backup contents.
- * @param {string|Buffer} data Backup contents
- * @returns {string}
- */
+/** @param {string|Buffer} data */
 function hashBackup(data) {
     return crypto.createHash('sha1').update(data).digest('hex');
 }
 
 /**
- * Checks whether the newest backup of a chat has the given contents.
- * @param {string} directory Backups directory
- * @param {string} key Backup key of the chat
- * @param {ChatBackupFile|undefined} newest Newest backup of the chat
- * @param {string} hash Hash of the contents
- * @param {string} prefix File name prefix of the backups
+ * @param {string} directory
+ * @param {string} key
+ * @param {ChatBackupFile|undefined} newest
+ * @param {string} hash
+ * @param {string} prefix
  * @returns {Promise<boolean>}
  */
 async function isSameAsNewestBackup(directory, key, newest, hash, prefix) {
@@ -474,14 +450,12 @@ async function isSameAsNewestBackup(directory, key, newest, hash, prefix) {
 }
 
 /**
- * Creates the name of a new backup.
- * @param {string} key Backup key of the chat
- * @param {string} prefix File name prefix of the backups
- * @returns {string} File name
+ * @param {string} key
+ * @param {string} prefix
  */
 function createBackupName(key, prefix) {
     const name = `${prefix}${key}_${generateTimestamp()}.jsonl`;
-    // Very long names only have enough room without another extension
+    // Drop .gz if it would exceed MAX_FILE_NAME_LENGTH
     return getSettings().compress && name.length + '.gz'.length <= MAX_FILE_NAME_LENGTH ? `${name}.gz` : name;
 }
 

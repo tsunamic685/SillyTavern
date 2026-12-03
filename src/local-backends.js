@@ -2,29 +2,22 @@ import fetch from 'node-fetch';
 import { LOCAL_BACKENDS, getLocalBackendParamNames } from '../public/scripts/local-backends-params.js';
 import { trimV1 } from './util.js';
 
-/**
- * Request parameters that clients can set for a local backend.
- * @type {Record<string, Set<string>>}
- */
+/** @type {Record<string, Set<string>>} Allowed client-set parameters per local backend */
 export const LOCAL_BACKEND_PARAMS = {
     [LOCAL_BACKENDS.LLAMACPP]: new Set(getLocalBackendParamNames(LOCAL_BACKENDS.LLAMACPP)),
     [LOCAL_BACKENDS.KOBOLDCPP]: new Set(getLocalBackendParamNames(LOCAL_BACKENDS.KOBOLDCPP)),
 };
 
-/**
- * Checks whether a backend is a local backend.
- * @param {any} backend Backend
- * @returns {boolean}
- */
+/** @param {any} backend */
 export function isLocalBackend(backend) {
     return Object.hasOwn(LOCAL_BACKEND_PARAMS, String(backend));
 }
 
 /**
- * Gets the parameters of a local backend from a request.
- * @param {string} backend Backend
- * @param {any} params Parameters sent by the client
- * @returns {Record<string, any>} Parameters that the backend supports
+ * Filters client-supplied parameters to those supported by `backend`.
+ * @param {string} backend
+ * @param {any} params
+ * @returns {Record<string, any>}
  */
 export function getLocalBackendParams(backend, params) {
     if (!isLocalBackend(backend) || !params || typeof params !== 'object') {
@@ -35,18 +28,18 @@ export function getLocalBackendParams(backend, params) {
 
 /**
  * @typedef {object} LocalBackendConnection
- * @property {string} url Server URL
- * @property {Record<string, string>} headers Request headers
- * @property {RequestRedirect} [redirect] How to handle redirects, which must not receive the key of some connections
+ * @property {string} url
+ * @property {Record<string, string>} headers
+ * @property {RequestRedirect} [redirect] Redirect policy (blocks forwarding credentials when restricted)
  */
 
 /**
- * Tokenizes a text with a local backend.
- * @param {string} backend Backend
- * @param {LocalBackendConnection} connection Connection
- * @param {string} text Text to tokenize
- * @param {string} [model] Model, for servers with multiple models
- * @returns {Promise<number[]>} Token IDs
+ * Tokenizes `text` using a local backend.
+ * @param {string} backend
+ * @param {LocalBackendConnection} connection
+ * @param {string} text
+ * @param {string} [model]
+ * @returns {Promise<number[]>}
  */
 export async function tokenizeWithLocalBackend(backend, connection, text, model = '') {
     const url = trimV1(String(connection.url).trim());
@@ -86,16 +79,16 @@ export async function tokenizeWithLocalBackend(backend, connection, text, model 
 
 /**
  * @typedef {object} LocalBackendCapabilities
- * @property {boolean} image Whether images are supported
- * @property {boolean} audio Whether audio is supported
+ * @property {boolean} image
+ * @property {boolean} audio
  */
 
 /**
- * Gets the types of media that the current model of a local backend supports.
- * @param {string} backend Backend
- * @param {LocalBackendConnection} connection Connection
- * @param {string} [model] Model, for servers with multiple models
- * @returns {Promise<LocalBackendCapabilities|null>} Capabilities. Null if the backend doesn't report them.
+ * Queries supported media modalities from a local backend, or null if unreported.
+ * @param {string} backend
+ * @param {LocalBackendConnection} connection
+ * @param {string} [model]
+ * @returns {Promise<LocalBackendCapabilities|null>}
  */
 export async function getLocalBackendCapabilities(backend, connection, model = '') {
     const url = trimV1(String(connection.url).trim());
@@ -125,10 +118,10 @@ export async function getLocalBackendCapabilities(backend, connection, model = '
 }
 
 /**
- * Removes the prefill from the start of a response. llama.cpp includes it in responses that are not streamed.
- * @param {string} backend Backend
- * @param {any[]} messages Messages of the request
- * @param {any} json Response
+ * Strips echoed assistant prefill from non-streamed llama.cpp responses.
+ * @param {string} backend
+ * @param {any[]} messages
+ * @param {any} json
  */
 export function removeLocalBackendPrefill(backend, messages, json) {
     const lastMessage = Array.isArray(messages) ? messages[messages.length - 1] : null;
