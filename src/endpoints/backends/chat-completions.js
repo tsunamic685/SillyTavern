@@ -2359,7 +2359,7 @@ router.post('/generate', async function (request, response) {
                 bodyParams['route'] = 'fallback';
             }
 
-            if (request.body.service_tier) {
+            if (request.body.service_tier && request.body.service_tier !== 'auto') {
                 bodyParams['service_tier'] = request.body.service_tier;
             }
 
@@ -2504,7 +2504,7 @@ router.post('/generate', async function (request, response) {
                 headers['X-Billing-Mode'] = 'paygo';
                 bodyParams['billing_mode'] = 'paygo';
             }
-            if (request.body.service_tier) {
+            if (request.body.service_tier && request.body.service_tier !== 'auto') {
                 // NanoGPT prefers 'fast' over the legacy 'priority' alias
                 bodyParams['service_tier'] = request.body.service_tier === 'priority' ? 'fast' : request.body.service_tier;
             }
@@ -2521,7 +2521,9 @@ router.post('/generate', async function (request, response) {
                 bodyParams['repetition_penalty'] = request.body.repetition_penalty;
             }
             if (request.body.reasoning_effort && request.body.reasoning_effort !== 'auto') {
-                const effort = NANOGPT_REASONING_EFFORT_MAP[request.body.reasoning_effort] ?? request.body.reasoning_effort;
+                const effort = Object.hasOwn(NANOGPT_REASONING_EFFORT_MAP, request.body.reasoning_effort)
+                    ? NANOGPT_REASONING_EFFORT_MAP[request.body.reasoning_effort]
+                    : request.body.reasoning_effort;
                 bodyParams['reasoning'] = { effort: effort };
             }
 

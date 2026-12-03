@@ -75,6 +75,9 @@ beforeAll(async () => {
     app.use('/chats', chats.router);
     app.post('/rejected', async () => { throw new Error('test'); });
     app.post('/rejected-empty', () => Promise.reject());
+    app.post('/rejected-falsy', () => Promise.reject(false), (_request, response) => response.send('bypassed'));
+    app.post('/rejected-route', () => Promise.reject('route'));
+    app.post('/rejected-route', (_request, response) => response.send('bypassed'));
     app.post('/rejected-late', async (_request, response) => {
         response.send('sent');
         throw new Error('test');
@@ -97,6 +100,8 @@ describe('async request handlers', () => {
         expect(response.status).toBe(500);
         expect(await response.text()).toBe('test');
         expect((await post('/rejected-empty', {})).status).toBe(500);
+        expect((await post('/rejected-falsy', {})).status).toBe(500);
+        expect((await post('/rejected-route', {})).status).toBe(500);
     });
 
     test('errors after the response was sent are handled', async () => {

@@ -54,7 +54,7 @@ export function getXaiEffort(effort, model) {
  * @returns {string|undefined} Reasoning effort, if any
  */
 export function getNanoGptEffort(effort, model, modelEfforts) {
-    if (effort === 'auto') {
+    if (!effort || effort === 'auto') {
         return undefined;
     }
 
@@ -64,16 +64,22 @@ export function getNanoGptEffort(effort, model, modelEfforts) {
         if (isClaude5Model(model)) {
             return undefined;
         }
-        return { min: 'none', max: 'high' }[effort] ?? effort;
+        const fallback = { min: 'none', max: 'high' };
+        return Object.hasOwn(fallback, effort) ? fallback[effort] : effort;
     }
 
     if (effort === 'min') {
         return supported[0];
     }
 
+    const targetIndex = NANOGPT_EFFORTS.indexOf(effort);
+    if (targetIndex === -1) {
+        return undefined;
+    }
+
     // Other levels request reasoning, so they never turn it off
     const levels = supported.filter(x => x !== 'none');
-    const getDistance = (level) => Math.abs(NANOGPT_EFFORTS.indexOf(level) - NANOGPT_EFFORTS.indexOf(effort));
+    const getDistance = (level) => Math.abs(NANOGPT_EFFORTS.indexOf(level) - targetIndex);
     // The lower level is preferred if two are equally near
     return levels.length > 0 ? levels.reduce((a, b) => getDistance(b) < getDistance(a) ? b : a) : undefined;
 }

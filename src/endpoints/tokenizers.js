@@ -573,11 +573,11 @@ function createSentencepieceEncodingHandler(tokenizer) {
             }
 
             const text = request.body.text || '';
-            const instance = await tokenizer?.get();
             const { ids, count } = await countSentencepieceTokens(tokenizer, text);
             if (request.body.count_only) {
                 return response.send({ count });
             }
+            const instance = await tokenizer?.get();
             const chunks = instance?.encodePieces(text);
             return response.send({ ids, count, chunks });
         } catch (error) {

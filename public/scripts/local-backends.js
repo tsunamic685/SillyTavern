@@ -29,7 +29,7 @@ export function getLocalBackend(settings = oai_settings) {
     }
 
     const url = normalizeBackendUrl(settings.custom_url);
-    const backends = oai_settings.custom_backends;
+    const backends = settings.custom_backends ?? oai_settings.custom_backends;
     const backend = url && backends && Object.hasOwn(backends, url) ? backends[url] : LOCAL_BACKENDS.GENERIC;
     return isLocalBackend(backend) ? backend : LOCAL_BACKENDS.GENERIC;
 }
@@ -59,7 +59,7 @@ export function addLocalBackendParams(generateData, settings, { jsonSchema = nul
         repetitionPenalty: settings.repetition_penalty_openai,
         reasoningEffort: settings.reasoning_effort,
         hasGrammarConflict: Boolean(jsonSchema) || (Array.isArray(generateData.tools) && generateData.tools.length > 0),
-        isPrefill: generateData.messages?.at(-1)?.role === 'assistant',
+        isPrefill: settings.custom_prompt_post_processing !== 'single' && generateData.messages?.at(-1)?.role === 'assistant',
     });
 }
 
@@ -96,15 +96,21 @@ export function isLocalMediaSupported(type) {
     return capabilities[type];
 }
 
+/** Monotonic counter to discard stale capability responses */
+let capabilitiesRequestId = 0;
+
 /**
  * Asks the local backend which types of media its model supports.
  * @returns {Promise<void>}
  */
 export async function refreshLocalCapabilities() {
-    if (!isLocalBackend(getLocalBackend()) || !oai_settings.media_inlining) {
+    if (!isLocalBackend(getLocalBackend()) || !oai_settings.media_inlining || online_status === 'no_connection') {
+        capabilitiesRequestId++;
+        capabilities = null;
         return;
     }
 
+    const requestId = ++capabilitiesRequestId;
     const name = getLocalTokenizerName();
     try {
         const response = await fetch('/api/backends/chat-completions/custom/capabilities', {
@@ -119,8 +125,14 @@ export async function refreshLocalCapabilities() {
             }),
         });
         const data = response.ok ? await response.json() : null;
+        if (requestId !== capabilitiesRequestId || name !== getLocalTokenizerName()) {
+            return;
+        }
         capabilities = data?.capabilities ? { name, ...data.capabilities } : null;
     } catch (error) {
+        if (requestId !== capabilitiesRequestId || name !== getLocalTokenizerName()) {
+            return;
+        }
         console.warn('Could not get the capabilities of the local backend.', error);
         capabilities = null;
     }
@@ -253,11 +265,6 @@ export function countLocalTokens(message) {
  * @returns {Promise<Record<string, number>|null>} Logit bias. Null if the backend failed to tokenize an entry.
  */
 export async function calculateLocalLogitBias(entries, settings) {
-    // Don't make every request wait for a backend that just failed
-    if (Date.now() - tokenizerFailedAt <= TOKENIZER_RETRY_DELAY) {
-        return null;
-    }
-
     /** @type {Record<string, number>} */
     const result = {};
 
@@ -266,7 +273,14 @@ export async function calculateLocalLogitBias(entries, settings) {
             continue;
         }
 
-        const tokens = parseTokenIds(entry.text) ?? await getLocalTokensAsync(entry.text, settings);
+        let tokens = parseTokenIds(entry.text);
+        if (!tokens) {
+            // Don't make every request wait for a backend that just failed
+            if (Date.now() - tokenizerFailedAt <= TOKENIZER_RETRY_DELAY) {
+                return null;
+            }
+            tokens = await getLocalTokensAsync(entry.text, settings);
+        }
         if (!tokens) {
             return null;
         }
@@ -287,7 +301,7 @@ export async function calculateLocalLogitBias(entries, settings) {
 function parseTokenIds(text) {
     try {
         const ids = JSON.parse(text);
-        return Array.isArray(ids) && ids.every(x => typeof x === 'number') ? ids : null;
+        return Array.isArray(ids) && ids.every(x => Number.isInteger(x) && x >= 0) ? ids : null;
     } catch {
         return null;
     }
@@ -375,6 +389,10 @@ export function initLocalBackends() {
         const url = normalizeBackendUrl(oai_settings.custom_url);
         const backend = String($(this).val());
 
+        if (!oai_settings.custom_backends || typeof oai_settings.custom_backends !== 'object' || Array.isArray(oai_settings.custom_backends)) {
+            oai_settings.custom_backends = {};
+        }
+
         if (!url) {
             toastr.warning(t`Enter the endpoint URL first.`);
         } else if (isLocalBackend(backend)) {
@@ -411,6 +429,12 @@ export function initLocalBackends() {
     });
     eventSource.on(event_types.ONLINE_STATUS_CHANGED, () => {
         tokenizerFailedAt = 0;
+        if (online_status === 'no_connection') {
+            capabilitiesRequestId++;
+            capabilities = null;
+            updateFeatureSupportFlags();
+            return;
+        }
         // Not returned, so that nothing waits for the backend
         void refreshLocalCapabilities();
     });
