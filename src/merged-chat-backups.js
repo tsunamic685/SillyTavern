@@ -115,7 +115,15 @@ const indexCache = new Map();
  * @returns {Promise<{ backups: MergedBackup[], size: number }>} Backups and the size of the file
  */
 export async function readMergedIndex(filePath) {
-    const stats = await fs.promises.stat(filePath);
+    let stats;
+    try {
+        stats = await fs.promises.stat(filePath);
+    } catch (error) {
+        if (error?.code === 'ENOENT') {
+            indexCache.delete(filePath);
+        }
+        throw error;
+    }
     const cached = indexCache.get(filePath);
     if (cached && cached.size === stats.size && cached.mtimeMs === stats.mtimeMs) {
         return { backups: cached.backups, size: stats.size };
@@ -288,6 +296,7 @@ async function writeMergedFile(filePath, contents) {
         }
 
         await fs.promises.rename(tempPath, filePath);
+        indexCache.delete(filePath);
     } catch (error) {
         await fs.promises.rm(tempPath, { force: true }).catch(() => { });
         throw error;
@@ -337,11 +346,14 @@ async function readAllMerged(filePath) {
  * @returns {Promise<string[]>} Names of the given backups that are now stored in the merged file with the same contents
  */
 export async function addMergedBackups(filePath, contents) {
+    // Files that aren't valid UTF-8 can't be stored as text
+    const valid = contents.filter(x => Buffer.from(x.data.toString('utf8'), 'utf8').equals(x.data));
+    if (valid.length === 0) {
+        return [];
+    }
     return await runChange(filePath, async () => {
         const merged = await readAllMerged(filePath);
         const mergedByName = new Map(merged.map(x => [x.name, x]));
-        // Files that aren't valid UTF-8 can't be stored as text
-        const valid = contents.filter(x => Buffer.from(x.data.toString('utf8'), 'utf8').equals(x.data));
         const added = valid.filter(x => !mergedByName.has(x.name));
         if (added.length > 0) {
             await writeMergedFile(filePath, [...merged, ...added]);

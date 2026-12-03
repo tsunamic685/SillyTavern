@@ -158,7 +158,7 @@ export async function listChatBackups(directory, { key, prefix = CHAT_BACKUPS_PR
         }
     }
 
-    const files = await Promise.all(candidates.map(async (candidate) => {
+    const existingFiles = (await Promise.all(candidates.map(async (candidate) => {
         try {
             const stats = await fs.promises.stat(path.join(directory, candidate.name));
             return { ...candidate, mtimeMs: stats.mtimeMs, size: stats.size };
@@ -166,29 +166,28 @@ export async function listChatBackups(directory, { key, prefix = CHAT_BACKUPS_PR
             // Deleted in the meantime
             return null;
         }
-    }));
+    }))).filter(file => file !== null);
 
-    /** @type {ChatBackupFile[]} */
-    const merged = [];
-    const names = new Set(candidates.map(candidate => candidate.name));
-    for (const entry of entries) {
-        const mergedKey = entry.isFile() ? parseMergedBackupsName(entry.name, prefix) : null;
-        if (mergedKey === null || (key !== undefined && mergedKey !== key)) {
-            continue;
-        }
+    // Only exclude files that still exist, so a backup unlinked after merging isn't dropped
+    const names = new Set(existingFiles.map(file => file.name));
+    const mergedEntries = entries
+        .map(entry => ({ entry, mergedKey: entry.isFile() ? parseMergedBackupsName(entry.name, prefix) : null }))
+        .filter(({ mergedKey }) => mergedKey !== null && (key === undefined || mergedKey === key));
+    const merged = (await Promise.all(mergedEntries.map(async ({ entry, mergedKey }) => {
         try {
             const index = await readMergedIndex(path.join(directory, entry.name));
             const size = Math.ceil(index.size / Math.max(index.backups.length, 1));
             // If merging was interrupted, a backup may still exist as a file too
-            merged.push(...index.backups.filter(backup => !names.has(backup.name)).map(backup => ({
+            return index.backups.filter(backup => !names.has(backup.name)).map(backup => ({
                 name: backup.name, key: mergedKey, isCompressed: true, mtimeMs: backup.mtimeMs, size, merged: backup,
-            })));
+            }));
         } catch (error) {
             console.warn('Could not read merged chat backups', entry.name, error.message);
+            return [];
         }
-    }
+    }))).flat();
 
-    return [...files.filter(file => file !== null), ...merged].sort((a, b) => b.mtimeMs - a.mtimeMs || b.name.localeCompare(a.name));
+    return [...existingFiles, ...merged].sort((a, b) => b.mtimeMs - a.mtimeMs || b.name.localeCompare(a.name));
 }
 
 /**
@@ -210,11 +209,32 @@ export async function readChatBackup(filePath) {
  */
 export async function readChatBackupByName(directory, name, prefix = CHAT_BACKUPS_PREFIX) {
     const filePath = path.join(directory, name);
-    if (fs.existsSync(filePath)) {
+    try {
         return await readChatBackup(filePath);
+    } catch (error) {
+        if (error?.code !== 'ENOENT') {
+            throw error;
+        }
     }
     const parsed = parseChatBackupName(name, prefix);
     return parsed ? await readMergedBackup(getMergedBackupsPath(directory, parsed.key, prefix), name) : null;
+}
+
+/**
+ * Deletes a file if it exists.
+ * @param {string} filePath Path to the file
+ * @returns {Promise<boolean>} Whether the file existed
+ */
+async function unlinkIfExists(filePath) {
+    try {
+        await fs.promises.unlink(filePath);
+        return true;
+    } catch (error) {
+        if (error?.code === 'ENOENT') {
+            return false;
+        }
+        throw error;
+    }
 }
 
 /**
@@ -228,36 +248,31 @@ export async function deleteChatBackup(directory, name, prefix = CHAT_BACKUPS_PR
     const filePath = path.join(directory, name);
     const parsed = parseChatBackupName(name, prefix);
     if (!parsed) {
-        const isFile = fs.existsSync(filePath);
-        isFile && await fs.promises.unlink(filePath);
-        return isFile;
+        return await unlinkIfExists(filePath);
     }
 
-    /** @type {{ isDeleted: boolean, error?: any }} */
-    const result = { isDeleted: false };
     // Not while the backups are being merged, or it would be merged after it was deleted
-    await runForChat(directory, parsed.key, prefix, async () => {
-        try {
-            if (fs.existsSync(filePath)) {
-                await fs.promises.unlink(filePath);
-                result.isDeleted = true;
-            }
-        } catch (error) {
-            result.error = error;
-            return;
-        }
+    return await runForChat(directory, parsed.key, prefix, async () => {
+        const deletedFile = await unlinkIfExists(filePath);
+        let deletedMerged = false;
         try {
             // If merging was interrupted, it may be there too
-            result.isDeleted = await deleteMergedChatBackup(directory, name, prefix) || result.isDeleted;
+            deletedMerged = await deleteMergedChatBackup(directory, name, prefix);
         } catch (error) {
             // The file was deleted, so a damaged merged file doesn't matter
-            result.error = result.isDeleted ? undefined : error;
+            if (!deletedFile) {
+                throw error;
+            }
         }
+        const isDeleted = deletedFile || deletedMerged;
+        if (isDeleted) {
+            const chatId = getChatId(directory, parsed.key, prefix);
+            if (lastBackups.get(chatId)?.name === name) {
+                lastBackups.delete(chatId);
+            }
+        }
+        return isDeleted;
     });
-    if (result.error) {
-        throw result.error;
-    }
-    return result.isDeleted;
 }
 
 /**
@@ -382,7 +397,31 @@ async function pruneAllBackups(directory, prefix) {
         keptCount++;
         totalSize += file.size;
     }
-    await deleteBackups(directory, files.slice(keptCount), prefix);
+    const toDelete = files.slice(keptCount);
+    /** @type {Map<string, ChatBackupFile[]>} */
+    const byKey = new Map();
+    for (const file of toDelete) {
+        const group = byKey.get(file.key) ?? [];
+        group.push(file);
+        byKey.set(file.key, group);
+    }
+    for (const [chatKey, chatFiles] of byKey) {
+        const deleteChatFiles = async () => {
+            await deleteBackups(directory, chatFiles, prefix);
+            const chatId = getChatId(directory, chatKey, prefix);
+            const last = lastBackups.get(chatId);
+            if (last && chatFiles.some(file => file.name === last.name)) {
+                lastBackups.delete(chatId);
+            }
+        };
+        // Synchronize per chat so pruning doesn't race with merging or deleting that chat's backups
+        if (chatKey) {
+            await runForChat(directory, chatKey, prefix, deleteChatFiles)
+                .catch(error => console.warn('Could not prune chat backups', chatKey, error.message));
+        } else {
+            await deleteChatFiles();
+        }
+    }
 }
 
 /**
@@ -453,12 +492,13 @@ function createBackupName(key, prefix) {
  * @param {string} key Backup key of the chat
  * @param {string} data Serialized chat
  * @param {string} prefix File name prefix of the backups
+ * @returns {Promise<boolean>} Whether a new backup was written
  */
 async function writeChatBackup(directory, key, data, prefix) {
     const files = await listChatBackups(directory, { key, prefix });
     const hash = hashBackup(data);
     if (await isSameAsNewestBackup(directory, key, files[0], hash, prefix)) {
-        return;
+        return false;
     }
 
     const name = createBackupName(key, prefix);
@@ -467,7 +507,8 @@ async function writeChatBackup(directory, key, data, prefix) {
     const contents = isCompressed ? await gzip(data) : data;
     // Write to a temporary file first, so that a partial backup is never left behind. Its name is always short enough.
     const tempName = crypto.createHash('sha1').update(name).digest('hex');
-    const tempPath = path.join(directory, `${prefix}${tempName}.${process.pid}.tmp`);
+    const tempPrefix = prefix.startsWith(CHAT_BACKUPS_PREFIX) ? CHAT_BACKUPS_PREFIX : prefix;
+    const tempPath = path.join(directory, `${tempPrefix}${tempName}.${process.pid}.tmp`);
     try {
         await fs.promises.writeFile(tempPath, contents);
         await fs.promises.rename(tempPath, filePath);
@@ -481,11 +522,11 @@ async function writeChatBackup(directory, key, data, prefix) {
     // A backup written in the same second replaces the previous one of the same name
     const otherFiles = files.filter(file => file.name !== name);
     await pruneChatBackups(directory, [{ name, key, isCompressed, mtimeMs: stats.mtimeMs, size: stats.size }, ...otherFiles], prefix);
-    await pruneAllBackups(directory, prefix);
 
     if (getSettings().mergeOld) {
         await mergeOldChatBackups(directory, key, prefix);
     }
+    return true;
 }
 
 /**
@@ -509,6 +550,9 @@ export async function mergeOldChatBackups(directory, key, prefix = CHAT_BACKUPS_
             } catch (error) {
                 console.warn('Chat backup can\'t be merged', file.name, error.message);
             }
+        }
+        if (contents.length === 0) {
+            return 0;
         }
         const names = new Set(await addMergedBackups(getMergedBackupsPath(directory, key, prefix), contents));
         await deleteBackups(directory, files.filter(file => names.has(file.name)), prefix);
@@ -538,7 +582,7 @@ export async function deleteLeftoverFiles(directory, prefix = CHAT_BACKUPS_PREFI
             continue;
         }
         const isBackup = parseChatBackupName(baseName, prefix) || parseMergedBackupsName(baseName, prefix) !== null
-            || [prefix, MERGED_PREFIX].some(start => baseName.startsWith(start) && /^[\da-f]{40}$/.test(baseName.slice(start.length)));
+            || [prefix, MERGED_PREFIX].some(start => baseName.startsWith(start) && /^(?:pre_overwrite_)?[\da-f]{40}$/.test(baseName.slice(start.length)));
         const filePath = path.join(directory, name);
         const stats = isBackup ? await fs.promises.stat(filePath).catch(() => null) : null;
         if (stats?.isFile() && stats.mtimeMs < processStart) {
@@ -588,7 +632,7 @@ export async function mergeAllOldChatBackups(directory, prefix = CHAT_BACKUPS_PR
  */
 function writeChatBackupSync(directory, key, data, prefix) {
     const last = lastBackups.get(getChatId(directory, key, prefix));
-    if (last && last.hash === hashBackup(data)) {
+    if (last && last.hash === hashBackup(data) && fs.existsSync(path.join(directory, last.name))) {
         return;
     }
     const name = createBackupName(key, prefix);
@@ -597,6 +641,8 @@ function writeChatBackupSync(directory, key, data, prefix) {
 
 /** @type {Map<string, Promise<any>>} Backups being written, per chat, so that backups of a chat are written one at a time */
 const pendingBackups = new Map();
+/** @type {Set<Promise<any>>} Total-limit prune runs in progress */
+const pendingPrunes = new Set();
 let isExiting = false;
 
 /**
@@ -626,8 +672,17 @@ export function backupChat(directory, name, data, prefix = CHAT_BACKUPS_PREFIX) 
         return;
     }
 
-    return runForChat(directory, key, prefix, () => writeChatBackup(directory, key, data, prefix)
-        .catch(error => console.error(`Could not backup chat for ${name}`, error)));
+    const writePromise = runForChat(directory, key, prefix, () => writeChatBackup(directory, key, data, prefix)
+        .catch(error => {
+            console.error(`Could not backup chat for ${name}`, error);
+            return false;
+        }));
+    // Run total-limit pruning after releasing this chat's lock, so it can safely lock each pruned chat
+    const prunePromise = writePromise.then(wroteBackup => wroteBackup ? pruneAllBackups(directory, prefix) : undefined)
+        .catch(error => console.error(`Could not prune chat backups in ${directory}`, error))
+        .finally(() => pendingPrunes.delete(prunePromise));
+    pendingPrunes.add(prunePromise);
+    return prunePromise;
 }
 
 /**
@@ -637,20 +692,22 @@ export function backupChat(directory, name, data, prefix = CHAT_BACKUPS_PREFIX) 
  * @param {string} key Backup key of the chat
  * @param {string} prefix File name prefix of the backups
  * @param {() => Promise<T>} run Function that changes the backups
- * @returns {Promise<T|undefined>}
+ * @returns {Promise<T>}
  */
 function runForChat(directory, key, prefix, run) {
     const pendingKey = getChatId(directory, key, prefix);
     const previous = pendingBackups.get(pendingKey) ?? Promise.resolve();
     const current = previous
-        .then(run)
-        .catch(error => { console.error(`Could not change the backups of ${key}`, error); })
-        .finally(() => {
-            if (pendingBackups.get(pendingKey) === current) {
-                pendingBackups.delete(pendingKey);
-            }
-        });
-    pendingBackups.set(pendingKey, current);
+        .catch(() => { })
+        .then(run);
+    const tracked = current.finally(() => {
+        if (pendingBackups.get(pendingKey) === tracked) {
+            pendingBackups.delete(pendingKey);
+        }
+    });
+    // Prevent unhandled rejections on the cleanup wrapper while callers observe `current`
+    tracked.catch(() => { });
+    pendingBackups.set(pendingKey, tracked);
     return current;
 }
 
@@ -665,6 +722,9 @@ export function scheduleChatBackupMaintenance(directories) {
     }
     setTimeout(async () => {
         for (const directory of directories) {
+            if (isExiting) {
+                break;
+            }
             try {
                 await deleteLeftoverFiles(directory);
                 const merged = await mergeAllOldChatBackups(directory);
@@ -681,8 +741,8 @@ export function scheduleChatBackupMaintenance(directories) {
  * @returns {Promise<void>}
  */
 export async function waitForChatBackups() {
-    while (pendingBackups.size > 0) {
-        await Promise.all(pendingBackups.values());
+    while (pendingBackups.size > 0 || pendingPrunes.size > 0) {
+        await Promise.allSettled([...pendingBackups.values(), ...pendingPrunes]);
     }
 }
 
@@ -699,6 +759,7 @@ export function setChatBackupsExiting() {
 export function resetChatBackupsForTests() {
     settings = null;
     isEnabled = null;
+    isExiting = false;
     lastBackups.clear();
     totalLimitsCheckTimes.clear();
 }

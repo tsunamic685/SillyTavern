@@ -16,40 +16,61 @@ const LIST_CONCURRENCY = 8;
 router.post('/chat/get', async (request, response) => {
     try {
         // The newest backups first. With a limit, only that many are read, starting at the offset.
-        let files = await listChatBackups(request.user.directories.backups, { includeOtherNames: true });
+        const allFiles = await listChatBackups(request.user.directories.backups, { includeOtherNames: true });
         const limit = Number(request.body?.limit);
-        if (Number.isSafeInteger(limit) && limit > 0) {
-            const offset = Math.max(0, Number(request.body?.offset) || 0);
-            files = files.slice(offset, offset + limit);
+        const hasLimit = Number.isSafeInteger(limit) && limit > 0;
+        const offset = hasLimit ? Math.max(0, Number(request.body?.offset) || 0) : 0;
+        let cursor = offset;
+
+        /**
+         * Reads metadata for a slice of backup files concurrently.
+         * @param {import('../chat-backups.js').ChatBackupFile[]} batch Files to read
+         * @returns {Promise<import('./chats.js').ChatInfo[]>}
+         */
+        const readBatch = async (batch) => {
+            /** @type {(import('./chats.js').ChatInfo|null)[]} */
+            const results = new Array(batch.length).fill(null);
+            let nextIndex = 0;
+            const readNext = async () => {
+                while (nextIndex < batch.length) {
+                    const index = nextIndex++;
+                    const { name, merged } = batch[index];
+                    if (merged) {
+                        const { chat_items, mes, last_mes } = merged;
+                        results[index] = { file_id: path.parse(name).name, file_name: name, file_size: formatBytes(batch[index].size), chat_items, mes, last_mes };
+                        continue;
+                    }
+                    try {
+                        results[index] = await getChatInfo(path.join(request.user.directories.backups, name));
+                    } catch (error) {
+                        console.warn('Could not read chat backup', name, error.message);
+                        // Listed anyway, so that it can be deleted and clients know that there are more backups after this page
+                        results[index] = {
+                            file_id: path.parse(name).name, file_name: name, file_size: formatBytes(batch[index].size),
+                            chat_items: 0, mes: '[The backup could not be read]', last_mes: batch[index].mtimeMs,
+                        };
+                    }
+                }
+            };
+            await Promise.all(Array.from({ length: Math.min(LIST_CONCURRENCY, batch.length) }, readNext));
+            return results.filter(info => info?.file_name);
+        };
+
+        if (!hasLimit) {
+            return response.json(await readBatch(allFiles));
         }
 
-        /** @type {(import('./chats.js').ChatInfo|null)[]} */
-        const backupModels = new Array(files.length).fill(null);
-        let nextIndex = 0;
-        const readNext = async () => {
-            while (nextIndex < files.length) {
-                const index = nextIndex++;
-                const { name, merged } = files[index];
-                if (merged) {
-                    const { chat_items, mes, last_mes } = merged;
-                    backupModels[index] = { file_id: path.parse(name).name, file_name: name, file_size: formatBytes(files[index].size), chat_items, mes, last_mes };
-                    continue;
-                }
-                try {
-                    backupModels[index] = await getChatInfo(path.join(request.user.directories.backups, files[index].name));
-                } catch (error) {
-                    console.warn('Could not read chat backup', name, error.message);
-                    // Listed anyway, so that it can be deleted and clients know that there are more backups after this page
-                    backupModels[index] = {
-                        file_id: path.parse(name).name, file_name: name, file_size: formatBytes(files[index].size),
-                        chat_items: 0, mes: '[The backup could not be read]', last_mes: files[index].mtimeMs,
-                    };
-                }
-            }
-        };
-        await Promise.all(Array.from({ length: LIST_CONCURRENCY }, readNext));
+        // Refill if any standalone file vanished between listing and reading, so pagination doesn't stop early
+        /** @type {import('./chats.js').ChatInfo[]} */
+        const backupModels = [];
+        while (backupModels.length < limit && cursor < allFiles.length) {
+            const needed = limit - backupModels.length;
+            const batch = allFiles.slice(cursor, cursor + needed);
+            cursor += batch.length;
+            backupModels.push(...await readBatch(batch));
+        }
 
-        return response.json(backupModels.filter(info => info?.file_name));
+        return response.json(backupModels);
     } catch (error) {
         console.error(error);
         return response.sendStatus(500);
@@ -84,23 +105,46 @@ router.post('/chat/download', async (request, response) => {
             return response.sendStatus(400);
         }
 
-        if (!fs.existsSync(filePath)) {
-            const contents = await readChatBackupByName(request.user.directories.backups, path.basename(filePath));
-            if (!contents) {
-                return response.sendStatus(404);
+        const sendFromMerged = async () => {
+            try {
+                const contents = await readChatBackupByName(request.user.directories.backups, path.basename(filePath));
+                if (!contents) {
+                    return response.sendStatus(404);
+                }
+                response.attachment(path.basename(filePath, '.gz'));
+                return response.send(contents);
+            } catch (error) {
+                console.error(error);
+                if (!response.headersSent) {
+                    return response.sendStatus(500);
+                }
             }
-            response.attachment(path.basename(filePath, '.gz'));
-            return response.send(contents);
+        };
+
+        if (!fs.existsSync(filePath)) {
+            return await sendFromMerged();
         }
 
         // Compressed backups are sent decompressed, so they can be viewed and restored like any other chat file
         if (filePath.endsWith('.gz')) {
-            response.attachment(path.basename(filePath, '.gz'));
             const gunzipStream = zlib.createGunzip();
-            // The response is only connected when there is something to send, so that an error can be sent instead
+            let attachmentSet = false;
+            const ensureAttachment = () => {
+                if (!attachmentSet && !response.headersSent) {
+                    attachmentSet = true;
+                    response.attachment(path.basename(filePath, '.gz'));
+                }
+            };
+            gunzipStream.once('data', ensureAttachment);
+            gunzipStream.once('end', ensureAttachment);
             pipeline(fs.createReadStream(filePath), gunzipStream, (error) => {
                 // The file is also closed if the client is gone
                 if (!error || response.destroyed) {
+                    return;
+                }
+                // File may have been merged and unlinked between existsSync and opening the stream
+                if (error.code === 'ENOENT' && !response.headersSent) {
+                    void sendFromMerged();
                     return;
                 }
                 console.error('Could not read chat backup', name, error);
@@ -114,7 +158,17 @@ router.post('/chat/download', async (request, response) => {
             return gunzipStream.pipe(response);
         }
 
-        return response.download(filePath);
+        return response.download(filePath, (error) => {
+            if (!error || response.headersSent || response.destroyed) {
+                return;
+            }
+            if (/** @type {NodeJS.ErrnoException} */ (error).code === 'ENOENT') {
+                void sendFromMerged();
+                return;
+            }
+            console.error('Could not read chat backup', name, error);
+            response.sendStatus(500);
+        });
     } catch (error) {
         console.error(error);
         return response.sendStatus(500);

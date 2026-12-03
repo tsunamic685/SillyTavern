@@ -86,6 +86,31 @@ describe('/backups/chat/get', () => {
         expect(page.map(x => x.file_name)).toEqual([0, 1, 2].map(getName));
         expect(page[1]).toMatchObject({ chat_items: 0, mes: '[The backup could not be read]', last_mes: 9_999_000 });
     });
+
+    test('refills the page when a backup vanishes between listing and reading', async () => {
+        jest.spyOn(console, 'warn').mockImplementation(() => { });
+        const vanishedPath = path.join(directory, getName(1));
+        const origStat = fs.promises.stat;
+        let seenInList = false;
+        const statSpy = jest.spyOn(fs.promises, 'stat').mockImplementation(async (target, ...args) => {
+            if (target === vanishedPath) {
+                if (!seenInList) {
+                    seenInList = true;
+                    return origStat(target, ...args);
+                }
+                const error = new Error('ENOENT');
+                /** @type {any} */ (error).code = 'ENOENT';
+                throw error;
+            }
+            return origStat(target, ...args);
+        });
+        try {
+            const page = await (await post('/backups/chat/get', { limit: 3 })).json();
+            expect(page.map(x => x.file_name)).toEqual([0, 2, 3].map(getName));
+        } finally {
+            statSpy.mockRestore();
+        }
+    });
 });
 
 describe('/backups/chat/download', () => {
@@ -96,10 +121,12 @@ describe('/backups/chat/download', () => {
         expect(await response.text()).toContain('"mes":"Message 0"');
     });
 
-    test('reports unreadable backups', async () => {
+    test('reports unreadable backups without sending an attachment header', async () => {
         jest.spyOn(console, 'error').mockImplementation(() => { });
         fs.writeFileSync(path.join(directory, getName(0)), 'not compressed');
-        expect((await post('/backups/chat/download', { name: getName(0) })).status).toBe(500);
+        const response = await post('/backups/chat/download', { name: getName(0) });
+        expect(response.status).toBe(500);
+        expect(response.headers.get('content-disposition')).toBeNull();
     });
 
     test('closes the file if the download is aborted', async () => {
