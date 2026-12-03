@@ -1,4 +1,4 @@
-import { beforeAll, afterAll, beforeEach, afterEach, describe, test, expect } from '@jest/globals';
+import { beforeAll, afterAll, beforeEach, afterEach, describe, test, expect, jest } from '@jest/globals';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -184,6 +184,18 @@ describe('Chat search', () => {
         expect(await search('story dragon')).toEqual(['My dragon story', 'text']);
     });
 
+    test('names of chats are matched like messages', async () => {
+        writeChat('She walked', ['Nothing']);
+        writeChat('the old door', ['Nothing']);
+        expect(await search('*She* walked')).toEqual(['She walked']);
+        expect(await search('"the old door;"')).toEqual(['the old door']);
+        // A name with the words in another order is only found if no message has the sentence
+        writeChat('walked she', ['Nothing']);
+        expect(await search('she walked')).toEqual(['She walked', 'walked she']);
+        writeChat('message', ['Then she walked away.']);
+        expect(await search('she walked')).toEqual(['She walked', 'message']);
+    });
+
     test('only messages are searched', async () => {
         writeChat('chat', ['Text']);
         expect(await search('secret sentence')).toEqual([]);
@@ -215,24 +227,89 @@ describe('Chat search', () => {
             seed = (seed * 48271) % 2147483647;
             return seed % max;
         };
-        const makeText = (/** @type {number} */ count) => Array.from({ length: count }, () => words[random(words.length)]).join([' ', ', ', ' *'][random(3)]);
-        const filePath = path.join(root, 'chat.jsonl');
-        let found = 0;
+        const pickWords = (/** @type {number} */ count) => Array.from({ length: count }, () => words[random(words.length)]);
+        const joinWords = (/** @type {string[]} */ list) => list.join([' ', ', ', ' *'][random(3)]);
+        /** @type {number[]} How many chats had each rank */
+        const found = [0, 0, 0];
 
         for (let i = 0; i < 300; i++) {
-            const messages = Array.from({ length: 1 + random(4) }, () => makeText(1 + random(8)));
+            const messageWords = Array.from({ length: 1 + random(4) }, () => pickWords(1 + random(8)));
+            const messages = messageWords.map(joinWords);
             const escapeLines = random(3) === 0;
+            // A new file each time, as cached data is only renewed when the size or the modification time changes
+            const filePath = path.join(root, `chat ${i}.jsonl`);
             fs.writeFileSync(filePath, serialize(messages, text => escapeLines ? text.replace(/[^\x20-\x7E]/g, x => `\\u${x.charCodeAt(0).toString(16).padStart(4, '0')}`) : text));
 
-            for (const matcher of chats.createSentenceQueries(makeText(2 + random(2)))) {
-                const expected = messages.some(x => matcher.matchMessage(x.toLowerCase()));
-                found += Number(expected);
-                // With the metadata, the file is read line by line
-                for (const withMetadata of [false, false, true]) {
-                    expect((await chats.getChatInfo(filePath, {}, withMetadata, matcher)).match).toBe(expected);
-                }
+            // Half of the queries are words that follow each other in a message, with other words added if it's too short
+            const source = messageWords[random(messageWords.length)];
+            const start = random(source.length);
+            const length = 2 + random(2);
+            const fromMessage = [...source.slice(start, start + length), ...pickWords(length)].slice(0, length);
+            const matcher = chats.createSentenceQuery([fromMessage, pickWords(length)][i % 2].join(' '));
+            expect(matcher).not.toBeNull();
+            const expected = Math.max(0, ...messages.map(x => matcher.rankMessage(x.toLowerCase())));
+            found[expected]++;
+            // With the metadata, the file is read line by line
+            for (const withMetadata of [false, false, true]) {
+                const info = await chats.getChatInfo(filePath, {}, withMetadata, matcher);
+                expect(info.match_rank).toBe(expected);
+                expect(info.match).toBe(expected > 0);
             }
         }
-        expect(found).toBeGreaterThan(20);
+        expect(found[1]).toBeGreaterThan(10);
+        expect(found[2]).toBeGreaterThan(10);
+    });
+
+    test('repeated symbols do not cause catastrophic backtracking', () => {
+        const query = chats.createSentenceQuery(`${'= '.repeat(25)}x`);
+        expect(query).not.toBeNull();
+        const divider = `${'='.repeat(20_000)} y x`;
+        const start = performance.now();
+        expect(query.rankMessage(divider)).toBe(1);
+        expect(performance.now() - start).toBeLessThan(100);
+        expect(query.rankMessage(`${'='.repeat(50)} x`)).toBe(2);
+
+        const heartQuery = chats.createSentenceQuery('a \u2764 b');
+        expect(heartQuery.rankMessage('a \u2764\uFE0F\u2764 b')).toBe(2);
+        expect(heartQuery.rankMessage('a \u2764\uFE0F b')).toBe(1);
+    });
+
+    test('whitespace-only queries use cached summaries without streaming files', async () => {
+        writeChat('one', ['Hello world']);
+        writeChat('two', ['Another message']);
+        expect(await search('')).toEqual(['one', 'two']);
+
+        const streamSpy = jest.spyOn(fs, 'createReadStream');
+        try {
+            expect(await search('   ')).toEqual(['one', 'two']);
+            expect(streamSpy).not.toHaveBeenCalled();
+        } finally {
+            streamSpy.mockRestore();
+        }
+    });
+
+    test('saving a chat with the same size invalidates cached summary and search index', async () => {
+        const filePath = path.join(root, 'chats', 'Test', 'same-size.jsonl');
+        await chats.trySaveChat(
+            [{ chat_metadata: {}, user_name: 'User' }, { name: 'Char', mes: 'alpha beta' }],
+            filePath,
+            true,
+            'test',
+            'Test',
+            path.join(root, 'backups'),
+        );
+        expect(await search('alpha beta')).toEqual(['same-size']);
+
+        // Overwrite with identical byte length via trySaveChat within the same timestamp tick
+        await chats.trySaveChat(
+            [{ chat_metadata: {}, user_name: 'User' }, { name: 'Char', mes: 'gamma delt' }],
+            filePath,
+            true,
+            'test',
+            'Test',
+            path.join(root, 'backups'),
+        );
+        expect(await search('alpha beta')).toEqual([]);
+        expect(await search('gamma delt')).toEqual(['same-size']);
     });
 });
