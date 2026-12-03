@@ -184,6 +184,18 @@ describe('Chat search', () => {
         expect(await search('story dragon')).toEqual(['My dragon story', 'text']);
     });
 
+    test('names of chats are matched like messages', async () => {
+        writeChat('She walked', ['Nothing']);
+        writeChat('the old door', ['Nothing']);
+        expect(await search('*She* walked')).toEqual(['She walked']);
+        expect(await search('"the old door;"')).toEqual(['the old door']);
+        // A name with the words in another order is only found if no message has the sentence
+        writeChat('walked she', ['Nothing']);
+        expect(await search('she walked')).toEqual(['She walked', 'walked she']);
+        writeChat('message', ['Then she walked away.']);
+        expect(await search('she walked')).toEqual(['She walked', 'message']);
+    });
+
     test('only messages are searched', async () => {
         writeChat('chat', ['Text']);
         expect(await search('secret sentence')).toEqual([]);
@@ -215,24 +227,36 @@ describe('Chat search', () => {
             seed = (seed * 48271) % 2147483647;
             return seed % max;
         };
-        const makeText = (/** @type {number} */ count) => Array.from({ length: count }, () => words[random(words.length)]).join([' ', ', ', ' *'][random(3)]);
-        const filePath = path.join(root, 'chat.jsonl');
-        let found = 0;
+        const pickWords = (/** @type {number} */ count) => Array.from({ length: count }, () => words[random(words.length)]);
+        const joinWords = (/** @type {string[]} */ list) => list.join([' ', ', ', ' *'][random(3)]);
+        /** @type {number[]} How many chats had each rank */
+        const found = [0, 0, 0];
 
         for (let i = 0; i < 300; i++) {
-            const messages = Array.from({ length: 1 + random(4) }, () => makeText(1 + random(8)));
+            const messageWords = Array.from({ length: 1 + random(4) }, () => pickWords(1 + random(8)));
+            const messages = messageWords.map(joinWords);
             const escapeLines = random(3) === 0;
+            // A new file each time, as cached data is only renewed when the size or the modification time changes
+            const filePath = path.join(root, `chat ${i}.jsonl`);
             fs.writeFileSync(filePath, serialize(messages, text => escapeLines ? text.replace(/[^\x20-\x7E]/g, x => `\\u${x.charCodeAt(0).toString(16).padStart(4, '0')}`) : text));
 
-            for (const matcher of chats.createSentenceQueries(makeText(2 + random(2)))) {
-                const expected = messages.some(x => matcher.matchMessage(x.toLowerCase()));
-                found += Number(expected);
-                // With the metadata, the file is read line by line
-                for (const withMetadata of [false, false, true]) {
-                    expect((await chats.getChatInfo(filePath, {}, withMetadata, matcher)).match).toBe(expected);
-                }
+            // Half of the queries are words that follow each other in a message, with other words added if it's too short
+            const source = messageWords[random(messageWords.length)];
+            const start = random(source.length);
+            const length = 2 + random(2);
+            const fromMessage = [...source.slice(start, start + length), ...pickWords(length)].slice(0, length);
+            const matcher = chats.createSentenceQuery([fromMessage, pickWords(length)][i % 2].join(' '));
+            expect(matcher).not.toBeNull();
+            const expected = Math.max(0, ...messages.map(x => matcher.rankMessage(x.toLowerCase())));
+            found[expected]++;
+            // With the metadata, the file is read line by line
+            for (const withMetadata of [false, false, true]) {
+                const info = await chats.getChatInfo(filePath, {}, withMetadata, matcher);
+                expect(info.match_rank).toBe(expected);
+                expect(info.match).toBe(expected > 0);
             }
         }
-        expect(found).toBeGreaterThan(20);
+        expect(found[1]).toBeGreaterThan(10);
+        expect(found[2]).toBeGreaterThan(10);
     });
 });
