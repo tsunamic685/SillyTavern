@@ -22,7 +22,8 @@ export let openRouterModels = [];
 
 /**
  * List of OpenRouter providers.
- * @type {string[]}
+ * Entries are provider names, or `{ value, label }` when the UI label differs from the API provider name.
+ * @type {(string | { value: string, label: string })[]}
  */
 const OPENROUTER_PROVIDERS = [
     // Providers endpoint: https://openrouter.ai/api/v1/providers
@@ -59,8 +60,8 @@ const OPENROUTER_PROVIDERS = [
     'Fireworks',
     'Friendli',
     'GMICloud',
-    'Google',
     'Google AI Studio',
+    { value: 'Google', label: 'Google Vertex' },
     'Groq',
     'Hyperbolic',
     'Inception',
@@ -203,8 +204,12 @@ const NANOGPT_PROVIDERS = [
         'label': 'Lilac',
     },
     {
+        'id': 'googlenative',
+        'label': 'Google AI Studio',
+    },
+    {
         'id': 'google',
-        'label': 'Google',
+        'label': 'Google Vertex',
     },
     {
         'id': 'groq',
@@ -347,6 +352,18 @@ const OPENROUTER_PROVIDER_WARNING_SELECTORS = {
     },
 };
 
+/** @type {Record<string, string[]>} */
+const OPENROUTER_PROVIDER_ALIASES = {
+    'Google': ['Google', 'Google Vertex', 'google-vertex'],
+    'Google AI Studio': ['Google AI Studio', 'google-ai-studio'],
+};
+
+/** @type {Record<string, string[]>} */
+const NANOGPT_PROVIDER_ALIASES = {
+    'google': ['google', 'google-vertex'],
+    'googlenative': ['googlenative', 'google-ai-studio'],
+};
+
 export function updateOpenRouterProvidersWarning(providersSelector) {
     const $providers = $(providersSelector);
 
@@ -403,7 +420,9 @@ export async function syncOpenRouterProvidersForModel(modelId, providersSelector
         }
 
         $providers.find('option').each(function () {
-            const isAvailable = providerNames.includes($(this).val());
+            const value = String($(this).val() ?? '');
+            const matches = OPENROUTER_PROVIDER_ALIASES[value] ?? [value];
+            const isAvailable = matches.some(name => providerNames.includes(name));
             $(this).prop('disabled', !isAvailable);
         });
 
@@ -454,8 +473,9 @@ export async function syncNanoGptProvidersForModel(modelId, providersSelector) {
         }
 
         $providers.find('option').each(function () {
-            const value = $(this).val();
-            const isAvailable = !value || providerIds.includes(value);
+            const value = String($(this).val() ?? '');
+            const matches = NANOGPT_PROVIDER_ALIASES[value] ?? [value];
+            const isAvailable = !value || matches.some(id => providerIds.includes(id));
             $(this).prop('disabled', !isAvailable);
         });
 
@@ -1402,9 +1422,11 @@ export function initTextGenModels() {
 
     const providersSelect = $('.openrouter_providers');
     for (const provider of OPENROUTER_PROVIDERS) {
+        const value = typeof provider === 'string' ? provider : provider.value;
+        const text = typeof provider === 'string' ? provider : provider.label;
         providersSelect.append($('<option>', {
-            value: provider,
-            text: provider,
+            value,
+            text,
         }));
     }
 
