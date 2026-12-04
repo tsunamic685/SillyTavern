@@ -4,6 +4,7 @@ import { readSecret, SECRET_KEYS } from './secrets.js';
 
 export const router = express.Router();
 const API_NANOGPT = 'https://nano-gpt.com/api';
+const GEMINI_MODEL_PATTERN = /(^|\/)gemini-/i;
 
 /**
  * Parses a numeric API value, returning 0 for missing or invalid values.
@@ -123,13 +124,28 @@ router.post('/models/providers', async (req, res) => {
 
         /** @type {any} */
         const data = await response.json();
-        const providers = Array.isArray(data?.providers)
-            ? data.providers.filter(p => p?.available !== false).map(p => p.provider).filter(Boolean)
-            : [];
+        const providerSet = new Set(
+            Array.isArray(data?.providers)
+                ? data.providers.filter(p => p?.available !== false).map(p => p.provider).filter(Boolean)
+                : [],
+        );
+
+        let supportsProviderSelection = Boolean(data?.supportsProviderSelection);
+        if (supportsProviderSelection && providerSet.size === 0 && typeof data?.officialBaseline?.provider === 'string' && data.officialBaseline.provider) {
+            providerSet.add(data.officialBaseline.provider);
+        }
+
+        // NanoGPT's discovery endpoint omits Google AI Studio (and sometimes Vertex) on Gemini models
+        // even though Gemini supports separate Vertex (`google`) and AI Studio (`googlenative`) routing.
+        if (GEMINI_MODEL_PATTERN.test(String(model))) {
+            supportsProviderSelection = true;
+            providerSet.add('google');
+            providerSet.add('googlenative');
+        }
 
         return res.json({
-            supportsProviderSelection: Boolean(data?.supportsProviderSelection),
-            providers,
+            supportsProviderSelection,
+            providers: [...providerSet],
         });
     } catch (error) {
         console.error(error);
