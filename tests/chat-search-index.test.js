@@ -52,7 +52,7 @@ describe('Chat search index capacity', () => {
 
         // Encountering an oversized chat while the index is empty must not mark the index full
         expect((await chats.getChatInfo(oversized, {}, false, query)).match_rank).toBe(0);
-        expect((await chats.getChatInfo(small, {}, false, query)).match_rank).toBe(2);
+        expect((await chats.getChatInfo(small, {}, false, query)).match_rank).toBe(query.maxRank);
 
         // A non-matching search on `small` should be ruled out by the search index without opening the file
         const openSpy = jest.spyOn(fs.promises, 'open');
@@ -80,11 +80,29 @@ describe('Chat search index capacity', () => {
         await chats.getChatInfo(holder, {}, false, query, { searchedFiles });
         await chats.getChatInfo(tooBig, {}, false, query, { searchedFiles });
         // `tiny` (~200 B) still fits in the remaining ~3 KB free space
-        expect((await chats.getChatInfo(tiny, {}, false, query, { searchedFiles })).match_rank).toBe(2);
+        expect((await chats.getChatInfo(tiny, {}, false, query, { searchedFiles })).match_rank).toBe(query.maxRank);
 
         const openSpy = jest.spyOn(fs.promises, 'open');
         try {
             expect((await chats.getChatInfo(tiny, {}, false, missQuery, { searchedFiles })).match_rank).toBe(0);
+            expect(openSpy).not.toHaveBeenCalled();
+        } finally {
+            openSpy.mockRestore();
+        }
+    });
+
+    test('minRank rules out lower-ranked indexed chats without opening the file', async () => {
+        const noisy = writeChat('noisy', 'She was looking and walking toward the kingdom.');
+        const query = chats.createSearchQuery('king');
+
+        await chats.getChatInfo(noisy);
+        // Prime index entry (`kingdom` gives rank 2: word start)
+        expect((await chats.getChatInfo(noisy, {}, false, query)).match_rank).toBe(2);
+
+        const openSpy = jest.spyOn(fs.promises, 'open');
+        try {
+            // Once a whole-word match (rank 3) is required, the index rules out `noisy` without disk I/O
+            expect((await chats.getChatInfo(noisy, {}, false, query, { minRank: 3 })).match_rank).toBe(0);
             expect(openSpy).not.toHaveBeenCalled();
         } finally {
             openSpy.mockRestore();
