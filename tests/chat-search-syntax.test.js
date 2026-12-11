@@ -740,4 +740,72 @@ describe('Chat syntax search endpoint', () => {
         expect(invalidQueryRes.status).toBe(200);
         expect((await invalidQueryRes.json()).updated).toBe(0);
     });
+
+    test('parses and filters branches and checkpoints via is:, has:parent, branch:, checkpoint:, and parent:', async () => {
+        const parsed = syntax.parseChatSearchQuery('is:branch -is:main has:parent branch:"Forest Arc" -parent:="Other Arc"');
+        expect(parsed.hasSyntax).toBe(true);
+        expect(parsed.invalid).toBe(false);
+        expect(parsed.is).toEqual([
+            { value: 'branch', negated: false },
+            { value: 'branch', negated: false },
+        ]);
+        expect(parsed.has).toEqual([{ value: 'parent', negated: false }]);
+        expect(parsed.branches).toEqual([
+            { value: 'forest arc', negated: false, exact: false },
+            { value: 'other arc', negated: true, exact: true },
+        ]);
+
+        const boolParsed = syntax.parseChatSearchQuery('branch:true checkpoint:false -is:checkpoint is:root');
+        expect(boolParsed.invalid).toBe(false);
+        expect(boolParsed.is).toEqual([
+            { value: 'branch', negated: false },
+            { value: 'branch', negated: true },
+            { value: 'branch', negated: true },
+            { value: 'branch', negated: true },
+        ]);
+
+        const invalidIs = syntax.parseChatSearchQuery('is:unknown');
+        expect(invalidIs.hasSyntax).toBe(true);
+        expect(invalidIs.invalid).toBe(true);
+
+        writeCharChat('Main Story', [
+            { name: 'Elara', is_user: false, mes: 'The dragon slept.', send_date: '2025-05-01T10:00:00Z' },
+        ]);
+        writeCharChat('Main Story - Branch #1', [
+            { name: 'Elara', is_user: false, mes: 'The dragon woke up.', send_date: '2025-05-02T10:00:00Z' },
+        ], { chat_metadata: { main_chat: 'Main Story' } });
+        writeCharChat('Before Boss Fight', [
+            { name: 'Elara', is_user: false, mes: 'The dragon roared.', send_date: '2025-05-03T10:00:00Z' },
+        ], { chat_metadata: { main_chat: 'Main Story' } });
+        writeCharChat('Side Quest', [
+            { name: 'Elara', is_user: false, mes: 'A tavern.', send_date: '2025-05-04T10:00:00Z' },
+        ]);
+        writeCharChat('Side Quest - Checkpoint #1', [
+            { name: 'Elara', is_user: false, mes: 'The dragon appeared in town.', send_date: '2025-05-05T10:00:00Z' },
+        ], { chat_metadata: { main_chat: 'Side Quest' } });
+
+        // Positive & negative branch/checkpoint membership
+        expect(await search('is:branch')).toEqual(['Before Boss Fight', 'Main Story - Branch #1', 'Side Quest - Checkpoint #1']);
+        expect(await search('is:checkpoint')).toEqual(['Before Boss Fight', 'Main Story - Branch #1', 'Side Quest - Checkpoint #1']);
+        expect(await search('has:parent')).toEqual(['Before Boss Fight', 'Main Story - Branch #1', 'Side Quest - Checkpoint #1']);
+        expect(await search('branch:true')).toEqual(['Before Boss Fight', 'Main Story - Branch #1', 'Side Quest - Checkpoint #1']);
+        expect(await search('-is:branch')).toEqual(['Main Story', 'Side Quest']);
+        expect(await search('-is:checkpoint')).toEqual(['Main Story', 'Side Quest']);
+        expect(await search('is:main')).toEqual(['Main Story', 'Side Quest']);
+        expect(await search('is:root')).toEqual(['Main Story', 'Side Quest']);
+        expect(await search('-has:parent')).toEqual(['Main Story', 'Side Quest']);
+        expect(await search('branch:false')).toEqual(['Main Story', 'Side Quest']);
+
+        // Filtering by parent chat name (word-start, exact, and negated)
+        expect(await search('branch:"Main Story"')).toEqual(['Before Boss Fight', 'Main Story - Branch #1']);
+        expect(await search('parent:side')).toEqual(['Side Quest - Checkpoint #1']);
+        expect(await search('checkpoint:="Main Story"')).toEqual(['Before Boss Fight', 'Main Story - Branch #1']);
+        expect(await search('branch:=Main')).toEqual([]);
+        expect(await search('-branch:"Main Story"')).toEqual(['Main Story', 'Side Quest', 'Side Quest - Checkpoint #1']);
+
+        // Combining with text search and bulk tagging
+        expect(await search('-is:branch dragon')).toEqual(['Main Story']);
+        expect(await search('is:branch dragon')).toEqual(['Before Boss Fight', 'Main Story - Branch #1', 'Side Quest - Checkpoint #1']);
+        expect(await search('is:bogus')).toEqual([]);
+    });
 });

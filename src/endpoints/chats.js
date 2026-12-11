@@ -20,6 +20,7 @@ import {
     createParticipantAccumulator,
     finalizeParticipants,
     loadPersonaRegistry,
+    matchesBranchFilters,
     matchesParticipantFilters,
     matchesRangeFilter,
     matchesTagFilters,
@@ -867,13 +868,16 @@ function matchesFileNameSyntax(fileId, syntaxQuery) {
 }
 
 /**
- * Checks whether a chat's summary timestamps, tags, and message count satisfy `created`, `updated`, `messages`, `tag`, and `has:tag` filters.
- * @param {{ createdMs: number, updatedMs: number, chat_items: number, tags?: string[] }} summary Chat summary fields
+ * Checks whether a chat's summary timestamps, tags, branch parent, and message count satisfy `created`, `updated`, `messages`, `tag`, `has:`, `is:`, and `branch:` filters.
+ * @param {{ createdMs: number, updatedMs: number, chat_items: number, tags?: string[], mainChat?: string }} summary Chat summary fields
  * @param {CompiledChatSearch} syntaxQuery Compiled syntax search
  * @returns {boolean}
  */
 function matchesSummarySyntax(summary, syntaxQuery) {
     if (!matchesTagFilters(summary.tags, syntaxQuery.parsed)) {
+        return false;
+    }
+    if (!matchesBranchFilters(summary.mainChat, syntaxQuery.parsed)) {
         return false;
     }
     for (const filter of syntaxQuery.parsed.created) {
@@ -916,6 +920,7 @@ function getFallbackCreatedMs(stats) {
  * @property {number} createdMs - Creation timestamp in epoch ms
  * @property {number} updatedMs - Last message / modification timestamp in epoch ms
  * @property {string[]} tags - Normalized chat tags from `chat_metadata.tags`
+ * @property {string} mainChat - Parent chat name from `chat_metadata.main_chat`, or empty string if not a branch/checkpoint
  * @property {boolean} hasLastLine - Whether the file ended with a non-empty line
  */
 
@@ -1195,6 +1200,7 @@ function createChatSummary(pathToFile, stats, lineCount, lastLine, firstLine = u
         createdMs,
         updatedMs: stats.mtimeMs,
         tags: normalizeChatTags(headerData?.chat_metadata?.tags),
+        mainChat: typeof headerData?.chat_metadata?.main_chat === 'string' ? headerData.chat_metadata.main_chat.trim() : '',
         hasLastLine: !!lastLine,
     };
 
@@ -1911,7 +1917,7 @@ export async function getChatInfo(pathToFile, additionalData = {}, withMetadata 
 
     if (stats.size === 0) {
         if (syntaxQuery) {
-            const emptySummary = { createdMs: getFallbackCreatedMs(stats), updatedMs: stats.mtimeMs, chat_items: 0, tags: [] };
+            const emptySummary = { createdMs: getFallbackCreatedMs(stats), updatedMs: stats.mtimeMs, chat_items: 0, tags: [], mainChat: '' };
             const emptyParticipants = finalizeParticipants(createParticipantAccumulator());
             const filtersMatched = matchesSummarySyntax(emptySummary, syntaxQuery)
                 && matchesParticipantFilters(emptyParticipants, syntaxQuery.parsed, syntaxQuery.personaRegistry);

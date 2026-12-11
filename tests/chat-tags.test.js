@@ -75,6 +75,8 @@ describe('Chat tags colors, library, and persistent filters', () => {
         expect(chatTags.buildFilterQueryFromBuilder('character', 'Elara Vance')).toBe('char:"Elara Vance"');
         expect(chatTags.buildFilterQueryFromBuilder('after', '2025-01-01')).toBe('after:2025-01-01');
         expect(chatTags.buildFilterQueryFromBuilder('untagged', '')).toBe('-has:tag');
+        expect(chatTags.buildFilterQueryFromBuilder('main-only', '')).toBe('-is:branch');
+        expect(chatTags.buildFilterQueryFromBuilder('branches-only', '')).toBe('is:branch');
 
         const storage = createMemoryStorage();
         const charA = chatTags.getChatScopeKey('Seraphina.png', null);
