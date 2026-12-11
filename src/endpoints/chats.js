@@ -388,12 +388,12 @@ const QUERY_SEPARATOR_REGEX = /(?:\s|(?![#%&@])\p{P})+/u;
  */
 const SENTENCE_GAP_STICKY = /(?:[^\p{L}\p{M}\p{N}]\p{M}*)+/uy;
 /** Matches non-whitespace punctuation or symbols between parts of a single token (e.g. don't / don’t, well-known) */
-const TIGHT_GAP_STICKY = /(?:[^\p{L}\p{M}\p{N}\s]\p{M}*)+/uy;
+const TIGHT_GAP_STICKY = /(?:[^\p{L}\p{M}\p{N}\s\0]\p{M}*)+/uy;
 const WORD_CHAR_REGEX = /^[\p{L}\p{M}\p{N}]$/u;
 const MARK_REGEX = /^\p{M}$/u;
 const LETTER_OR_NUMBER_REGEX = /[\p{L}\p{N}]/u;
 /** Scripts that don't separate words with spaces, so word boundaries aren't expected around them */
-const NON_SPACED_SCRIPT_REGEX = /^[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}]$/u;
+const NON_SPACED_SCRIPT_REGEX = /^(?!\p{M})[\p{Script_Extensions=Han}\p{Script_Extensions=Hiragana}\p{Script_Extensions=Katakana}\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}]$/u;
 
 /**
  * Checks whether an index falls in the middle of a UTF-16 surrogate pair.
@@ -453,26 +453,56 @@ function nextCodePointIndex(text, index) {
 }
 
 /**
- * Gets the last Unicode character in `text` that isn't a combining mark.
+ * Checks whether a single Unicode character is a word character in a space-separated script.
+ * @param {string} char Single Unicode character
+ * @returns {boolean}
+ */
+function isSpacedWordChar(char) {
+    return WORD_CHAR_REGEX.test(char) && !NON_SPACED_SCRIPT_REGEX.test(char);
+}
+
+/**
+ * Gets the last Unicode character before `end` in `text` that isn't a combining mark.
  * @param {string} text Text
+ * @param {number} [end=text.length] Code-unit index to search backward from
  * @returns {string}
  */
-function lastBaseCodePointChar(text) {
-    for (let end = text.length; end > 0;) {
-        const char = prevCodePointChar(text, end);
+function prevBaseCodePointChar(text, end = text.length) {
+    for (let index = end; index > 0;) {
+        const char = prevCodePointChar(text, index);
         if (!MARK_REGEX.test(char)) {
             return char;
         }
-        end -= char.length;
+        index -= char.length;
     }
     return '';
+}
+
+/**
+ * Checks whether `pos` is a valid start boundary for a word match in `text`.
+ * @param {string} text Text
+ * @param {number} pos Code-unit index at the start of the match
+ * @param {boolean} needsStartBoundary Whether a preceding spaced word character invalidates the boundary
+ * @param {boolean} startsWithMark Whether the matched word starts with a combining mark
+ * @returns {boolean}
+ */
+function hasStartBoundary(text, pos, needsStartBoundary, startsWithMark) {
+    if (!needsStartBoundary || pos <= 0) {
+        return true;
+    }
+    const prevChar = prevCodePointChar(text, pos);
+    if (startsWithMark) {
+        return !WORD_CHAR_REGEX.test(prevChar);
+    }
+    const prevBaseChar = MARK_REGEX.test(prevChar) ? prevBaseCodePointChar(text, pos - prevChar.length) : prevChar;
+    return !isSpacedWordChar(prevBaseChar);
 }
 
 /**
  * Checks whether `end` is a valid end boundary for a word match in `text`.
  * @param {string} text Text
  * @param {number} end Code-unit index immediately after the match
- * @param {boolean} needsEndBoundary Whether a following word character invalidates the boundary
+ * @param {boolean} needsEndBoundary Whether a following spaced word character invalidates the boundary
  * @returns {boolean}
  */
 function hasEndBoundary(text, end, needsEndBoundary) {
@@ -480,7 +510,10 @@ function hasEndBoundary(text, end, needsEndBoundary) {
         return true;
     }
     const nextChar = codePointCharAt(text, end);
-    return needsEndBoundary ? !WORD_CHAR_REGEX.test(nextChar) : !MARK_REGEX.test(nextChar);
+    if (MARK_REGEX.test(nextChar)) {
+        return false;
+    }
+    return !needsEndBoundary || !isSpacedWordChar(nextChar);
 }
 
 /**
@@ -488,8 +521,9 @@ function hasEndBoundary(text, end, needsEndBoundary) {
  * @typedef {object} WordMeta
  * @property {string} word Lowercase word
  * @property {number} firstLN Index of the first letter or number, or -1 if symbol-only
- * @property {boolean} needsStartBoundary Whether a preceding word character invalidates a word start
- * @property {boolean} needsEndBoundary Whether a following word character invalidates a word end
+ * @property {boolean} startsWithMark Whether the word starts with a combining mark
+ * @property {boolean} needsStartBoundary Whether a preceding spaced word character invalidates a word start
+ * @property {boolean} needsEndBoundary Whether a following spaced word character invalidates a word end
  */
 
 /**
@@ -499,12 +533,13 @@ function hasEndBoundary(text, end, needsEndBoundary) {
  */
 function createWordMeta(word) {
     const firstChar = codePointCharAt(word, 0);
-    const lastBaseChar = lastBaseCodePointChar(word);
+    const lastBaseChar = prevBaseCodePointChar(word);
     return {
         word,
         firstLN: word.search(LETTER_OR_NUMBER_REGEX),
-        needsStartBoundary: WORD_CHAR_REGEX.test(firstChar) && !NON_SPACED_SCRIPT_REGEX.test(firstChar),
-        needsEndBoundary: WORD_CHAR_REGEX.test(lastBaseChar) && !NON_SPACED_SCRIPT_REGEX.test(lastBaseChar),
+        startsWithMark: MARK_REGEX.test(firstChar),
+        needsStartBoundary: isSpacedWordChar(firstChar),
+        needsEndBoundary: isSpacedWordChar(lastBaseChar),
     };
 }
 
@@ -515,14 +550,14 @@ function createWordMeta(word) {
  * @param {WordMeta} meta Word metadata
  * @returns {number}
  */
-function matchWord(text, { word, needsStartBoundary, needsEndBoundary }) {
+function matchWord(text, { word, startsWithMark, needsStartBoundary, needsEndBoundary }) {
     let best = 0;
     for (let pos = text.indexOf(word); pos !== -1; pos = text.indexOf(word, pos + 1)) {
         const end = pos + word.length;
         if (isSurrogateSplit(text, pos) || isSurrogateSplit(text, end)) {
             continue;
         }
-        if (needsStartBoundary && pos > 0 && WORD_CHAR_REGEX.test(prevCodePointChar(text, pos))) {
+        if (!hasStartBoundary(text, pos, needsStartBoundary, startsWithMark)) {
             continue;
         }
         if (hasEndBoundary(text, end, needsEndBoundary)) {
@@ -536,14 +571,17 @@ function matchWord(text, { word, needsStartBoundary, needsEndBoundary }) {
 /**
  * Creates a linear-time matcher that checks whether a text contains `words` in order separated by
  * `gapSticky` (without exponential regex backtracking when symbols or `#%&@` are repeated).
- * Returns 2 if the last word also ends at a word boundary, 1 if the last word is only a prefix, or 0.
+ * Without `allowMidWord`, returns 2 for a whole-word end, 1 for a prefix end, or 0.
+ * With `allowMidWord`, returns 3 for whole-word, 2 for word-start prefix, 1 for mid-word, or 0.
  * @param {string[]} words Lowercase words (at least 2)
  * @param {RegExp} [gapSticky=SENTENCE_GAP_STICKY] Sticky regex matching the gap between words
+ * @param {boolean} [allowMidWord=false] Whether to also report matches without a start boundary as rank 1
  * @returns {(text: string) => number}
  */
-function createSentenceMatcher(words, gapSticky = SENTENCE_GAP_STICKY) {
+function createSentenceMatcher(words, gapSticky = SENTENCE_GAP_STICKY, allowMidWord = false) {
     const wordMeta = words.map(createWordMeta);
     const firstWord = wordMeta[0];
+    const maxScore = allowMidWord ? 3 : 2;
 
     return (text) => {
         let best = 0;
@@ -552,7 +590,8 @@ function createSentenceMatcher(words, gapSticky = SENTENCE_GAP_STICKY) {
                 p0 = text.indexOf(firstWord.word, p0 + 1);
                 continue;
             }
-            if (firstWord.needsStartBoundary && p0 > 0 && WORD_CHAR_REGEX.test(prevCodePointChar(text, p0))) {
+            const atStart = hasStartBoundary(text, p0, firstWord.needsStartBoundary, firstWord.startsWithMark);
+            if (!atStart && (!allowMidWord || best >= 1)) {
                 p0 = text.indexOf(firstWord.word, p0 + 1);
                 continue;
             }
@@ -619,14 +658,15 @@ function createSentenceMatcher(words, gapSticky = SENTENCE_GAP_STICKY) {
                     pos = found;
                 }
             }
-            if (matched === 2) {
-                return 2;
+            const score = matched > 0 ? (allowMidWord ? (atStart ? 1 + matched : 1) : matched) : 0;
+            if (score === maxScore) {
+                return maxScore;
             }
-            if (matched > best) {
-                best = matched;
+            if (score > best) {
+                best = score;
             }
             // If words[0] has no letters/numbers and entered a gap run, no later match in that same gap run can succeed
-            const nextFrom = firstWord.firstLN === -1 && firstGapEnd > p0 ? firstGapEnd : p0 + 1;
+            const nextFrom = firstWord.firstLN === -1 && !firstWord.needsStartBoundary && firstGapEnd > p0 ? firstGapEnd : p0 + 1;
             p0 = text.indexOf(firstWord.word, nextFrom);
         }
         return best;
@@ -696,7 +736,7 @@ export function createSearchQuery(query) {
     if (!/\s/.test(text)) {
         const words = text.split(QUERY_SEPARATOR_REGEX).filter(word => word);
         if (words.length >= 2) {
-            const matchesTight = createSentenceMatcher(words, TIGHT_GAP_STICKY);
+            const matchesTight = createSentenceMatcher(words, TIGHT_GAP_STICKY, true);
             const fragments = [...new Set(words)];
             return {
                 fragments,
@@ -704,11 +744,7 @@ export function createSearchQuery(query) {
                     if (!fragments.every(word => messageText.includes(word))) {
                         return 0;
                     }
-                    const tightMatch = matchesTight(messageText);
-                    if (tightMatch > 0) {
-                        return 1 + tightMatch;
-                    }
-                    return messageText.includes(text) ? 1 : 0;
+                    return matchesTight(messageText) || (messageText.includes(text) ? 1 : 0);
                 },
                 maxRank: 3,
             };
