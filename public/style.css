@@ -4810,8 +4810,8 @@ h5 {
     cursor: pointer;
 }
 
-/* Skip layout and painting of rows outside the view, which keeps long chat lists responsive */
-#select_chat_div .select_chat_block_wrapper {
+/* Skip layout and painting of rows outside the view in classic flat mode (enhanced mode already windows rows) */
+#select_chat_div:not(.enhanced-chat-history) .select_chat_block_wrapper {
     content-visibility: auto;
     contain-intrinsic-size: auto 84px;
 }

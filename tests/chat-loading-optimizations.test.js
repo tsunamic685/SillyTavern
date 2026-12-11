@@ -200,18 +200,18 @@ describe('chat loading backend optimizations', () => {
 });
 
 describe('persistent chatInfoCache on disk', () => {
-    const originalDataRoot = globalThis.DATA_ROOT;
+    const originalDataRoot = global.DATA_ROOT;
     const originalEnvUseDiskCache = process.env.SILLYTAVERN_PERFORMANCE_USEDISKCACHE;
 
     beforeEach(() => {
-        globalThis.DATA_ROOT = rootDir;
+        global.DATA_ROOT = rootDir;
         process.env.SILLYTAVERN_PERFORMANCE_USEDISKCACHE = 'true';
         chatsModule.resetChatInfoCacheForTesting();
     });
 
     afterEach(() => {
         chatsModule.resetChatInfoCacheForTesting();
-        globalThis.DATA_ROOT = originalDataRoot;
+        global.DATA_ROOT = originalDataRoot;
         if (originalEnvUseDiskCache === undefined) {
             delete process.env.SILLYTAVERN_PERFORMANCE_USEDISKCACHE;
         } else {

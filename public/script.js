@@ -11166,7 +11166,12 @@ async function displayChats(searchQuery, currentChat, displayName, avatarImg, se
         if (abortController.signal.aborted) {
             return false;
         }
-        const highlightedRow = await renderChats(page.chats, { hasMore: page.hasMore, isPartial: false, highlightNames });
+        const highlightedRow = await renderChats(page.chats, {
+            hasMore: page.hasMore,
+            isPartial: false,
+            highlightNames,
+            preserveScroll: keepScroll || Boolean(firstBatchChats),
+        });
         if (abortController.signal.aborted) {
             return false;
         }
