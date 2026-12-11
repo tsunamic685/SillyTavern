@@ -209,9 +209,11 @@ describe('Chat search syntax parser', () => {
         expect(syntax.parseChatTimestampMs('2024-07-12@01h31m37s123ms')).toBe(Date.UTC(2024, 6, 12, 1, 31, 37, 123));
         expect(syntax.parseChatTimestampMs('2024-6-5 @14h 56m 50s 682ms')).toBe(Date.UTC(2024, 5, 5, 14, 56, 50, 682));
         expect(syntax.parseChatTimestampMs('June 19, 2023 2:20pm')).toBe(Date.UTC(2023, 5, 19, 14, 20, 0));
+        expect(syntax.parseChatTimestampMs('June 19, 2023 2:20 pm')).toBe(Date.UTC(2023, 5, 19, 14, 20, 0));
         expect(syntax.parseChatTimestampMs('January 1, 2024 12:05am')).toBe(Date.UTC(2024, 0, 1, 0, 5, 0));
         expect(syntax.parseChatTimestampMs('December 31, 2024 12:30pm')).toBe(Date.UTC(2024, 11, 31, 12, 30, 0));
         expect(syntax.parseChatTimestampMs('invalid')).toBeNull();
+        expect(syntax.parseChatTimestampMs('hello 5')).toBeNull();
     });
 });
 
@@ -628,5 +630,27 @@ describe('Chat syntax search endpoint', () => {
         expect((await setTags({ avatar_url: 'Test.png', file_name: 'missing', tags: ['x'] })).status).toBe(404);
         expect((await setTags({ avatar_url: 'Test.png', file_name: 'arc-1', tags: 'not-array' })).status).toBe(400);
         expect((await setTags({ avatar_url: '../escape.png', file_name: 'arc-1', tags: ['x'] })).status).toBe(400);
+        expect((await setTags({ avatar_url: 'Test.png', file_name: '.jsonl', tags: ['x'] })).status).toBe(400);
+        expect((await setTags({ avatar_url: 'Test.png', file_name: '/', tags: ['x'] })).status).toBe(400);
+    });
+
+    test('avoids mid-word false positives for tag:, char:, persona:, and from:', async () => {
+        writeCharChat('nsfw-serena', [
+            { name: 'Serena', is_user: false, mes: 'Hello.', send_date: '2025-05-01T10:00:00Z' },
+            { name: 'Paladin', is_user: true, mes: 'Greetings.', send_date: '2025-05-01T10:01:00Z' },
+        ], { chat_metadata: { tags: ['NSFW', '新東京'] } });
+        writeCharChat('sfw-ren', [
+            { name: 'Ren Takahashi', is_user: false, mes: 'Hello.', send_date: '2025-05-02T10:00:00Z' },
+            { name: 'Al Vance', is_user: true, mes: 'Greetings.', send_date: '2025-05-02T10:01:00Z' },
+        ], { chat_metadata: { tags: ['SFW'] } });
+
+        expect(await search('tag:sfw')).toEqual(['sfw-ren']);
+        expect(await search('-tag:sfw')).toEqual(['nsfw-serena']);
+        expect(await search('tag:東京')).toEqual(['nsfw-serena']);
+        expect(await search('char:Ren')).toEqual(['sfw-ren']);
+        expect(await search('char:Takahashi')).toEqual(['sfw-ren']);
+        expect(await search('persona:Al')).toEqual(['sfw-ren']);
+        expect(await search('persona:Vance')).toEqual(['sfw-ren']);
+        expect(await search('from:Ren')).toEqual(['sfw-ren']);
     });
 });

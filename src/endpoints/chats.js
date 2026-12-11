@@ -3093,6 +3093,11 @@ router.post('/tags', validateAvatarUrlMiddleware, function (request, response) {
         }
 
         const chatFileName = file_name.endsWith('.jsonl') ? file_name : `${file_name}.jsonl`;
+        const sanitizedFileName = sanitize(chatFileName);
+        if (!sanitizedFileName || !sanitizedFileName.endsWith('.jsonl') || sanitizedFileName === '.jsonl') {
+            return response.status(400).json({ error: 'Invalid file_name' });
+        }
+
         const baseDir = isGroup
             ? request.user.directories.groupChats
             : path.join(request.user.directories.chats, String(avatar_url).replace('.png', ''));
@@ -3101,13 +3106,22 @@ router.post('/tags', validateAvatarUrlMiddleware, function (request, response) {
             return response.sendStatus(400);
         }
 
-        const chatFilePath = path.join(baseDir, sanitize(chatFileName));
+        const chatFilePath = path.join(baseDir, sanitizedFileName);
         const parentBoundary = isGroup ? request.user.directories.groupChats : request.user.directories.chats;
         if (!isPathUnderParent(parentBoundary, chatFilePath)) {
             return response.sendStatus(400);
         }
 
-        if (!fs.existsSync(chatFilePath)) {
+        let fileStats;
+        try {
+            fileStats = fs.statSync(chatFilePath);
+        } catch (err) {
+            if (err.code === 'ENOENT') {
+                return response.status(404).json({ error: 'Chat file not found' });
+            }
+            throw err;
+        }
+        if (!fileStats.isFile()) {
             return response.status(404).json({ error: 'Chat file not found' });
         }
 
