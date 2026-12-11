@@ -1,0 +1,513 @@
+import { beforeAll, afterAll, beforeEach, afterEach, describe, test, expect, jest } from '@jest/globals';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import zlib from 'node:zlib';
+import express from 'express';
+
+process.env.SILLYTAVERN_BACKUPS_CHAT_ENABLED = 'false';
+process.env.SILLYTAVERN_BACKUPS_CHAT_MAXTOTALBACKUPS = '-1';
+process.env.SILLYTAVERN_BACKUPS_CHAT_THROTTLEINTERVAL = '0';
+process.env.SILLYTAVERN_BACKUPS_CHAT_CHECKINTEGRITY = 'true';
+process.env.SILLYTAVERN_PERFORMANCE_CHATSEARCHINDEXCAPACITY = '10mb';
+
+/** @type {import('../src/chat-search-syntax.js')} */
+let syntax;
+/** @type {import('../src/endpoints/chats.js')} */
+let chats;
+let root;
+let server;
+
+/**
+ * Serializes a chat file from a header object and message objects.
+ * @param {object} header Chat header object
+ * @param {object[]} messages Message objects
+ * @returns {string}
+ */
+function serializeChat(header, messages) {
+    return [header, ...messages].map(x => JSON.stringify(x)).join('\n');
+}
+
+/**
+ * Writes a character chat file for the test character `Test`.
+ * @param {string} name Chat file name without `.jsonl`
+ * @param {object[]} messages Message objects
+ * @param {object} [header] Optional header overrides
+ * @returns {string} Full file path
+ */
+function writeCharChat(name, messages, header = {}) {
+    const filePath = path.join(root, 'chats', 'Test', `${name}.jsonl`);
+    const fullHeader = { chat_metadata: {}, user_name: 'unused', character_name: 'unused', ...header };
+    fs.writeFileSync(filePath, serializeChat(fullHeader, messages));
+    return filePath;
+}
+
+/**
+ * Writes a group and its chat files.
+ * @param {string} groupId Group ID
+ * @param {Record<string, { header?: object, messages: object[] }>} chatMap Map of chat ID to chat data
+ */
+function writeGroup(groupId, chatMap) {
+    const chatIds = Object.keys(chatMap);
+    fs.writeFileSync(path.join(root, 'groups', `${groupId}.json`), JSON.stringify({ id: groupId, name: 'Party', chats: chatIds }));
+    for (const [chatId, { header = {}, messages }] of Object.entries(chatMap)) {
+        const fullHeader = { chat_metadata: {}, user_name: 'unused', character_name: 'unused', ...header };
+        fs.writeFileSync(path.join(root, 'groupChats', `${chatId}.jsonl`), serializeChat(fullHeader, messages));
+    }
+}
+
+/**
+ * Writes `settings.json` in the test user root directory.
+ * @param {Record<string, string>} personas Map of avatar filename to persona name
+ * @param {Record<string, { title?: string, description?: string }>} [descriptions] Optional persona descriptions
+ */
+function writeSettings(personas, descriptions = {}) {
+    fs.writeFileSync(path.join(root, 'settings.json'), JSON.stringify({
+        power_user: {
+            personas,
+            persona_descriptions: descriptions,
+        },
+    }));
+}
+
+/**
+ * Searches chats twice (cold cache then warm cache) and asserts both return the same sorted chat names.
+ * @param {string} query Search query
+ * @param {object} [options] Additional request body options
+ * @returns {Promise<string[]>}
+ */
+async function search(query, options = {}) {
+    const results = [];
+    for (let i = 0; i < 2; i++) {
+        const response = await fetch(`http://127.0.0.1:${server.address().port}/chats/search`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ query, avatar_url: 'Test.png', ...options }),
+        });
+        expect(response.status).toBe(200);
+        results.push((await response.json()).map(x => x.file_name).sort());
+    }
+    expect(results[1]).toEqual(results[0]);
+    return results[0];
+}
+
+beforeAll(async () => {
+    syntax = await import('../src/chat-search-syntax.js');
+    chats = await import('../src/endpoints/chats.js');
+    const app = express();
+    app.use(express.json());
+    app.use((request, _response, next) => {
+        request.user = {
+            profile: { handle: 'test' },
+            directories: {
+                root,
+                chats: path.join(root, 'chats'),
+                groups: path.join(root, 'groups'),
+                groupChats: path.join(root, 'groupChats'),
+            },
+        };
+        next();
+    });
+    app.use('/chats', chats.router);
+    await new Promise(resolve => {
+        server = app.listen(0, '127.0.0.1', () => resolve());
+    });
+});
+
+afterAll(async () => {
+    await new Promise(resolve => server.close(resolve));
+});
+
+beforeEach(() => {
+    root = fs.mkdtempSync(path.join(os.tmpdir(), 'st-chat-search-syntax-'));
+    for (const directory of ['chats/Test', 'groups', 'groupChats']) {
+        fs.mkdirSync(path.join(root, directory), { recursive: true });
+    }
+});
+
+afterEach(() => {
+    fs.rmSync(root, { recursive: true, force: true });
+});
+
+describe('Chat search syntax parser', () => {
+    test('leaves plain text queries untouched when no syntax is present', () => {
+        for (const plain of [
+            'hello world',
+            '12:30 meeting',
+            'https://example.com/path',
+            'unknown:value',
+            'well-known - something --flag',
+            'the old door; "Don\'t," he said',
+            '"char:Alice"',
+            '"after:2025-01-01"',
+        ]) {
+            const parsed = syntax.parseChatSearchQuery(plain);
+            expect(parsed.hasSyntax).toBe(false);
+            expect(parsed.invalid).toBe(false);
+            expect(parsed.text).toBe(plain);
+        }
+    });
+
+    test('parses quoted values, aliases, negations, and incomplete filters', () => {
+        const parsed = syntax.parseChatSearchQuery('char:"Elara Vance" -persona:\'Sir Arthur\' from:Narrator name:"Act \\"1\\"" after: -dragon -"bad ending" castle');
+        expect(parsed.hasSyntax).toBe(true);
+        expect(parsed.invalid).toBe(false);
+        expect(parsed.characters).toEqual([{ value: 'elara vance', negated: false }]);
+        expect(parsed.personas).toEqual([{ value: 'sir arthur', negated: true }]);
+        expect(parsed.speakers).toEqual([{ value: 'narrator', negated: false }]);
+        expect(parsed.names).toEqual([{ value: 'act "1"', negated: false }]);
+        expect(parsed.created).toEqual([]);
+        expect(parsed.excludedTexts).toEqual(['dragon', 'bad ending']);
+        expect(parsed.text).toBe('castle');
+    });
+
+    test('marks invalid dates and message counts as invalid', () => {
+        for (const bad of ['after:notadate', 'before:2025-02-30', 'created:2025-13-01', 'created:..', 'messages:abc', 'messages:-3', 'messages:..']) {
+            const parsed = syntax.parseChatSearchQuery(bad);
+            expect(parsed.hasSyntax).toBe(true);
+            expect(parsed.invalid).toBe(true);
+        }
+    });
+
+    test('parses calendar dates, ranges, relative durations, and timezone offsets', () => {
+        const now = Date.UTC(2026, 2, 31, 12, 0, 0); // 2026-03-31T12:00:00Z
+
+        const afterDay = syntax.parseChatSearchQuery('after:2025-05-10', { now, tzOffsetMinutes: 0 });
+        expect(afterDay.created[0]).toMatchObject({ min: Date.UTC(2025, 4, 11), minInclusive: true, max: null, negated: false });
+
+        const sinceDay = syntax.parseChatSearchQuery('since:2025-05-10', { now, tzOffsetMinutes: 0 });
+        expect(sinceDay.created[0]).toMatchObject({ min: Date.UTC(2025, 4, 10), minInclusive: true, max: null });
+
+        const beforeDay = syntax.parseChatSearchQuery('before:2025-05-10', { now, tzOffsetMinutes: 0 });
+        expect(beforeDay.created[0]).toMatchObject({ min: null, max: Date.UTC(2025, 4, 10), maxInclusive: false });
+
+        // UTC+11 (tzOffsetMinutes = -660): local 2025-05-10 00:00 is 2025-05-09T13:00:00Z
+        const onSydney = syntax.parseChatSearchQuery('on:2025-05-10', { now, tzOffsetMinutes: -660 });
+        expect(onSydney.created[0]).toMatchObject({
+            min: Date.UTC(2025, 4, 9, 13, 0, 0),
+            max: Date.UTC(2025, 4, 10, 13, 0, 0),
+        });
+
+        // Relative 1m from March 31 clamps cleanly to Feb 28
+        const oneMonth = syntax.parseChatSearchQuery('after:1m', { now, tzOffsetMinutes: 0 });
+        expect(oneMonth.created[0].min).toBe(Date.UTC(2026, 1, 28, 12, 0, 0));
+
+        // Explicit range
+        const range = syntax.parseChatSearchQuery('created:2025-01..2025-03', { now, tzOffsetMinutes: 0 });
+        expect(range.created[0]).toMatchObject({
+            min: Date.UTC(2025, 0, 1),
+            minInclusive: true,
+            max: Date.UTC(2025, 3, 1),
+            maxInclusive: false,
+        });
+    });
+
+    test('parses SillyTavern timestamp formats accurately', () => {
+        expect(syntax.parseChatTimestampMs(1700000000000)).toBe(1700000000000);
+        expect(syntax.parseChatTimestampMs('1700000000000')).toBe(1700000000000);
+        expect(syntax.parseChatTimestampMs('2025-05-10T14:30:00.000Z')).toBe(Date.UTC(2025, 4, 10, 14, 30, 0));
+        expect(syntax.parseChatTimestampMs('2024-07-12@01h31m37s123ms')).toBe(Date.UTC(2024, 6, 12, 1, 31, 37, 123));
+        expect(syntax.parseChatTimestampMs('2024-6-5 @14h 56m 50s 682ms')).toBe(Date.UTC(2024, 5, 5, 14, 56, 50, 682));
+        expect(syntax.parseChatTimestampMs('June 19, 2023 2:20pm')).toBe(Date.UTC(2023, 5, 19, 14, 20, 0));
+        expect(syntax.parseChatTimestampMs('January 1, 2024 12:05am')).toBe(Date.UTC(2024, 0, 1, 0, 5, 0));
+        expect(syntax.parseChatTimestampMs('December 31, 2024 12:30pm')).toBe(Date.UTC(2024, 11, 31, 12, 30, 0));
+        expect(syntax.parseChatTimestampMs('invalid')).toBeNull();
+    });
+});
+
+describe('Chat syntax search endpoint', () => {
+    test('filters group chats and character chats by char: / character:', async () => {
+        writeGroup('party-1', {
+            'tavern': {
+                messages: [
+                    { name: 'Alice', is_user: false, original_avatar: 'alice_card.png', mes: 'Welcome to the tavern.', send_date: '2025-03-01T10:00:00Z' },
+                    { name: 'Bob', is_user: false, force_avatar: '/thumbnail?type=avatar&file=bob_warrior.png', mes: 'I brought the map.', send_date: '2025-03-01T10:05:00Z' },
+                ],
+            },
+            'forest': {
+                messages: [
+                    { name: 'Alice', is_user: false, original_avatar: 'alice_card.png', mes: 'The dragon sleeps ahead.', send_date: '2025-03-02T10:00:00Z' },
+                    { name: 'Charlie', is_user: false, is_system: true, mes: 'Hidden scouting report.', send_date: '2025-03-02T10:02:00Z' },
+                    { name: 'System', is_user: false, is_system: true, extra: { type: 'generic' }, force_avatar: 'img/five.png', mes: 'Scene changed.', send_date: '2025-03-02T10:03:00Z' },
+                ],
+            },
+            'solo-bob': {
+                messages: [
+                    { name: 'Bob', is_user: false, mes: 'Just patrolling the castle.', send_date: '2025-03-03T10:00:00Z' },
+                ],
+            },
+        });
+
+        expect(await search('char:Alice', { group_id: 'party-1', avatar_url: null })).toEqual(['forest', 'tavern']);
+        expect(await search('character:Alice char:Bob', { group_id: 'party-1', avatar_url: null })).toEqual(['tavern']);
+        expect(await search('char:Alice -char:Bob', { group_id: 'party-1', avatar_url: null })).toEqual(['forest']);
+        // Avatar stem and exact filename matching without false `.png` hits
+        expect(await search('char:bob_warrior', { group_id: 'party-1', avatar_url: null })).toEqual(['tavern']);
+        expect(await search('char:alice_card.png', { group_id: 'party-1', avatar_url: null })).toEqual(['forest', 'tavern']);
+        expect(await search('char:png', { group_id: 'party-1', avatar_url: null })).toEqual([]);
+        // Hidden character message matches char:, while pure system note matches from: but not char:
+        expect(await search('char:Charlie', { group_id: 'party-1', avatar_url: null })).toEqual(['forest']);
+        expect(await search('char:System', { group_id: 'party-1', avatar_url: null })).toEqual([]);
+        expect(await search('from:System', { group_id: 'party-1', avatar_url: null })).toEqual(['forest']);
+        // Combining char: with text matches across messages in the chat
+        expect(await search('char:Bob tavern', { group_id: 'party-1', avatar_url: null })).toEqual(['tavern']);
+    });
+
+    test('filters chats by persona: across locked metadata, user messages, and settings.json', async () => {
+        writeSettings(
+            { 'knight.png': 'Sir Arthur', 'mage.png': 'Lyra' },
+            { 'knight.png': { title: 'Paladin of Dawn' } },
+        );
+
+        // Chat with locked persona in header only (no user messages yet)
+        writeCharChat('locked-only', [
+            { name: 'Seraphina', is_user: false, mes: 'Greetings, traveler! Beware the dragon.', send_date: '2025-04-01T10:00:00Z' },
+        ], { chat_metadata: { persona: 'knight.png' } });
+
+        // Chat without locked persona, using user messages with persona name & force_avatar
+        writeCharChat('user-messages', [
+            { name: 'Seraphina', is_user: false, mes: 'Hello there.', send_date: '2025-04-02T10:00:00Z' },
+            { name: 'Lyra', is_user: true, force_avatar: '/thumbnail?type=persona&file=mage.png', mes: 'I cast a spell.', send_date: '2025-04-02T10:05:00Z' },
+        ]);
+
+        // Legacy chat with user_name in header and chat name matching "dragon"
+        writeCharChat('dragon legacy', [
+            { name: 'Seraphina', is_user: false, mes: 'An old memory.', send_date: '2025-04-03T10:00:00Z' },
+        ], { user_name: 'Marcus' });
+
+        // Match locked persona by resolved name, title, and avatar stem
+        expect(await search('persona:"Sir Arthur"')).toEqual(['locked-only']);
+        expect(await search('persona:Paladin')).toEqual(['locked-only']);
+        expect(await search('persona:knight')).toEqual(['locked-only']);
+
+        // Match user message persona and legacy header user_name
+        expect(await search('persona:Lyra')).toEqual(['user-messages']);
+        expect(await search('persona:Marcus')).toEqual(['dragon legacy']);
+
+        // Negation
+        expect(await search('-persona:Lyra')).toEqual(['dragon legacy', 'locked-only']);
+
+        // Combining persona: with text finds character messages in that persona's chat and rejects non-matching chat names
+        expect(await search('persona:"Sir Arthur" dragon')).toEqual(['locked-only']);
+        expect(await search('persona:Marcus dragon')).toEqual(['dragon legacy']);
+
+        // Renaming a persona in settings.json immediately reflects in persona: searches
+        const renamedPath = path.join(root, 'settings.json');
+        writeSettings({ 'knight.png': 'King Arthur', 'mage.png': 'Lyra' });
+        // Bump mtime to guarantee stat change even within the same millisecond
+        const future = Date.now() / 1000 + 5;
+        fs.utimesSync(renamedPath, future, future);
+        expect(await search('persona:"King Arthur"')).toEqual(['locked-only']);
+        expect(await search('persona:"Sir Arthur"')).toEqual([]);
+    });
+
+    test('scopes text search to specific speakers with from: / speaker:', async () => {
+        writeCharChat('dragon', [
+            { name: 'Seraphina', is_user: false, mes: 'A peaceful afternoon.', send_date: '2025-05-01T10:00:00Z' },
+            { name: 'Arthur', is_user: true, mes: 'I spotted a red dragon.', send_date: '2025-05-01T10:05:00Z' },
+        ]);
+        writeCharChat('char-said-it', [
+            { name: 'Seraphina', is_user: false, mes: 'The dragon flew over the kingdom.', send_date: '2025-05-02T10:00:00Z' },
+            { name: 'Arthur', is_user: true, mes: 'Let us follow it.', send_date: '2025-05-02T10:05:00Z' },
+        ]);
+        writeCharChat('king-whole', [
+            { name: 'Seraphina', is_user: false, mes: 'The king spoke clearly.', send_date: '2025-05-03T10:00:00Z' },
+        ]);
+        writeCharChat('king-prefix', [
+            { name: 'Seraphina', is_user: false, mes: 'The kingdom waited.', send_date: '2025-05-04T10:00:00Z' },
+        ]);
+
+        // Chat named "dragon" does NOT match from:Seraphina dragon because Arthur said it, not Seraphina
+        expect(await search('from:Seraphina dragon')).toEqual(['char-said-it']);
+        expect(await search('speaker:Arthur dragon')).toEqual(['dragon']);
+        expect(await search('-from:Arthur')).toEqual(['king-prefix', 'king-whole']);
+        // Whole-word ranking still works with from:
+        expect(await search('from:Seraphina king')).toEqual(['king-whole']);
+    });
+
+    test('filters chats by creation and updated date ranges and timezone offsets', async () => {
+        // Created via header create_date (humanized format), updated much later
+        writeCharChat('jan-chat', [
+            { name: 'Seraphina', is_user: false, mes: 'Started in January.', send_date: '2025-01-15T12:00:00.000Z' },
+            { name: 'Arthur', is_user: true, mes: 'Continued in June.', send_date: '2025-06-20T12:00:00.000Z' },
+        ], { create_date: '2025-01-10@09h00m00s000ms' });
+
+        // Created via first message send_date (ISO)
+        writeCharChat('mar-chat', [
+            { name: 'Seraphina', is_user: false, mes: 'March 10 afternoon UTC.', send_date: '2025-03-10T15:00:00.000Z' },
+        ]);
+
+        // Created via legacy meridiem format
+        writeCharChat('may-chat', [
+            { name: 'Seraphina', is_user: false, mes: 'May flowers.', send_date: '2025-05-20T08:00:00.000Z' },
+        ], { create_date: 'May 18, 2025 4:30pm' });
+
+        // Date range queries
+        expect(await search('after:2025-01-10 before:2025-05-18')).toEqual(['mar-chat']);
+        expect(await search('since:2025-01-10 before:2025-05-18')).toEqual(['jan-chat', 'mar-chat']);
+        expect(await search('created:2025-01-10..2025-03-10')).toEqual(['jan-chat', 'mar-chat']);
+        expect(await search('created:2025-03')).toEqual(['mar-chat']);
+        expect(await search('on:2025-05-18')).toEqual(['may-chat']);
+        expect(await search('-before:2025-03-01')).toEqual(['mar-chat', 'may-chat']);
+        expect(await search('created:2025')).toEqual(['jan-chat', 'mar-chat', 'may-chat']);
+        expect(await search('after:2025')).toEqual([]);
+
+        // Updated date filters use last message timestamp, not creation date
+        expect(await search('updated:2025-06')).toEqual(['jan-chat']);
+        expect(await search('updated-after:2025-05-20')).toEqual(['jan-chat']);
+        expect(await search('updated-before:2025-04-01')).toEqual(['mar-chat']);
+
+        // Timezone offset: mar-chat is 2025-03-10T15:00:00Z -> in UTC+11 (-660), that's 2025-03-11 02:00 local!
+        expect(await search('on:2025-03-10', { tz_offset: 0 })).toEqual(['mar-chat']);
+        expect(await search('on:2025-03-10', { tz_offset: -660 })).toEqual([]);
+        expect(await search('on:2025-03-11', { tz_offset: -660 })).toEqual(['mar-chat']);
+
+        // Warm metadata-only date search should not reopen chat files
+        const openSpy = jest.spyOn(fs.promises, 'open');
+        try {
+            const response = await fetch(`http://127.0.0.1:${server.address().port}/chats/search`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ query: 'after:2025-02-01 before:2025-06-01', avatar_url: 'Test.png' }),
+            });
+            expect(response.status).toBe(200);
+            expect((await response.json()).map(x => x.file_name).sort()).toEqual(['mar-chat', 'may-chat']);
+            expect(openSpy).not.toHaveBeenCalled();
+        } finally {
+            openSpy.mockRestore();
+        }
+    });
+
+    test('filters by chat name:, message count messages:, and -exclusions', async () => {
+        writeCharChat('Forest Arc 1', [
+            { name: 'Seraphina', is_user: false, mes: 'The king entered the forest.', send_date: '2025-02-01T00:00:00Z' },
+        ]);
+        writeCharChat('Forest Arc 2', [
+            { name: 'Seraphina', is_user: false, mes: 'She was looking around the kingdom.', send_date: '2025-02-02T00:00:00Z' },
+            { name: 'Arthur', is_user: true, mes: 'It was a bad, terrible ending.', send_date: '2025-02-02T01:00:00Z' },
+            { name: 'Seraphina', is_user: false, mes: 'We will try again.', send_date: '2025-02-02T02:00:00Z' },
+        ]);
+        writeCharChat('Castle Draft', [
+            { name: 'Seraphina', is_user: false, mes: 'A bad ending for the castle.', send_date: '2025-02-03T00:00:00Z' },
+            { name: 'Arthur', is_user: true, mes: 'Indeed.', send_date: '2025-02-03T01:00:00Z' },
+        ]);
+        // Empty 0-byte file
+        fs.writeFileSync(path.join(root, 'chats', 'Test', 'Empty Chat.jsonl'), '');
+
+        // name: / title:
+        expect(await search('name:forest')).toEqual(['Forest Arc 1', 'Forest Arc 2']);
+        expect(await search('title:"Forest Arc 2"')).toEqual(['Forest Arc 2']);
+        expect(await search('-name:draft -name:empty')).toEqual(['Forest Arc 1', 'Forest Arc 2']);
+
+        // messages: / msgs:
+        expect(await search('messages:0')).toEqual(['Empty Chat']);
+        expect(await search('messages:>=2')).toEqual(['Castle Draft', 'Forest Arc 2']);
+        expect(await search('msgs:1..2')).toEqual(['Castle Draft', 'Forest Arc 1']);
+        expect(await search('messages:>2')).toEqual(['Forest Arc 2']);
+        expect(await search('-messages:0')).toEqual(['Castle Draft', 'Forest Arc 1', 'Forest Arc 2']);
+
+        // -word uses whole-word boundaries (excludes "king", keeps "looking" and "kingdom")
+        expect(await search('name:forest -king')).toEqual(['Forest Arc 2']);
+        // -"phrase" excludes the phrase ("bad ending") without excluding "bad, terrible ending"
+        expect(await search('-messages:0 -"bad ending"')).toEqual(['Forest Arc 1', 'Forest Arc 2']);
+        // -word also excludes chats matching by filename
+        expect(await search('-draft -empty')).toEqual(['Forest Arc 1', 'Forest Arc 2']);
+        // Invalid syntax returns empty list cleanly
+        expect(await search('after:invalid-date')).toEqual([]);
+    });
+
+    test('applies limit and ranking accurately with syntax filters', async () => {
+        const files = {
+            'newest-other-persona': {
+                mtime: 4000,
+                persona: 'Bob',
+                mes: 'The king sat on the throne.',
+            },
+            'arthur-prefix': {
+                mtime: 3000,
+                persona: 'Arthur',
+                mes: 'The kingdom awaited.',
+            },
+            'arthur-whole-1': {
+                mtime: 2000,
+                persona: 'Arthur',
+                mes: 'The king returned.',
+            },
+            'arthur-whole-2': {
+                mtime: 1000,
+                persona: 'Arthur',
+                mes: 'Hail the king!',
+            },
+        };
+
+        for (const [name, { mtime, persona, mes }] of Object.entries(files)) {
+            const filePath = writeCharChat(name, [
+                { name: persona, is_user: true, mes: 'Ready.', send_date: '2025-05-01T00:00:00Z' },
+                { name: 'Seraphina', is_user: false, mes, send_date: '2025-05-01T01:00:00Z' },
+            ]);
+            fs.utimesSync(filePath, mtime, mtime);
+        }
+
+        // Bob's whole-word match must not suppress Arthur's results or consume limit
+        expect(await search('persona:Arthur king', { limit: 1 })).toEqual(['arthur-whole-1']);
+        expect(await search('persona:Arthur king', { limit: 2 })).toEqual(['arthur-whole-1', 'arthur-whole-2']);
+        expect(await search('persona:Arthur king')).toEqual(['arthur-whole-1', 'arthur-whole-2']);
+    });
+
+    test('produces identical syntax results across plain, large, compressed, and metadata reads', async () => {
+        const filler = { name: 'Seraphina', is_user: false, mes: 'Lorem ipsum dolor sit amet. '.repeat(40), send_date: '2025-06-02T00:00:00Z' };
+        const messages = [
+            { name: 'Seraphina', is_user: false, mes: 'Opening greeting.', send_date: '2025-06-01T00:00:00Z' },
+            ...Array.from({ length: 300 }, () => filler),
+            { name: 'Arthur', is_user: true, mes: 'I found the hidden sword in the ruins.', send_date: '2025-06-03T00:00:00Z' },
+        ];
+        const contents = serializeChat({ chat_metadata: {}, user_name: 'unused', character_name: 'unused' }, messages);
+        const plainPath = path.join(root, 'large-syntax.jsonl');
+        const gzPath = path.join(root, 'large-syntax.jsonl.gz');
+        fs.writeFileSync(plainPath, contents);
+        fs.writeFileSync(gzPath, zlib.gzipSync(contents));
+        expect(contents.length).toBeGreaterThan(256 * 1024);
+
+        const queries = [
+            { q: 'persona:Arthur after:2025-05-01 before:2025-07-01 hidden sword', expectedRank: 5, expectedMatch: true },
+            { q: 'from:Arthur hidden sword', expectedRank: 5, expectedMatch: true },
+            { q: 'from:Seraphina hidden sword', expectedRank: 0, expectedMatch: false },
+            { q: 'persona:Arthur -ruins', expectedRank: 0, expectedMatch: false },
+            { q: 'persona:Arthur -dragon', expectedRank: 1, expectedMatch: true },
+            { q: 'after:2025-06-05', expectedRank: 0, expectedMatch: false },
+        ];
+
+        for (const { q, expectedRank, expectedMatch } of queries) {
+            const matcher = chats.createChatSearchMatcher(q);
+            for (const [file, withMetadata] of [[plainPath, false], [plainPath, false], [plainPath, true], [gzPath, false], [gzPath, false]]) {
+                const info = await chats.getChatInfo(file, {}, withMetadata, matcher);
+                expect(info.match_rank).toBe(expectedRank);
+                expect(info.match).toBe(expectedMatch);
+            }
+        }
+    });
+
+    test('invalidates participant cache when a chat file is saved with the same size', async () => {
+        const filePath = writeCharChat('same-size', [
+            { name: 'Alice', is_user: true, mes: 'Hello there.', send_date: '2025-05-01T00:00:00Z' },
+        ]);
+        expect(await search('persona:Alice')).toEqual(['same-size']);
+        expect(await search('persona:Clara')).toEqual([]);
+
+        // Overwrite with same byte length ("Alice" -> "Clara") via trySaveChat
+        await chats.trySaveChat(
+            [
+                { chat_metadata: {}, user_name: 'unused', character_name: 'unused' },
+                { name: 'Clara', is_user: true, mes: 'Hello there.', send_date: '2025-05-01T00:00:00Z' },
+            ],
+            filePath,
+            false,
+            'test',
+            'Test',
+            path.join(root, 'backups'),
+        );
+
+        expect(await search('persona:Clara')).toEqual(['same-size']);
+        expect(await search('persona:Alice')).toEqual([]);
+    });
+});
