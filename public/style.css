@@ -4910,6 +4910,121 @@ h5 {
     font-size: 0.92em;
 }
 
+.select_chat_tags {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    margin: 4px 0 2px;
+    width: 100%;
+}
+
+.select_chat_tags[hidden] {
+    display: none;
+}
+
+.select_chat_tag {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 1px 7px;
+    border-radius: 10px;
+    border: 1px solid var(--SmartThemeBorderColor);
+    background-color: var(--black30a);
+    color: var(--SmartThemeBodyColor);
+    font-size: calc(var(--mainFontSize) * 0.8);
+    line-height: 1.4;
+}
+
+.select_chat_tag_name {
+    cursor: pointer;
+}
+
+.select_chat_tag_name:hover {
+    text-decoration: underline;
+    color: var(--SmartThemeQuoteColor);
+}
+
+.select_chat_tag_remove {
+    border: none;
+    background: none;
+    color: inherit;
+    opacity: 0.65;
+    padding: 0 1px;
+    margin: 0;
+    cursor: pointer;
+    font-size: 0.9em;
+    line-height: 1;
+}
+
+.select_chat_tag_remove:hover,
+.select_chat_tag_remove:focus-visible {
+    opacity: 1;
+}
+
+.select_chat_tag_editor {
+    width: 100%;
+    margin: 5px 0 4px;
+    padding: 6px;
+    border-radius: 5px;
+    border: 1px solid var(--SmartThemeBorderColor);
+    background-color: var(--black30a);
+    cursor: default;
+}
+
+.select_chat_tag_editor[hidden] {
+    display: none;
+}
+
+.select_chat_tag_editor_controls {
+    gap: 6px;
+}
+
+.select_chat_tag_input {
+    margin: 0;
+    font-size: calc(var(--mainFontSize) * 0.85);
+    padding: 3px 7px;
+}
+
+.select_chat_tag_add_btn {
+    margin: 0;
+    padding: 3px 10px;
+    font-size: calc(var(--mainFontSize) * 0.85);
+}
+
+.select_chat_tag_suggestions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    margin-top: 6px;
+}
+
+.select_chat_tag_suggestions:empty {
+    display: none;
+}
+
+.select_chat_tag_suggestion {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    padding: 1px 7px;
+    border-radius: 10px;
+    border: 1px dashed var(--SmartThemeBorderColor);
+    background-color: var(--SmartThemeBlurTintColor);
+    color: var(--SmartThemeBodyColor);
+    font-size: calc(var(--mainFontSize) * 0.78);
+    cursor: pointer;
+}
+
+.select_chat_tag_suggestion:hover,
+.select_chat_tag_suggestion:focus-visible {
+    background-color: var(--white30a);
+}
+
+.manageChatTagsButton.active {
+    opacity: 1;
+    color: var(--SmartThemeQuoteColor);
+}
+
 .select_chat_block,
 .swipe_picker_block {
     border-radius: 5px;

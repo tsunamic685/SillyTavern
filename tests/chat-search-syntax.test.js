@@ -510,4 +510,123 @@ describe('Chat syntax search endpoint', () => {
         expect(await search('persona:Clara')).toEqual(['same-size']);
         expect(await search('persona:Alice')).toEqual([]);
     });
+
+    test('normalizes chat tags and parses tag: / has:tag syntax', () => {
+        expect(syntax.normalizeChatTags(['  Favorite  ', 'favorite', 'Boss\nFight', '', 42, 'Act   1'])).toEqual([
+            'Favorite',
+            'Boss Fight',
+            'Act 1',
+        ]);
+        expect(syntax.normalizeChatTags(['a'.repeat(100)])).toEqual(['a'.repeat(64)]);
+
+        const parsed = syntax.parseChatSearchQuery('tag:fav -tag:"bad arc" tag:="Act 1" has:tag');
+        expect(parsed.hasSyntax).toBe(true);
+        expect(parsed.invalid).toBe(false);
+        expect(parsed.tags).toEqual([
+            { value: 'fav', negated: false, exact: false },
+            { value: 'bad arc', negated: true, exact: false },
+            { value: 'act 1', negated: false, exact: true },
+        ]);
+        expect(parsed.has).toEqual([{ value: 'tag', negated: false }]);
+
+        const invalidHas = syntax.parseChatSearchQuery('has:unknown');
+        expect(invalidHas.hasSyntax).toBe(true);
+        expect(invalidHas.invalid).toBe(true);
+    });
+
+    test('creates, updates, clears, and searches chat tags on character and group chats', async () => {
+        const arc1Path = writeCharChat('arc-1', [
+            { name: 'Seraphina', is_user: false, mes: 'Welcome to the forest.', send_date: '2025-05-01T10:00:00Z' },
+        ], { chat_metadata: { integrity: 'keep-me', persona: 'knight.png' }, create_date: '2025-05-01T09:00:00Z' });
+        writeCharChat('arc-10', [
+            { name: 'Seraphina', is_user: false, mes: 'The final battle.', send_date: '2025-05-02T10:00:00Z' },
+        ]);
+        writeCharChat('untagged', [
+            { name: 'Seraphina', is_user: false, mes: 'Just chatting.', send_date: '2025-05-03T10:00:00Z' },
+        ]);
+
+        const setTags = async (body) => fetch(`http://127.0.0.1:${server.address().port}/chats/tags`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body),
+        });
+
+        // Add tags to arc-1 and arc-10
+        const res1 = await setTags({ avatar_url: 'Test.png', file_name: 'arc-1', tags: ['Favorite', 'Act 1', 'favorite'] });
+        expect(res1.status).toBe(200);
+        expect(await res1.json()).toEqual({ ok: true, tags: ['Favorite', 'Act 1'] });
+
+        const res2 = await setTags({ avatar_url: 'Test.png', file_name: 'arc-10', tags: ['Act 10', 'Boss Fight'] });
+        expect(res2.status).toBe(200);
+        expect(await res2.json()).toEqual({ ok: true, tags: ['Act 10', 'Boss Fight'] });
+
+        // Existing header metadata and message lines are preserved untouched
+        const arc1Lines = fs.readFileSync(arc1Path, 'utf8').split('\n');
+        expect(JSON.parse(arc1Lines[0])).toEqual({
+            chat_metadata: { integrity: 'keep-me', persona: 'knight.png', tags: ['Favorite', 'Act 1'] },
+            user_name: 'unused',
+            character_name: 'unused',
+            create_date: '2025-05-01T09:00:00Z',
+        });
+        expect(JSON.parse(arc1Lines[1]).mes).toBe('Welcome to the forest.');
+
+        // Search returns tags on results and filters by tag:, exact tag:=, -tag:, has:tag, -has:tag
+        expect(await search('tag:fav')).toEqual(['arc-1']);
+        expect(await search('tag:"Boss Fight"')).toEqual(['arc-10']);
+        expect(await search('tag:"Act 1"')).toEqual(['arc-1', 'arc-10']);
+        expect(await search('tag:="Act 1"')).toEqual(['arc-1']);
+        expect(await search('-tag:boss')).toEqual(['arc-1', 'untagged']);
+        expect(await search('has:tag')).toEqual(['arc-1', 'arc-10']);
+        expect(await search('-has:tag')).toEqual(['untagged']);
+        expect(await search('tag:favorite forest')).toEqual(['arc-1']);
+
+        const fullSearch = await fetch(`http://127.0.0.1:${server.address().port}/chats/search`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ query: 'tag:favorite', avatar_url: 'Test.png' }),
+        });
+        expect(await fullSearch.json()).toEqual([
+            expect.objectContaining({ file_name: 'arc-1', tags: ['Favorite', 'Act 1'] }),
+        ]);
+
+        // Warm cache tag search does not reopen chat files
+        const openSpy = jest.spyOn(fs.promises, 'open');
+        try {
+            const warmRes = await fetch(`http://127.0.0.1:${server.address().port}/chats/search`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ query: 'has:tag -tag:boss', avatar_url: 'Test.png' }),
+            });
+            expect((await warmRes.json()).map(x => x.file_name)).toEqual(['arc-1']);
+            expect(openSpy).not.toHaveBeenCalled();
+        } finally {
+            openSpy.mockRestore();
+        }
+
+        // Clearing tags removes chat_metadata.tags and immediately updates search results
+        const clearRes = await setTags({ avatar_url: 'Test.png', file_name: 'arc-1', tags: [] });
+        expect(clearRes.status).toBe(200);
+        expect(await clearRes.json()).toEqual({ ok: true, tags: [] });
+        expect(JSON.parse(fs.readFileSync(arc1Path, 'utf8').split('\n')[0]).chat_metadata.tags).toBeUndefined();
+        expect(await search('tag:fav')).toEqual([]);
+        expect(await search('has:tag')).toEqual(['arc-10']);
+
+        // Group chat tags work too
+        writeGroup('party-tags', {
+            'quest-1': {
+                messages: [{ name: 'Alice', is_user: false, mes: 'Quest started.', send_date: '2025-05-01T10:00:00Z' }],
+            },
+            'quest-2': {
+                messages: [{ name: 'Bob', is_user: false, mes: 'Side quest.', send_date: '2025-05-02T10:00:00Z' }],
+            },
+        });
+        const groupTagRes = await setTags({ group_id: 'party-tags', is_group: true, file_name: 'quest-1', tags: ['Main Quest'] });
+        expect(groupTagRes.status).toBe(200);
+        expect(await search('tag:"Main Quest"', { group_id: 'party-tags', avatar_url: null })).toEqual(['quest-1']);
+
+        // Validation & error cases
+        expect((await setTags({ avatar_url: 'Test.png', file_name: 'missing', tags: ['x'] })).status).toBe(404);
+        expect((await setTags({ avatar_url: 'Test.png', file_name: 'arc-1', tags: 'not-array' })).status).toBe(400);
+        expect((await setTags({ avatar_url: '../escape.png', file_name: 'arc-1', tags: ['x'] })).status).toBe(400);
+    });
 });
