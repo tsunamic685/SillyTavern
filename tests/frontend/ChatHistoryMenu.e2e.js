@@ -343,4 +343,176 @@ test.describe('Chat history', () => {
         await page.locator('#select_chat_div .select_chat_tree_collapse_all').click();
         await expect(page.locator('#select_chat_div .select_chat_block')).toHaveCount(ROOT_COUNT);
     });
+
+    test('renaming and deleting chats update the open menu in place without reloading the screen or active chat', async ({ page }) => {
+        const mockChats = [
+            {
+                file_name: 'Active Chat',
+                file_size: '8 KB',
+                message_count: 10,
+                last_mes: '2026-01-15T12:00:00.000Z',
+                last_mes_ms: Date.parse('2026-01-15T12:00:00.000Z'),
+                mtime_ms: Date.parse('2026-01-15T12:00:00.000Z'),
+                preview_message: 'Active message',
+                main_chat: '',
+                tags: [],
+            },
+            {
+                file_name: 'Inactive Chat',
+                file_size: '4 KB',
+                message_count: 5,
+                last_mes: '2026-01-14T12:00:00.000Z',
+                last_mes_ms: Date.parse('2026-01-14T12:00:00.000Z'),
+                mtime_ms: Date.parse('2026-01-14T12:00:00.000Z'),
+                preview_message: 'Inactive message',
+                main_chat: '',
+                tags: [],
+            },
+            {
+                file_name: 'Delete Me',
+                file_size: '2 KB',
+                message_count: 2,
+                last_mes: '2026-01-13T12:00:00.000Z',
+                last_mes_ms: Date.parse('2026-01-13T12:00:00.000Z'),
+                mtime_ms: Date.parse('2026-01-13T12:00:00.000Z'),
+                preview_message: 'Old message',
+                main_chat: '',
+                tags: [],
+            },
+        ];
+
+        let searchCalls = 0;
+        let getChatCalls = 0;
+        let editCharCalls = 0;
+        let mergeAttrCalls = 0;
+        let simpleCalls = 0;
+
+        await page.route('**/api/settings/save', route => route.fulfill({ json: { result: 'ok' } }));
+        await page.route('**/api/settings/get', async (route) => {
+            const response = await route.fetch();
+            const data = await response.json();
+            await route.fulfill({ response, json: { ...data, settings: JSON.stringify({ ...JSON.parse(data.settings), firstRun: false }) } });
+        });
+        await page.route('**/api/chats/search', async (route) => {
+            searchCalls++;
+            await route.fulfill({
+                headers: { 'X-Chat-Total-Count': String(mockChats.length) },
+                json: mockChats,
+            });
+        });
+        await page.route('**/api/characters/chats', async (route) => {
+            simpleCalls++;
+            await route.fulfill({
+                json: mockChats.map(c => ({ file_name: `${c.file_name}.jsonl`, file_id: c.file_name })),
+            });
+        });
+        await page.route('**/api/chats/get', async (route) => {
+            getChatCalls++;
+            await route.fulfill({
+                json: [
+                    { user_name: 'User', character_name: 'Test', chat_metadata: {} },
+                    { name: 'Test', is_user: false, mes: 'Loaded message' },
+                ],
+            });
+        });
+        await page.route('**/api/chats/rename', async (route) => {
+            const { original_file, renamed_file } = route.request().postDataJSON();
+            const oldName = String(original_file).replace('.jsonl', '');
+            const newName = String(renamed_file).replace('.jsonl', '');
+            const entry = mockChats.find(c => c.file_name === oldName);
+            if (entry) entry.file_name = newName;
+            await route.fulfill({ json: { ok: true, sanitizedFileName: newName } });
+        });
+        await page.route('**/api/chats/delete', async (route) => {
+            const { chatfile } = route.request().postDataJSON();
+            const name = String(chatfile).replace('.jsonl', '');
+            const idx = mockChats.findIndex(c => c.file_name === name);
+            if (idx !== -1) mockChats.splice(idx, 1);
+            await route.fulfill({ json: { ok: true } });
+        });
+        await page.route('**/api/characters/merge-attributes', async (route) => {
+            mergeAttrCalls++;
+            await route.fulfill({ status: 200, body: 'OK' });
+        });
+        await page.route('**/api/characters/edit', async (route) => {
+            editCharCalls++;
+            await route.fulfill({ status: 200, body: 'OK' });
+        });
+
+        await testSetup.awaitST({ page });
+        await page.evaluate(async () => {
+            const script = await import('/script.js');
+            const { accountStorage } = await import('/scripts/util/AccountStorage.js');
+            accountStorage.setItem('chat_saved_filters', '[]');
+            accountStorage.setItem('ChatHistoryLimit', '100');
+            accountStorage.setItem('ChatHistoryRecentCollapsed', 'false');
+            accountStorage.setItem('ChatHistorySortOrder', 'newest');
+            script.characters.push({ name: 'Test', avatar: 'Test.png', chat: 'Active Chat', data: { name: 'Test' } });
+            script.setCharacterId(script.characters.length - 1);
+        });
+
+        // Open Chat History
+        await page.locator('#options_button').click();
+        await page.locator('#option_select_chat').click();
+        await expect(page.locator('#shadow_select_chat_popup')).toBeVisible();
+        await expect(page.locator('#select_chat_div .select_chat_block')).toHaveCount(3);
+        expect(searchCalls).toBe(1);
+
+        // 1. Rename an INACTIVE chat: stays open, updates in place, no chat reload, no search refetch
+        const inactiveRow = page.locator('#select_chat_div .select_chat_block[file_name="Inactive Chat"]');
+        await inactiveRow.locator('.renameChatButton').click();
+        await page.locator('.popup .popup-input').fill('Renamed Inactive');
+        await page.locator('.popup .popup-button-ok').click();
+
+        await expect(page.locator('#shadow_select_chat_popup')).toBeVisible();
+        await expect(page.locator('#select_chat_div .select_chat_block[file_name="Renamed Inactive"]')).toHaveCount(1);
+        await expect(page.locator('#select_chat_div .select_chat_block[file_name="Inactive Chat"]')).toHaveCount(0);
+        expect(getChatCalls).toBe(0);
+        expect(searchCalls).toBe(1);
+
+        // 2. Rename the ACTIVE chat: updates Current Chat + row in place via merge-attributes, no chat reload or character/edit
+        const activeRow = page.locator('#select_chat_div .select_chat_block[file_name="Active Chat"]');
+        await activeRow.locator('.renameChatButton').click();
+        await page.locator('.popup .popup-input').fill('Renamed Active');
+        await page.locator('.popup .popup-button-ok').click();
+
+        await expect(page.locator('#shadow_select_chat_popup')).toBeVisible();
+        await expect(page.locator('#select_chat_div .select_chat_current_section .select_chat_quick_filename')).toHaveText('Renamed Active');
+        await expect(page.locator('#select_chat_div .select_chat_block[file_name="Renamed Active"]')).toHaveAttribute('highlight', 'true');
+        expect(getChatCalls).toBe(0);
+        expect(editCharCalls).toBe(0);
+        expect(mergeAttrCalls).toBe(1);
+        expect(searchCalls).toBe(1);
+
+        // 3. Delete an INACTIVE chat: popup stays open, updates immediately (no 2s stall), no chat reload or search refetch
+        const deleteStart = Date.now();
+        const deleteRow = page.locator('#select_chat_div .select_chat_block[file_name="Delete Me"]');
+        await deleteRow.locator('.PastChat_cross').click();
+        await page.locator('.popup .popup-button-ok').click();
+
+        await expect(page.locator('#select_chat_div .select_chat_block[file_name="Delete Me"]')).toHaveCount(0);
+        const deleteDuration = Date.now() - deleteStart;
+        expect(deleteDuration).toBeLessThan(1500);
+        await expect(page.locator('#shadow_select_chat_popup')).toBeVisible();
+        await expect(page.locator('#select_chat_div .select_chat_block')).toHaveCount(2);
+        expect(getChatCalls).toBe(0);
+        expect(searchCalls).toBe(1);
+
+        // 4. Close and reopen Chat History: validated client cache hits via simple: true without calling /api/chats/search again
+        await page.locator('#select_chat_cross').click();
+        await expect(page.locator('#shadow_select_chat_popup')).toBeHidden();
+        await page.locator('#options_button').click();
+        await page.locator('#option_select_chat').click();
+        await expect(page.locator('#shadow_select_chat_popup')).toBeVisible();
+        await expect(page.locator('#select_chat_div .select_chat_block')).toHaveCount(2);
+        expect(simpleCalls).toBe(1);
+        expect(searchCalls).toBe(1);
+
+        // 5. Clicking a chat closes the popup, loads the chat, and persists via merge-attributes (not /api/characters/edit)
+        await page.locator('#select_chat_div .select_chat_block[file_name="Renamed Inactive"]').click();
+        await expect(page.locator('#shadow_select_chat_popup')).toBeHidden();
+        await expect.poll(() => getChatCalls).toBe(1);
+        await expect.poll(() => mergeAttrCalls).toBe(2);
+        expect(editCharCalls).toBe(0);
+    });
 });

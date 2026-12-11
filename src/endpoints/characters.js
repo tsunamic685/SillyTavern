@@ -21,7 +21,7 @@ import { readWorldInfoFile } from './worldinfo.js';
 import { invalidateThumbnail } from './thumbnails.js';
 import { importRisuSprites } from './sprites.js';
 import { getUserDirectories } from '../users.js';
-import { getChatInfo } from './chats.js';
+import { getChatInfo, mapConcurrently } from './chats.js';
 import { ByafParser } from '../byaf.js';
 import { CharXParser, persistCharXAssets } from '../charx.js';
 import cacheBuster from '../middleware/cacheBuster.js';
@@ -317,6 +317,22 @@ async function parseImageBuffer(buffer, crop) {
     return await applyAvatarCropResize(image, crop);
 }
 
+const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]);
+const PNG_IEND_TYPE = Buffer.from('IEND', 'ascii');
+const CHARACTER_CHATS_CONCURRENCY = 8;
+
+/**
+ * Checks whether a buffer has a valid PNG file header and terminating IEND chunk.
+ * Used to pass existing PNGs straight to chunk-level metadata writing without decoding/re-encoding pixels.
+ * @param {Buffer} buffer Candidate image buffer
+ * @returns {boolean}
+ */
+function isPassThroughPng(buffer) {
+    return buffer.length >= 20
+        && buffer.subarray(0, PNG_SIGNATURE.length).equals(PNG_SIGNATURE)
+        && buffer.subarray(buffer.length - 8, buffer.length - 4).equals(PNG_IEND_TYPE);
+}
+
 /**
  * Reads an image file and applies crop if defined.
  * @param {string} imgPath Path to the image file
@@ -325,6 +341,14 @@ async function parseImageBuffer(buffer, crop) {
  */
 async function tryReadImage(imgPath, crop) {
     try {
+        if (!crop) {
+            const rawBuffer = await fsPromises.readFile(imgPath);
+            if (isPassThroughPng(rawBuffer)) {
+                return rawBuffer;
+            }
+            const rawImg = await Jimp.fromBuffer(rawBuffer);
+            return await applyAvatarCropResize(rawImg, crop);
+        }
         const rawImg = await Jimp.read(imgPath);
         return await applyAvatarCropResize(rawImg, crop);
     } catch (error) {
@@ -1559,13 +1583,15 @@ router.post('/chats', validateAvatarUrlMiddleware, async function (request, resp
             return response.send(jsonFiles.map(file => ({ file_name: file, file_id: path.parse(file).name })));
         }
 
-        const jsonFilesPromise = jsonFiles.map((file) => {
-            const withMetadata = !!request.body.metadata;
-            const pathToFile = path.join(request.user.directories.chats, characterDirectory, file);
-            return getChatInfo(pathToFile, {}, withMetadata);
-        });
-
-        const chatData = (await Promise.allSettled(jsonFilesPromise)).filter(x => x.status === 'fulfilled').map(x => x.value);
+        const withMetadata = !!request.body.metadata;
+        const chatData = (await mapConcurrently(jsonFiles, CHARACTER_CHATS_CONCURRENCY, async (file) => {
+            try {
+                const pathToFile = path.join(request.user.directories.chats, characterDirectory, file);
+                return await getChatInfo(pathToFile, {}, withMetadata);
+            } catch {
+                return null;
+            }
+        })).filter(x => x !== null);
         const validFiles = chatData.filter(i => i.file_name);
 
         return response.send(validFiles);

@@ -705,12 +705,22 @@ export function initBookmarks() {
 
         cancelChatHistoryLoading();
 
-        const loaderHandle = loader.show({
-            slug: 'chat-load',
-            title: t`Chat History`,
-            message: t`Loading chat…`,
-            toastMode: loader.ToastMode.STATIC,
-        });
+        const isFromHistoryMenu = $(this).hasClass('select_chat_block') || $(this).hasClass('select_chat_quick_item');
+        if (isFromHistoryMenu) {
+            $('#shadow_select_chat_popup').css('display', 'none');
+        }
+
+        // Only show the blocking loader overlay if opening the chat takes longer than 150ms,
+        // so fast local chat switches appear instantaneously without a blur/fade stall.
+        let loaderHandle = null;
+        const loaderTimer = setTimeout(() => {
+            loaderHandle = loader.show({
+                slug: 'chat-load',
+                title: t`Chat History`,
+                message: t`Loading chat…`,
+                toastMode: loader.ToastMode.STATIC,
+            });
+        }, 150);
 
         try {
             if (selected_group) {
@@ -719,7 +729,8 @@ export function initBookmarks() {
                 await openCharacterChat(fileName);
             }
         } finally {
-            await loaderHandle.hide();
+            clearTimeout(loaderTimer);
+            await loaderHandle?.hide();
         }
 
         $('#shadow_select_chat_popup').css('display', 'none');
