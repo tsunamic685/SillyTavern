@@ -653,4 +653,91 @@ describe('Chat syntax search endpoint', () => {
         expect(await search('persona:Vance')).toEqual(['sfw-ren']);
         expect(await search('from:Ren')).toEqual(['sfw-ren']);
     });
+
+    test('bulk tags chats by selection, title/syntax query, rename, remove, clear, and dry_run', async () => {
+        writeCharChat('Forest Arc 1', [
+            { name: 'Seraphina', is_user: false, mes: 'In the woods.', send_date: '2025-01-10T10:00:00Z' },
+            { name: 'Sir Arthur', is_user: true, mes: 'Onward!', send_date: '2025-01-10T10:05:00Z' },
+        ]);
+        writeCharChat('Forest Arc 2', [
+            { name: 'Seraphina', is_user: false, mes: 'Deeper in the woods.', send_date: '2025-02-10T10:00:00Z' },
+            { name: 'Lyra', is_user: true, mes: 'Watch out.', send_date: '2025-02-10T10:05:00Z' },
+        ], { chat_metadata: { tags: ['sfw'] } });
+        writeCharChat('Castle Epilogue', [
+            { name: 'Seraphina', is_user: false, mes: 'Back at the castle.', send_date: '2025-06-10T10:00:00Z' },
+            { name: 'Sir Arthur', is_user: true, mes: 'Home at last.', send_date: '2025-06-10T10:05:00Z' },
+        ], { chat_metadata: { tags: ['SFW', 'Favorite'] } });
+
+        const bulk = async (body) => fetch(`http://127.0.0.1:${server.address().port}/chats/tags/bulk`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body),
+        });
+
+        // Dry run by title query (`name:forest`) does not write to disk
+        const dryRes = await bulk({ avatar_url: 'Test.png', action: 'add', tags: ['Forest'], query: 'name:forest', dry_run: true });
+        expect(dryRes.status).toBe(200);
+        expect(await dryRes.json()).toEqual({
+            ok: true,
+            matched: 2,
+            updated: 2,
+            dry_run: true,
+            updated_files: expect.arrayContaining([
+                { file_name: 'Forest Arc 1', tags: ['Forest'] },
+                { file_name: 'Forest Arc 2', tags: ['sfw', 'Forest'] },
+            ]),
+        });
+        expect(await search('tag:Forest')).toEqual([]);
+
+        // Actual add by title query tags ALL chats with "Forest" in the title
+        const addByTitle = await bulk({ avatar_url: 'Test.png', action: 'add', tags: ['Forest'], query: 'name:forest' });
+        expect(addByTitle.status).toBe(200);
+        expect((await addByTitle.json()).updated).toBe(2);
+        expect(await search('tag:=Forest')).toEqual(['Forest Arc 1', 'Forest Arc 2']);
+
+        // Add by explicit file_names (selected chats) skips already-present tags
+        const addSelected = await bulk({ avatar_url: 'Test.png', action: 'add', tags: ['Favorite', 'Arthur'], file_names: ['Forest Arc 1', 'Castle Epilogue'] });
+        expect(addSelected.status).toBe(200);
+        const addSelectedData = await addSelected.json();
+        expect(addSelectedData.matched).toBe(2);
+        expect(addSelectedData.updated).toBe(2);
+        expect(await search('tag:=Arthur')).toEqual(['Castle Epilogue', 'Forest Arc 1']);
+
+        // Rename tag globally (case-only + dedup when target already exists)
+        const renameRes = await bulk({ avatar_url: 'Test.png', action: 'rename', from_tag: 'sfw', to_tag: 'SFW', query: '' });
+        expect(renameRes.status).toBe(200);
+        const renameData = await renameRes.json();
+        expect(renameData.updated).toBe(1); // Only Forest Arc 2 changed (`sfw` -> `SFW`); Castle Epilogue was already `SFW`
+        expect(renameData.updated_files).toEqual([{ file_name: 'Forest Arc 2', tags: ['SFW', 'Forest'] }]);
+
+        // Remove tag by persona query
+        const removeRes = await bulk({ avatar_url: 'Test.png', action: 'remove', tags: ['Arthur'], query: 'persona:"Sir Arthur"' });
+        expect(removeRes.status).toBe(200);
+        expect((await removeRes.json()).updated).toBe(2);
+        expect(await search('tag:=Arthur')).toEqual([]);
+
+        // Clear all tags on selected chat
+        const clearRes = await bulk({ avatar_url: 'Test.png', action: 'clear', file_names: ['Forest Arc 1'] });
+        expect(clearRes.status).toBe(200);
+        expect((await clearRes.json()).updated).toBe(1);
+        expect(await search('-has:tag')).toEqual(['Forest Arc 1']);
+
+        // Group chat bulk tagging stays scoped strictly to that group
+        writeGroup('party-bulk', {
+            'g-1': { messages: [{ name: 'Alice', is_user: false, mes: 'First.', send_date: '2025-05-01T00:00:00Z' }] },
+            'g-2': { messages: [{ name: 'Bob', is_user: false, mes: 'Second.', send_date: '2025-05-02T00:00:00Z' }] },
+        });
+        const groupBulk = await bulk({ group_id: 'party-bulk', is_group: true, action: 'add', tags: ['Party'], query: 'char:Alice' });
+        expect(groupBulk.status).toBe(200);
+        expect((await groupBulk.json()).updated).toBe(1);
+        expect(await search('tag:=Party', { group_id: 'party-bulk', avatar_url: null })).toEqual(['g-1']);
+
+        // Error & invalid query guards
+        expect((await bulk({ avatar_url: 'Test.png', action: 'bogus', tags: ['x'] })).status).toBe(400);
+        expect((await bulk({ avatar_url: 'Test.png', action: 'add', tags: [] })).status).toBe(400);
+        expect((await bulk({ avatar_url: 'Test.png', action: 'rename', from_tag: 'a' })).status).toBe(400);
+        const invalidQueryRes = await bulk({ avatar_url: 'Test.png', action: 'add', tags: ['Nope'], query: 'after:notadate' });
+        expect(invalidQueryRes.status).toBe(200);
+        expect((await invalidQueryRes.json()).updated).toBe(0);
+    });
 });
