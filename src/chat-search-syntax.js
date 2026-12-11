@@ -51,6 +51,36 @@ const MONTH_NAMES = Object.freeze({
 });
 
 const AVATAR_EXT_REGEX = /\.(png|jpe?g|webp|gif|avif)$/i;
+const WORD_CHAR_REGEX = /[\p{L}\p{N}]/u;
+const NON_SPACED_SCRIPT_REGEX = /^[\p{Script_Extensions=Han}\p{Script_Extensions=Hiragana}\p{Script_Extensions=Katakana}\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}]/u;
+
+/**
+ * Checks whether `needleLower` matches `haystackLower` at the start of the string or at any
+ * word start (preceded by a non-letter/non-number such as space, `_`, `-`, `.`).
+ * For non-spaced scripts (CJK, Thai, etc.), matches anywhere in `haystackLower`.
+ * Prevents mid-word false positives such as `tag:sfw` matching `"NSFW"` or `char:ren` matching `"Serena"`.
+ * @param {string} haystackLower Lowercase candidate text
+ * @param {string} needleLower Lowercase search needle
+ * @returns {boolean}
+ */
+export function matchesWordStart(haystackLower, needleLower) {
+    if (!haystackLower || !needleLower) {
+        return false;
+    }
+    if (NON_SPACED_SCRIPT_REGEX.test(needleLower) || !WORD_CHAR_REGEX.test(needleLower[0])) {
+        return haystackLower.includes(needleLower);
+    }
+    for (let pos = haystackLower.indexOf(needleLower); pos !== -1; pos = haystackLower.indexOf(needleLower, pos + 1)) {
+        if (pos === 0) {
+            return true;
+        }
+        const prev = haystackLower[pos - 1];
+        if (!WORD_CHAR_REGEX.test(prev)) {
+            return true;
+        }
+    }
+    return false;
+}
 
 /**
  * A string filter term (e.g. `char:Alice`, `-persona:"Sir Arthur"`, `tag:="Act 1"`).
@@ -760,8 +790,8 @@ export function parseChatTimestampMs(timestamp) {
         return Date.UTC(year, month - 1, day, hour, minute, second, ms);
     }
 
-    // Legacy meridiem format: `June 19, 2023 2:20pm`
-    const meridiem = /^([a-zA-Z]+)\s+(\d{1,2}),\s*(\d{4})\s+(\d{1,2}):(\d{2})(am|pm)$/i.exec(str);
+    // Legacy meridiem format: `June 19, 2023 2:20pm` or `June 19, 2023 2:20 pm`
+    const meridiem = /^([a-zA-Z]+)\s+(\d{1,2}),\s*(\d{4})\s+(\d{1,2}):(\d{2})\s*(am|pm)$/i.exec(str);
     if (meridiem) {
         const month = MONTH_NAMES[meridiem[1].toLowerCase()];
         const day = Number(meridiem[2]);
@@ -776,9 +806,13 @@ export function parseChatTimestampMs(timestamp) {
         return Date.UTC(year, month - 1, day, hour24, minute, 0, 0);
     }
 
-    // Standard ISO 8601 / RFC 2822 strings
-    const parsed = Date.parse(str);
-    return Number.isFinite(parsed) ? parsed : null;
+    // Standard ISO 8601 / RFC 2822 strings (avoid V8's overly permissive Date.parse on arbitrary strings like "hello 5")
+    if (/^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}|$)/i.test(str) || /^[A-Za-z]{3},?\s+\d{1,2}\s+[A-Za-z]{3}\s+\d{4}\b/.test(str)) {
+        const parsed = Date.parse(str);
+        return Number.isFinite(parsed) ? parsed : null;
+    }
+
+    return null;
 }
 
 /**
@@ -835,12 +869,12 @@ export function matchesAvatar(needle, avatarLower, personaRegistry = null) {
         return true;
     }
     const stem = avatarLower.replace(AVATAR_EXT_REGEX, '');
-    if (stem && stem.includes(needle)) {
+    if (stem && matchesWordStart(stem, needle)) {
         return true;
     }
     if (personaRegistry) {
         const entry = personaRegistry.byAvatarLower.get(avatarLower);
-        if (entry && (entry.nameLower.includes(needle) || entry.titleLower.includes(needle))) {
+        if (entry && (matchesWordStart(entry.nameLower, needle) || matchesWordStart(entry.titleLower, needle))) {
             return true;
         }
     }
@@ -871,7 +905,7 @@ export function messageMatchesSpeaker(msg, needle, personaRegistry = null) {
     if (!msg || typeof msg !== 'object') {
         return false;
     }
-    if (typeof msg.name === 'string' && msg.name.toLowerCase().includes(needle)) {
+    if (typeof msg.name === 'string' && matchesWordStart(msg.name.toLowerCase(), needle)) {
         return true;
     }
     const isUser = Boolean(msg.is_user);
@@ -898,7 +932,7 @@ export function messageMatchesSpeaker(msg, needle, personaRegistry = null) {
  */
 export function matchesParticipantFilters(participants, parsed, personaRegistry = null) {
     for (const filter of parsed.characters) {
-        const found = participants.charNames.some(name => name.includes(filter.value))
+        const found = participants.charNames.some(name => matchesWordStart(name, filter.value))
             || participants.charAvatars.some(avatar => matchesAvatar(filter.value, avatar, null));
         if (filter.negated ? found : !found) {
             return false;
@@ -906,7 +940,7 @@ export function matchesParticipantFilters(participants, parsed, personaRegistry 
     }
 
     for (const filter of parsed.personas) {
-        const found = participants.personaNames.some(name => name.includes(filter.value))
+        const found = participants.personaNames.some(name => matchesWordStart(name, filter.value))
             || participants.personaAvatars.some(avatar => matchesAvatar(filter.value, avatar, personaRegistry));
         if (filter.negated ? found : !found) {
             return false;
@@ -914,7 +948,7 @@ export function matchesParticipantFilters(participants, parsed, personaRegistry 
     }
 
     for (const filter of parsed.speakers) {
-        const found = participants.allNames.some(name => name.includes(filter.value))
+        const found = participants.allNames.some(name => matchesWordStart(name, filter.value))
             || participants.allAvatars.some(avatar => matchesAvatar(filter.value, avatar, personaRegistry));
         if (filter.negated ? found : !found) {
             return false;
@@ -1186,7 +1220,7 @@ export function matchesTagFilters(chatTags, parsed) {
     for (const filter of parsed.tags) {
         const found = filter.exact
             ? lowerTags.some(tag => tag === filter.value)
-            : lowerTags.some(tag => tag.includes(filter.value));
+            : lowerTags.some(tag => matchesWordStart(tag, filter.value));
         if (filter.negated ? found : !found) {
             return false;
         }

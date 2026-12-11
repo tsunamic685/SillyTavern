@@ -8678,15 +8678,15 @@ function rememberChatTags(tags) {
 }
 
 /**
- * Formats a chat tag as a search syntax token (`tag:foo` or `tag:"foo bar"`).
+ * Formats a chat tag as an exact search syntax token (`tag:=foo` or `tag:="foo bar"`).
  * @param {string} tag Tag name
  * @returns {string}
  */
 function formatChatTagSearchToken(tag) {
-    if (/[\s"':]/.test(tag)) {
-        return `tag:"${tag.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+    if (/[\s"':=]/.test(tag)) {
+        return `tag:="${tag.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
     }
-    return `tag:${tag}`;
+    return `tag:=${tag}`;
 }
 
 /**
@@ -8857,51 +8857,64 @@ export async function displayPastChats(hightlightNames = [], { onFirstRender = n
         }, debounce_timeout.standard);
     });
 
+    /** @type {Map<string, Promise<void>>} Serializes concurrent tag edits per chat file */
+    const tagMutationQueues = new Map();
+
     /**
-     * Persists a chat's updated tag list on the server and syncs in-memory metadata if it is the active chat.
+     * Queues a tag mutation for a chat row so rapid add/remove clicks never race or clobber each other.
      * @param {JQuery<HTMLElement>} row Chat row wrapper
-     * @param {string[]} nextTags Updated tags to save
+     * @param {(currentTags: string[]) => string[]|null} computeNextTags Computes the next tag list from the latest tags, or null to skip
      */
-    const persistRowTags = async (row, nextTags) => {
+    const enqueueRowTagMutation = (row, computeNextTags) => {
         const fileName = String(row.find('.select_chat_block').attr('file_name') ?? '');
         if (!fileName) {
-            return;
+            return Promise.resolve();
         }
         const avatarUrl = selected_group ? null : characters[this_chid]?.avatar;
-        try {
-            if (fileName === currentChat) {
-                await saveChatConditional();
+        const previous = tagMutationQueues.get(fileName) ?? Promise.resolve();
+        const next = previous.then(async () => {
+            const currentTags = /** @type {string[]} */ (row.data('chatTags') ?? []);
+            const nextTags = computeNextTags(currentTags);
+            if (!nextTags) {
+                return;
             }
-            const response = await fetch('/api/chats/tags', {
-                method: 'POST',
-                headers: getRequestHeaders(),
-                body: JSON.stringify({
-                    avatar_url: avatarUrl,
-                    group_id: selected_group || null,
-                    is_group: Boolean(selected_group),
-                    file_name: fileName,
-                    tags: nextTags,
-                }),
-            });
-            if (!response.ok) {
-                throw new Error(response.statusText);
-            }
-            const data = await response.json();
-            const savedTags = Array.isArray(data?.tags) ? data.tags : [];
-            rememberChatTags(savedTags);
-            if (fileName === currentChat) {
-                if (savedTags.length > 0) {
-                    chat_metadata.tags = savedTags;
-                } else {
-                    delete chat_metadata.tags;
+            try {
+                if (fileName === currentChat) {
+                    await saveChatConditional();
                 }
+                const response = await fetch('/api/chats/tags', {
+                    method: 'POST',
+                    headers: getRequestHeaders(),
+                    body: JSON.stringify({
+                        avatar_url: avatarUrl,
+                        group_id: selected_group || null,
+                        is_group: Boolean(selected_group),
+                        file_name: fileName,
+                        tags: nextTags,
+                    }),
+                });
+                if (!response.ok) {
+                    throw new Error(response.statusText);
+                }
+                const data = await response.json();
+                const savedTags = Array.isArray(data?.tags) ? data.tags : [];
+                rememberChatTags(savedTags);
+                if (fileName === currentChat) {
+                    if (savedTags.length > 0) {
+                        chat_metadata.tags = savedTags;
+                    } else {
+                        delete chat_metadata.tags;
+                    }
+                }
+                renderChatRowTags(row, savedTags);
+                renderChatTagSuggestions(row);
+            } catch (error) {
+                console.error('Failed to update chat tags:', error);
+                toastr.error(t`Failed to update chat tags.`);
             }
-            renderChatRowTags(row, savedTags);
-            renderChatTagSuggestions(row);
-        } catch (error) {
-            console.error('Failed to update chat tags:', error);
-            toastr.error(t`Failed to update chat tags.`);
-        }
+        });
+        tagMutationQueues.set(fileName, next);
+        return next;
     };
 
     const addTagToRow = async (row, rawTag) => {
@@ -8909,14 +8922,13 @@ export async function displayPastChats(hightlightNames = [], { onFirstRender = n
         if (!cleaned) {
             return;
         }
-        const currentTags = /** @type {string[]} */ (row.data('chatTags') ?? []);
-        if (currentTags.some(tag => tag.toLowerCase() === cleaned.toLowerCase())) {
-            row.find('.select_chat_tag_input').val('').trigger('focus');
-            renderChatTagSuggestions(row);
-            return;
-        }
-        await persistRowTags(row, [...currentTags, cleaned]);
         row.find('.select_chat_tag_input').val('').trigger('focus');
+        await enqueueRowTagMutation(row, (currentTags) => {
+            if (currentTags.some(tag => tag.toLowerCase() === cleaned.toLowerCase())) {
+                return null;
+            }
+            return [...currentTags, cleaned];
+        });
         renderChatTagSuggestions(row);
     };
 
@@ -8961,9 +8973,10 @@ export async function displayPastChats(hightlightNames = [], { onFirstRender = n
         e.stopPropagation();
         const row = $(this).closest('.select_chat_block_wrapper');
         const tagToRemove = String($(this).closest('.select_chat_tag').attr('data-tag') ?? '');
-        const currentTags = /** @type {string[]} */ (row.data('chatTags') ?? []);
-        const nextTags = currentTags.filter(tag => tag.toLowerCase() !== tagToRemove.toLowerCase());
-        await persistRowTags(row, nextTags);
+        await enqueueRowTagMutation(row, (currentTags) => {
+            const nextTags = currentTags.filter(tag => tag.toLowerCase() !== tagToRemove.toLowerCase());
+            return nextTags.length === currentTags.length ? null : nextTags;
+        });
     });
 
     chatListContainer.on('click.chatTags', '.select_chat_tag_add_btn', async function (e) {
