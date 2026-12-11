@@ -1,5 +1,6 @@
 import { MacroRegistry, MacroCategory, MacroValueType } from '../engine/MacroRegistry.js';
-import { chat, chat_metadata } from '../../../script.js';
+import { chat, chat_metadata, system_message_types } from '../../../script.js';
+import { selected_group } from '../../group-chats.js';
 
 /**
  * Registers macros that inspect the current chat log and swipe state
@@ -33,6 +34,13 @@ export function registerChatMacros() {
         description: 'Last character/bot message in the chat.',
         returns: 'Last character/bot message in the chat.',
         handler: () => String(getLastCharMessage() ?? ''),
+    });
+
+    MacroRegistry.registerMacro('lastGroupMember', {
+        category: MacroCategory.NAMES,
+        description: 'Name of the last replying group member in a group chat. Empty string in solo chats or if no group member has replied yet.',
+        returns: 'Name of the last replying group member, or empty string.',
+        handler: () => String(getLastGroupMember() ?? ''),
     });
 
     MacroRegistry.registerMacro('firstIncludedMessageId', {
@@ -113,6 +121,17 @@ function getLastUserMessage() {
 function getLastCharMessage() {
     const mid = getLastMessageId({ filter: m => !m.is_user && !m.is_system });
     return typeof mid === 'number' ? (chat[mid]?.mes ?? '') : '';
+}
+
+function getLastGroupMember() {
+    if (!selected_group) {
+        return '';
+    }
+
+    const mid = getLastMessageId({
+        filter: m => m && !m.is_user && !m.is_system && m.extra?.type !== system_message_types.NARRATOR,
+    });
+    return typeof mid === 'number' ? (chat[mid]?.name ?? '') : '';
 }
 
 function getFirstIncludedMessageId() {
