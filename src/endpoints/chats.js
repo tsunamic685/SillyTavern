@@ -387,9 +387,13 @@ const QUERY_SEPARATOR_REGEX = /(?:\s|(?![#%&@])\p{P})+/u;
  * Marks belong to the character before them, as in the emoji variation of a symbol.
  */
 const SENTENCE_GAP_STICKY = /(?:[^\p{L}\p{M}\p{N}]\p{M}*)+/uy;
+/** Matches non-whitespace punctuation or symbols between parts of a single token (e.g. don't / don’t, well-known) */
+const TIGHT_GAP_STICKY = /(?:[^\p{L}\p{M}\p{N}\s\0]\p{M}*)+/uy;
 const WORD_CHAR_REGEX = /^[\p{L}\p{M}\p{N}]$/u;
 const MARK_REGEX = /^\p{M}$/u;
 const LETTER_OR_NUMBER_REGEX = /[\p{L}\p{N}]/u;
+/** Scripts that don't separate words with spaces, so word boundaries aren't expected around them */
+const NON_SPACED_SCRIPT_REGEX = /^(?!\p{M})[\p{Script_Extensions=Han}\p{Script_Extensions=Hiragana}\p{Script_Extensions=Katakana}\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}]$/u;
 
 /**
  * Checks whether an index falls in the middle of a UTF-16 surrogate pair.
@@ -449,47 +453,164 @@ function nextCodePointIndex(text, index) {
 }
 
 /**
- * Creates a linear-time matcher that checks whether a text contains `words` in order separated by
- * non-word characters (equivalent to joining them with `SENTENCE_GAP`, without exponential regex backtracking
- * when symbols or `#%&@` are repeated).
- * @param {string[]} words Lowercase words
- * @returns {(text: string) => boolean}
+ * Checks whether a single Unicode character is a word character in a space-separated script.
+ * @param {string} char Single Unicode character
+ * @returns {boolean}
  */
-function createSentenceMatcher(words) {
-    // The first word can't be the end of another word, but the last one can be the start of one, as it may not be typed out yet.
-    const needsWordStart = /^[\p{L}\p{M}\p{N}]/u.test(words[0]);
-    const wordMeta = words.map(word => ({
+function isSpacedWordChar(char) {
+    return WORD_CHAR_REGEX.test(char) && !NON_SPACED_SCRIPT_REGEX.test(char);
+}
+
+/**
+ * Gets the last Unicode character before `end` in `text` that isn't a combining mark.
+ * @param {string} text Text
+ * @param {number} [end=text.length] Code-unit index to search backward from
+ * @returns {string}
+ */
+function prevBaseCodePointChar(text, end = text.length) {
+    for (let index = end; index > 0;) {
+        const char = prevCodePointChar(text, index);
+        if (!MARK_REGEX.test(char)) {
+            return char;
+        }
+        index -= char.length;
+    }
+    return '';
+}
+
+/**
+ * Checks whether `pos` is a valid start boundary for a word match in `text`.
+ * @param {string} text Text
+ * @param {number} pos Code-unit index at the start of the match
+ * @param {boolean} needsStartBoundary Whether a preceding spaced word character invalidates the boundary
+ * @param {boolean} startsWithMark Whether the matched word starts with a combining mark
+ * @returns {boolean}
+ */
+function hasStartBoundary(text, pos, needsStartBoundary, startsWithMark) {
+    if (!needsStartBoundary || pos <= 0) {
+        return true;
+    }
+    const prevChar = prevCodePointChar(text, pos);
+    if (startsWithMark) {
+        return !WORD_CHAR_REGEX.test(prevChar);
+    }
+    const prevBaseChar = MARK_REGEX.test(prevChar) ? prevBaseCodePointChar(text, pos - prevChar.length) : prevChar;
+    return !isSpacedWordChar(prevBaseChar);
+}
+
+/**
+ * Checks whether `end` is a valid end boundary for a word match in `text`.
+ * @param {string} text Text
+ * @param {number} end Code-unit index immediately after the match
+ * @param {boolean} needsEndBoundary Whether a following spaced word character invalidates the boundary
+ * @returns {boolean}
+ */
+function hasEndBoundary(text, end, needsEndBoundary) {
+    if (end >= text.length) {
+        return true;
+    }
+    const nextChar = codePointCharAt(text, end);
+    if (MARK_REGEX.test(nextChar)) {
+        return false;
+    }
+    return !needsEndBoundary || !isSpacedWordChar(nextChar);
+}
+
+/**
+ * Precomputed word metadata for boundary and sentence matching.
+ * @typedef {object} WordMeta
+ * @property {string} word Lowercase word
+ * @property {number} firstLN Index of the first letter or number, or -1 if symbol-only
+ * @property {boolean} startsWithMark Whether the word starts with a combining mark
+ * @property {boolean} needsStartBoundary Whether a preceding spaced word character invalidates a word start
+ * @property {boolean} needsEndBoundary Whether a following spaced word character invalidates a word end
+ */
+
+/**
+ * Builds boundary metadata for a lowercase search word.
+ * @param {string} word Non-empty lowercase word
+ * @returns {WordMeta}
+ */
+function createWordMeta(word) {
+    const firstChar = codePointCharAt(word, 0);
+    const lastBaseChar = prevBaseCodePointChar(word);
+    return {
         word,
         firstLN: word.search(LETTER_OR_NUMBER_REGEX),
-    }));
+        startsWithMark: MARK_REGEX.test(firstChar),
+        needsStartBoundary: isSpacedWordChar(firstChar),
+        needsEndBoundary: isSpacedWordChar(lastBaseChar),
+    };
+}
+
+/**
+ * Finds the strongest word-boundary match for a word in `text`:
+ * 2 for a whole word, 1 for a word start (prefix), 0 if only found inside another word or absent.
+ * @param {string} text Lowercase text
+ * @param {WordMeta} meta Word metadata
+ * @returns {number}
+ */
+function matchWord(text, { word, startsWithMark, needsStartBoundary, needsEndBoundary }) {
+    let best = 0;
+    for (let pos = text.indexOf(word); pos !== -1; pos = text.indexOf(word, pos + 1)) {
+        const end = pos + word.length;
+        if (isSurrogateSplit(text, pos) || isSurrogateSplit(text, end)) {
+            continue;
+        }
+        if (!hasStartBoundary(text, pos, needsStartBoundary, startsWithMark)) {
+            continue;
+        }
+        if (hasEndBoundary(text, end, needsEndBoundary)) {
+            return 2;
+        }
+        best = 1;
+    }
+    return best;
+}
+
+/**
+ * Creates a linear-time matcher that checks whether a text contains `words` in order separated by
+ * `gapSticky` (without exponential regex backtracking when symbols or `#%&@` are repeated).
+ * Without `allowMidWord`, returns 2 for a whole-word end, 1 for a prefix end, or 0.
+ * With `allowMidWord`, returns 3 for whole-word, 2 for word-start prefix, 1 for mid-word, or 0.
+ * @param {string[]} words Lowercase words (at least 2)
+ * @param {RegExp} [gapSticky=SENTENCE_GAP_STICKY] Sticky regex matching the gap between words
+ * @param {boolean} [allowMidWord=false] Whether to also report matches without a start boundary as rank 1
+ * @returns {(text: string) => number}
+ */
+function createSentenceMatcher(words, gapSticky = SENTENCE_GAP_STICKY, allowMidWord = false) {
+    const wordMeta = words.map(createWordMeta);
     const firstWord = wordMeta[0];
+    const maxScore = allowMidWord ? 3 : 2;
 
     return (text) => {
+        let best = 0;
         for (let p0 = text.indexOf(firstWord.word); p0 !== -1;) {
             if (isSurrogateSplit(text, p0) || isSurrogateSplit(text, p0 + firstWord.word.length)) {
                 p0 = text.indexOf(firstWord.word, p0 + 1);
                 continue;
             }
-            if (needsWordStart && p0 > 0 && WORD_CHAR_REGEX.test(prevCodePointChar(text, p0))) {
+            const atStart = hasStartBoundary(text, p0, firstWord.needsStartBoundary, firstWord.startsWithMark);
+            if (!atStart && (!allowMidWord || best >= 1)) {
                 p0 = text.indexOf(firstWord.word, p0 + 1);
                 continue;
             }
 
             let pos = p0 + firstWord.word.length;
             let firstGapEnd = -1;
-            let matched = true;
+            let matched = 0;
             for (let i = 1; i < wordMeta.length; i++) {
-                SENTENCE_GAP_STICKY.lastIndex = pos;
-                if (!SENTENCE_GAP_STICKY.exec(text)) {
-                    matched = false;
+                gapSticky.lastIndex = pos;
+                if (!gapSticky.exec(text)) {
+                    matched = 0;
                     break;
                 }
-                const gapEnd = SENTENCE_GAP_STICKY.lastIndex;
+                const gapEnd = gapSticky.lastIndex;
                 if (i === 1) {
                     firstGapEnd = gapEnd;
                 }
                 const minStart = nextCodePointIndex(text, pos);
-                const { word, firstLN } = wordMeta[i];
+                const { word, firstLN, needsEndBoundary } = wordMeta[i];
                 const isLast = i === wordMeta.length - 1;
 
                 if (firstLN !== -1) {
@@ -497,10 +618,13 @@ function createSentenceMatcher(words) {
                     // any word containing a letter/number can only match at gapEnd - firstLN.
                     const p = gapEnd - firstLN;
                     if (p < minStart || p > gapEnd || isSurrogateSplit(text, p) || !text.startsWith(word, p) || isSurrogateSplit(text, p + word.length)) {
-                        matched = false;
+                        matched = 0;
                         break;
                     }
                     pos = p + word.length;
+                    if (isLast) {
+                        matched = hasEndBoundary(text, pos, needsEndBoundary) ? 2 : 1;
+                    }
                 } else {
                     // A symbol-only word stays inside the current gap run, so the earliest valid match
                     // (not followed by a combining mark if another gap is needed) dominates all later ones.
@@ -510,33 +634,49 @@ function createSentenceMatcher(words) {
                         if (isSurrogateSplit(text, p) || isSurrogateSplit(text, end)) {
                             continue;
                         }
-                        if (!isLast && (end >= gapEnd || MARK_REGEX.test(codePointCharAt(text, end)))) {
-                            continue;
+                        if (!isLast) {
+                            if (end >= gapEnd || MARK_REGEX.test(codePointCharAt(text, end))) {
+                                continue;
+                            }
+                            found = end;
+                            break;
                         }
-                        found = end;
-                        break;
+                        if (hasEndBoundary(text, end, needsEndBoundary)) {
+                            found = end;
+                            matched = 2;
+                            break;
+                        }
+                        if (found === -1) {
+                            found = end;
+                            matched = 1;
+                        }
                     }
                     if (found === -1) {
-                        matched = false;
+                        matched = 0;
                         break;
                     }
                     pos = found;
                 }
             }
-            if (matched) {
-                return true;
+            const score = matched > 0 ? (allowMidWord ? (atStart ? 1 + matched : 1) : matched) : 0;
+            if (score === maxScore) {
+                return maxScore;
+            }
+            if (score > best) {
+                best = score;
             }
             // If words[0] has no letters/numbers and entered a gap run, no later match in that same gap run can succeed
-            const nextFrom = firstWord.firstLN === -1 && firstGapEnd > p0 ? firstGapEnd : p0 + 1;
+            const nextFrom = firstWord.firstLN === -1 && !firstWord.needsStartBoundary && firstGapEnd > p0 ? firstGapEnd : p0 + 1;
             p0 = text.indexOf(firstWord.word, nextFrom);
         }
-        return false;
+        return best;
     };
 }
 
 /**
- * Creates the text query for a search with several words. Messages that have the words in this order rank highest (2),
- * then messages that have all of them in any order (1).
+ * Creates the text query for a search with several words. Ranks messages in one pass:
+ * 5 = whole-word sentence, 4 = prefix-end sentence, 3 = all whole words in the same message,
+ * 2 = all word starts in the same message, 1 = all substrings in the same message.
  * @param {string} query Search query
  * @returns {ChatTextQuery|null} Text query, or null if the query doesn't have several words
  */
@@ -549,11 +689,77 @@ export function createSentenceQuery(query) {
 
     const matchesSentence = createSentenceMatcher(words);
     const fragments = [...new Set(words)];
+    const uniqueWords = fragments.map(createWordMeta);
     return {
         fragments,
-        rankMessage: text => !fragments.every(word => text.includes(word)) ? 0 : matchesSentence(text) ? 2 : 1,
-        maxRank: 2,
+        rankMessage: (messageText) => {
+            if (!fragments.every(word => messageText.includes(word))) {
+                return 0;
+            }
+            const sentenceMatch = matchesSentence(messageText);
+            if (sentenceMatch > 0) {
+                return 3 + sentenceMatch;
+            }
+            let minWordMatch = 2;
+            for (const meta of uniqueWords) {
+                minWordMatch = Math.min(minWordMatch, matchWord(messageText, meta));
+                if (minWordMatch === 0) {
+                    break;
+                }
+            }
+            return 1 + minWordMatch;
+        },
+        maxRank: 5,
     };
+}
+
+/**
+ * Creates the ranked text query for any chat search string.
+ * - Multi-word queries use {@link createSentenceQuery} (ranks 1..5).
+ * - Single-token compounds/contractions with internal punctuation (e.g. `don't`, `well-known`) match their
+ *   parts across non-whitespace punctuation so curly apostrophes and typographic dashes match (ranks 1..3).
+ * - Single words rank whole words (3), word starts (2), and substrings (1).
+ * @param {string} query Search query
+ * @returns {ChatTextQuery|null} Text query, or null if the query is empty
+ */
+export function createSearchQuery(query) {
+    const text = String(query ?? '').trim().toLowerCase();
+    if (!text) {
+        return null;
+    }
+
+    const sentenceQuery = createSentenceQuery(text);
+    if (sentenceQuery) {
+        return sentenceQuery;
+    }
+
+    if (!/\s/.test(text)) {
+        const words = text.split(QUERY_SEPARATOR_REGEX).filter(word => word);
+        if (words.length >= 2) {
+            const matchesTight = createSentenceMatcher(words, TIGHT_GAP_STICKY, true);
+            const fragments = [...new Set(words)];
+            return {
+                fragments,
+                rankMessage: (messageText) => {
+                    if (!fragments.every(word => messageText.includes(word))) {
+                        return 0;
+                    }
+                    return matchesTight(messageText) || (messageText.includes(text) ? 1 : 0);
+                },
+                maxRank: 3,
+            };
+        }
+
+        const wordMeta = createWordMeta(text);
+        return {
+            fragments: [text],
+            rankMessage: messageText => !messageText.includes(text) ? 0 : 1 + matchWord(messageText, wordMeta),
+            maxRank: 3,
+        };
+    }
+
+    const fragments = [...new Set(text.split(/\s+/).filter(Boolean))];
+    return { fragments, maxRank: 1 };
 }
 
 /**
@@ -876,17 +1082,19 @@ function decodeStringValue(contents, valueStart, valueEnd) {
 }
 
 /**
- * Checks whether a JSON string value in raw chat file contents may contain one of the search fragments.
- * May return true for a value that doesn't contain one, but never false for one that does.
+ * Checks whether a JSON string value in raw chat file contents may contain one of the search fragments,
+ * returning its lowercased decoded value when it does (or `true` when `decodeOnHit` is false and the
+ * raw ASCII check succeeded without decoding). Returns `null` if the value can't contain any fragment.
  * The contents must not contain \u escapes.
  * @param {Buffer} contents Raw file contents
  * @param {number} valueStart Start of the value, after its opening quote
  * @param {number} valueEnd Position of the value's closing quote
  * @param {string[]} fragments Lowercase search fragments
  * @param {boolean} isRawQuery Whether all fragments pass {@link isRawSearchable}
- * @returns {boolean}
+ * @param {boolean} decodeOnHit Whether to return the decoded lowercase value on a raw hit
+ * @returns {string|boolean|null}
  */
-function valueMayContain(contents, valueStart, valueEnd, fragments, isRawQuery) {
+function matchRawValue(contents, valueStart, valueEnd, fragments, isRawQuery, decodeOnHit) {
     if (isRawQuery) {
         // Latin-1 maps each byte to one character and lowercasing it only changes ASCII letters into ASCII,
         // so this is an ASCII case-insensitive search over the raw bytes. Escape sequences can only cause
@@ -894,16 +1102,21 @@ function valueMayContain(contents, valueStart, valueEnd, fragments, isRawQuery) 
         const rawValue = contents.toString('latin1', valueStart, valueEnd);
         if (!LOWERCASE_TO_ASCII_LATIN1.some(sequence => rawValue.includes(sequence))) {
             const lowerRawValue = rawValue.toLowerCase();
-            return fragments.some(fragment => lowerRawValue.includes(fragment));
+            if (!fragments.some(fragment => lowerRawValue.includes(fragment))) {
+                return null;
+            }
+            if (!decodeOnHit) {
+                return true;
+            }
         }
     }
 
     const value = decodeStringValue(contents, valueStart, valueEnd);
     if (value === null) {
-        return false;
+        return null;
     }
     const lowerValue = value.toLowerCase();
-    return fragments.some(fragment => lowerValue.includes(fragment));
+    return fragments.some(fragment => lowerValue.includes(fragment)) ? lowerValue : null;
 }
 
 /**
@@ -915,9 +1128,10 @@ function valueMayContain(contents, valueStart, valueEnd, fragments, isRawQuery) 
  * @param {Buffer} contents Raw file contents, or the start of them if `isPartial` is set
  * @param {ChatTextQuery} query Text query with at least one fragment
  * @param {boolean} [isPartial=false] Whether the contents are only the start of the file
- * @returns {number|null} Rank of the chat (0 if it doesn't match), or null if that can't be determined this way
+ * @param {number} [minRank=1] Minimum rank of interest; lower-ranked messages are skipped
+ * @returns {number|null} Rank of the chat (0 if it doesn't reach `minRank`), or null if that can't be determined this way
  */
-function searchChatContents(contents, query, isPartial = false) {
+function searchChatContents(contents, query, isPartial = false, minRank = 1) {
     const { rankMessage, maxRank } = query;
     const fragments = rankMessage ? [getLongestFragment(query)] : query.fragments;
     let rank = 0;
@@ -933,7 +1147,13 @@ function searchChatContents(contents, query, isPartial = false) {
             continue;
         }
 
-        if (!valueMayContain(contents, valueStart, valueEnd, remainingFragments, isRawQuery)) {
+        const candidate = matchRawValue(contents, valueStart, valueEnd, remainingFragments, isRawQuery, Boolean(rankMessage));
+        if (candidate === null) {
+            continue;
+        }
+
+        // Skip parsing the full JSON line (including swipes/extra) unless this message text can beat the best rank so far
+        if (rankMessage && rankMessage(/** @type {string} */ (candidate)) <= Math.max(rank, minRank - 1)) {
             continue;
         }
 
@@ -956,9 +1176,12 @@ function searchChatContents(contents, query, isPartial = false) {
         if (jsonData) {
             const text = String(jsonData.mes || '').toLowerCase();
             if (rankMessage) {
-                rank = Math.max(rank, rankMessage(text));
-                if (rank >= maxRank) {
-                    return rank;
+                const lineRank = rankMessage(text);
+                if (lineRank >= minRank && lineRank > rank) {
+                    rank = lineRank;
+                    if (rank >= maxRank) {
+                        return rank;
+                    }
                 }
                 continue;
             }
@@ -1224,9 +1447,10 @@ function indexChatFile(pathToFile, stats, contents, protectedFiles) {
  * @param {ChatSearchIndexEntry} entry Index entry
  * @param {ChatTextQuery} query Text query
  * @param {Buffer[]} fragments Lowercase search fragments of the query as UTF-8
- * @returns {number|null} Rank of the chat (0 if it doesn't match), or null if a hit has to be confirmed
+ * @param {number} [minRank=1] Minimum rank of interest; lower-ranked entries are ruled out without reading the file
+ * @returns {number|null} Rank of the chat (0 if it doesn't reach `minRank`), or null if a hit has to be confirmed
  */
-function searchIndexEntry(entry, query, fragments) {
+function searchIndexEntry(entry, query, fragments, minRank = 1) {
     if (!fragments.every(fragment => entry.text.includes(fragment))) {
         return 0;
     }
@@ -1234,7 +1458,10 @@ function searchIndexEntry(entry, query, fragments) {
     const longestFragment = fragments.reduce((a, b) => b.length > a.length ? b : a);
     const rank = query.rankMessage ? rankIndexMessages(entry.text, query, longestFragment) : 1;
     // An entry that isn't exact may have more texts than the messages, so it can only rule a match out
-    return rank === 0 || entry.isExact ? rank : null;
+    if (rank < minRank) {
+        return 0;
+    }
+    return entry.isExact ? rank : null;
 }
 
 /**
@@ -1265,11 +1492,12 @@ function rankIndexMessages(text, query, fragment) {
  * @param {object} [options] - Additional options
  * @param {AbortSignal} [options.signal] - Aborts reading the file. The returned promise is then rejected.
  * @param {Set<string>} [options.searchedFiles] - All files of the current search, whose search index entries are kept
+ * @param {number} [options.minRank=1] - Minimum rank of interest for text queries; lower-ranked chats report rank 0
  * @returns {Promise<ChatInfo>}
  *
  * @typedef {(textArray: string[]) => boolean} ChatMatchFunction
  */
-export async function getChatInfo(pathToFile, additionalData = {}, withMetadata = false, matcher = null, { signal, searchedFiles = new Set() } = {}) {
+export async function getChatInfo(pathToFile, additionalData = {}, withMetadata = false, matcher = null, { signal, searchedFiles = new Set(), minRank = 1 } = {}) {
     signal?.throwIfAborted();
 
     const parsedPath = path.parse(pathToFile);
@@ -1283,6 +1511,7 @@ export async function getChatInfo(pathToFile, additionalData = {}, withMetadata 
     }
     // Messages are searched until a message has this rank
     const maxRank = textQuery ? textQuery.maxRank : 1;
+    const effectiveMinRank = textQuery ? Math.max(1, Math.min(minRank, maxRank)) : 1;
 
     // A chat that is deleted while a scan is running is not an error: treat it like a corrupted chat and move on.
     const chatVanished = () => {
@@ -1421,7 +1650,10 @@ export async function getChatInfo(pathToFile, additionalData = {}, withMetadata 
         if (jsonData) {
             const text = String(jsonData.mes || '').toLowerCase();
             if (rankMessage) {
-                matchRank = Math.max(matchRank, rankMessage(text));
+                const lineRank = rankMessage(text);
+                if (lineRank >= effectiveMinRank && lineRank > matchRank) {
+                    matchRank = lineRank;
+                }
                 return;
             }
             remainingFragments = remainingFragments.filter(fragment => !text.includes(fragment));
@@ -1441,7 +1673,7 @@ export async function getChatInfo(pathToFile, additionalData = {}, withMetadata 
         const encodedFragments = canUseIndex ? textQuery.fragments.map(fragment => Buffer.from(fragment, 'utf8')) : [];
         let indexEntry = canUseIndex ? getSearchIndexEntry(pathToFile, stats) : null;
         if (indexEntry) {
-            const isMatch = searchIndexEntry(indexEntry, textQuery, encodedFragments);
+            const isMatch = searchIndexEntry(indexEntry, textQuery, encodedFragments, effectiveMinRank);
             if (isMatch !== null) {
                 return applySummary(cached, isMatch);
             }
@@ -1452,7 +1684,7 @@ export async function getChatInfo(pathToFile, additionalData = {}, withMetadata 
         try {
             if (!contents) {
                 // Chats often match early, so the start of a large file is searched before the rest is read
-                const checkHead = shouldIndex ? undefined : (/** @type {Buffer} */ head) => searchChatContents(head, textQuery, true) >= maxRank;
+                const checkHead = shouldIndex ? undefined : (/** @type {Buffer} */ head) => searchChatContents(head, textQuery, true, maxRank) >= maxRank;
                 contents = await readChatFile(pathToFile, stats.size, signal, checkHead);
                 if (!contents) {
                     return applySummary(cached, maxRank);
@@ -1469,12 +1701,12 @@ export async function getChatInfo(pathToFile, additionalData = {}, withMetadata 
         if (contents.length === stats.size) {
             if (shouldIndex) {
                 indexEntry = indexChatFile(pathToFile, stats, contents, searchedFiles);
-                const isMatch = indexEntry ? searchIndexEntry(indexEntry, textQuery, encodedFragments) : null;
+                const isMatch = indexEntry ? searchIndexEntry(indexEntry, textQuery, encodedFragments, effectiveMinRank) : null;
                 if (isMatch !== null) {
                     return applySummary(cached, isMatch);
                 }
             }
-            const isMatch = searchChatContents(contents, textQuery);
+            const isMatch = searchChatContents(contents, textQuery, false, effectiveMinRank);
             if (isMatch !== null) {
                 return applySummary(cached, isMatch);
             }
@@ -2113,13 +2345,9 @@ router.post('/search', validateAvatarUrlMiddleware, async function (request, res
          * @property {string} [preview_message] - A preview of the last message
          */
 
-        // Several words are searched as a sentence. If no chat has it, their order doesn't matter, but they have to be in
-        // the same message, as almost every long chat contains common words somewhere.
-        const trimmedQuery = query ? String(query).trim() : '';
+        // Rank matches by whole-word / sentence precision in one pass (see createSearchQuery).
         /** @type {ChatTextQuery|null} */
-        const matcher = trimmedQuery
-            ? createSentenceQuery(trimmedQuery) ?? { fragments: trimmedQuery.toLowerCase().split(/\s+/).filter(x => x), maxRank: 1 }
-            : null;
+        const matcher = query ? createSearchQuery(String(query)) : null;
         const maxRank = matcher ? matcher.maxRank : 1;
 
         /**
@@ -2161,31 +2389,35 @@ router.post('/search', validateAvatarUrlMiddleware, async function (request, res
 
         const searchedFiles = new Set(chatFiles);
 
+        // Chats with at least the highest rank found in any message are shown (or all matching chats if
+        // only chat names matched). This depends on all chats, not only on those within the limit, so
+        // that loading more results doesn't change it.
+        /** @type {SearchChatResult[][]} Results with at least rank `r` (1-indexed) */
+        const resultsByRank = Array.from({ length: maxRank + 1 }, () => []);
+        let bestMessageRank = maxRank === 1 ? 1 : 0;
+
         // Read several files at once, so that waiting for the disk overlaps with processing.
         // Results are still collected in the scan order.
         /** @type {Map<number, Promise<{ value?: ChatInfo, error?: any }>>} */
         const pending = new Map();
         let nextFileIndex = 0;
         const fillQueue = () => {
+            // Once the current best tier has already reached `limit`, lower-or-equal messages can neither
+            // enter that bucket nor raise `bestMessageRank`, so only strictly higher ranks matter.
+            const minRank = hasLimit && bestMessageRank > 0 && resultsByRank[bestMessageRank].length >= limit
+                ? Math.min(maxRank, bestMessageRank + 1)
+                : Math.max(1, bestMessageRank);
             while (pending.size < SEARCH_CONCURRENCY && nextFileIndex < chatFiles.length) {
                 const index = nextFileIndex++;
-                const promise = getChatInfo(chatFiles[index], {}, false, matcher, { signal: scanController.signal, searchedFiles })
+                const promise = getChatInfo(chatFiles[index], {}, false, matcher, { signal: scanController.signal, searchedFiles, minRank })
                     .then(value => ({ value }), error => ({ error }));
                 pending.set(index, promise);
             }
         };
 
-        // Chats with the highest rank are shown if a message has it. Otherwise all matching chats are. This depends on all
-        // chats, not only on those within the limit, so that loading more results doesn't change it.
-        /** @type {SearchChatResult[]} */
-        const bestResults = [];
-        /** @type {SearchChatResult[]} */
-        const otherResults = [];
-        let showsOnlyBest = maxRank === 1;
-
         try {
             for (let index = 0; index < chatFiles.length; index++) {
-                if (hasLimit && showsOnlyBest && bestResults.length >= limit) {
+                if (hasLimit && bestMessageRank >= maxRank && resultsByRank[maxRank].length >= limit) {
                     break;
                 }
 
@@ -2214,7 +2446,15 @@ router.post('/search', validateAvatarUrlMiddleware, async function (request, res
                     continue;
                 }
 
-                showsOnlyBest ||= messageRank >= maxRank;
+                if (messageRank > bestMessageRank) {
+                    bestMessageRank = messageRank;
+                }
+
+                const minRank = Math.max(1, bestMessageRank);
+                if (rank < minRank) {
+                    continue;
+                }
+
                 /** @type {SearchChatResult} */
                 const result = {
                     file_name: chatInfo.file_id,
@@ -2223,11 +2463,10 @@ router.post('/search', validateAvatarUrlMiddleware, async function (request, res
                     last_mes: chatInfo.last_mes,
                     preview_message: getPreviewMessage(chatInfo.mes),
                 };
-                if (rank >= maxRank && (!hasLimit || bestResults.length < limit)) {
-                    bestResults.push(result);
-                }
-                if (!showsOnlyBest && (!hasLimit || otherResults.length < limit)) {
-                    otherResults.push(result);
+                for (let r = minRank; r <= rank; r++) {
+                    if (!hasLimit || resultsByRank[r].length < limit) {
+                        resultsByRank[r].push(result);
+                    }
                 }
             }
         } finally {
@@ -2235,7 +2474,7 @@ router.post('/search', validateAvatarUrlMiddleware, async function (request, res
             scanController.abort();
         }
 
-        return response.send(showsOnlyBest ? bestResults : otherResults);
+        return response.send(resultsByRank[Math.max(1, bestMessageRank)]);
     } catch (error) {
         console.error('Chat search error:', error);
         return response.status(500).json({ error: 'Search failed' });
