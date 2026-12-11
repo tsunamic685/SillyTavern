@@ -1,23 +1,33 @@
 /**
- * Pure tree-building and section-selection helpers for the enhanced Chat History menu.
- * Groups branches and checkpoints under their parent chats, tracks ancestor paths,
- * and computes the pinned Current Chat and Recent Messages sections.
+ * Pure tree-building, sorting, flattening, and section-selection helpers for the enhanced Chat History menu.
+ * Designed for worst-case chat histories with thousands of branches and checkpoints.
  */
 
 export const RECENT_CHATS_DEFAULT_LIMIT = 5;
 export const MAX_VISUAL_TREE_DEPTH = 4;
 export const BRANCH_CHILDREN_PAGE_SIZE = 50;
+export const INITIAL_VISIBLE_TREE_ROWS = 150;
+export const VISIBLE_TREE_CHUNK_SIZE = 60;
 export const CHAT_HISTORY_RECENT_COLLAPSED_KEY = 'ChatHistoryRecentCollapsed';
+export const CHAT_HISTORY_SORT_ORDER_KEY = 'ChatHistorySortOrder';
 
 const LEGACY_SUFFIX_REGEX = /^(.+?)\s+-\s+(?:Checkpoint|Branch)\s+#\d+$/i;
 const LEGACY_PREFIX_REGEX = /^(?:Checkpoint|Branch)\s+#\d+\s+-\s+(.+)$/i;
 const CHECKPOINT_NAME_REGEX = /\bcheckpoint\b/i;
 
+/** Cached collator for fast natural-numeric tie-breaking (e.g. Branch #100 vs Branch #2). */
+const naturalCollator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
+
+/**
+ * @typedef {'newest'|'oldest'} ChatHistorySortOrder
+ */
+
 /**
  * @typedef {object} ChatHistoryItem
  * @property {object} chat Raw chat object from `/api/chats/search`
- * @property {any} [date] Parsed moment object for `chat.last_mes`
+ * @property {any} [date] Optional parsed moment object for `chat.last_mes`
  * @property {number} timestampMs Epoch milliseconds for `chat.last_mes` (0 if invalid)
+ * @property {number} [mtimeMs] File modification time in epoch milliseconds (0 if unavailable)
  */
 
 /**
@@ -27,18 +37,45 @@ const CHECKPOINT_NAME_REGEX = /\bcheckpoint\b/i;
 /**
  * @typedef {object} ChatHistoryTreeNode
  * @property {object} chat Raw chat object
- * @property {any} [date] Parsed moment object
+ * @property {any} [date] Optional parsed moment object
  * @property {number} timestampMs Epoch milliseconds for `chat.last_mes`
+ * @property {number} mtimeMs File modification time in epoch milliseconds
  * @property {string} fileName Chat filename without extension
  * @property {string} parentName Declared or inferred parent chat filename (empty for root chats)
  * @property {string} attachedParentName Parent chat filename within the current tree (empty if root or orphaned)
  * @property {ChatNodeKind} kind Classification of the chat node
- * @property {ChatHistoryTreeNode[]} children Direct child nodes, sorted newest activity first
+ * @property {ChatHistoryTreeNode[]} children Direct child nodes
  * @property {number} descendantCount Total number of descendants (direct and nested)
  * @property {number} branchCount Total number of branch descendants
  * @property {number} checkpointCount Total number of checkpoint descendants
  * @property {number} subtreeLatestMs Most recent message timestamp across this node and all descendants
+ * @property {number} subtreeLatestMtimeMs Most recent file mtime across this node and all descendants
+ * @property {number} subtreeEarliestMs Earliest non-zero message timestamp across this node and all descendants
+ * @property {number} subtreeEarliestMtimeMs Earliest non-zero file mtime across this node and all descendants
  * @property {number} depth Nesting depth (0 for top-level roots)
+ */
+
+/**
+ * @typedef {object} VisibleTreeNodeEntry
+ * @property {'node'} type
+ * @property {ChatHistoryTreeNode} node
+ * @property {number} visualDepth
+ * @property {boolean} isExpanded
+ * @property {boolean} containsCurrentChat
+ */
+
+/**
+ * @typedef {object} VisibleTreeShowMoreEntry
+ * @property {'show_more'} type
+ * @property {ChatHistoryTreeNode} parentNode
+ * @property {number} visualDepth
+ * @property {number} shownCount
+ * @property {number} remainingCount
+ * @property {number} nextStep
+ */
+
+/**
+ * @typedef {VisibleTreeNodeEntry | VisibleTreeShowMoreEntry} VisibleTreeEntry
  */
 
 /**
@@ -76,43 +113,103 @@ export function classifyChildKind(fileName, hasParent) {
 }
 
 /**
- * Compares two tree nodes by newest subtree activity, then own timestamp, then filename.
+ * Compares two tree nodes in newest-first order (descending by subtree activity, own timestamp,
+ * file modification time, and natural-numeric filename).
  * @param {ChatHistoryTreeNode} a First node
  * @param {ChatHistoryTreeNode} b Second node
  * @returns {number}
  */
-function compareTreeNodes(a, b) {
+function compareTreeNodesNewest(a, b) {
     if (b.subtreeLatestMs !== a.subtreeLatestMs) {
         return b.subtreeLatestMs - a.subtreeLatestMs;
     }
     if (b.timestampMs !== a.timestampMs) {
         return b.timestampMs - a.timestampMs;
     }
-    return a.fileName.localeCompare(b.fileName);
+    if (b.subtreeLatestMtimeMs !== a.subtreeLatestMtimeMs) {
+        return b.subtreeLatestMtimeMs - a.subtreeLatestMtimeMs;
+    }
+    if (b.mtimeMs !== a.mtimeMs) {
+        return b.mtimeMs - a.mtimeMs;
+    }
+    return naturalCollator.compare(b.fileName, a.fileName);
+}
+
+/**
+ * Compares two tree nodes in oldest-first order (ascending by earliest activity, own timestamp,
+ * file modification time, and natural-numeric filename).
+ * @param {ChatHistoryTreeNode} a First node
+ * @param {ChatHistoryTreeNode} b Second node
+ * @returns {number}
+ */
+function compareTreeNodesOldest(a, b) {
+    if (a.subtreeEarliestMs !== b.subtreeEarliestMs) {
+        return a.subtreeEarliestMs - b.subtreeEarliestMs;
+    }
+    if (a.timestampMs !== b.timestampMs) {
+        return a.timestampMs - b.timestampMs;
+    }
+    if (a.subtreeEarliestMtimeMs !== b.subtreeEarliestMtimeMs) {
+        return a.subtreeEarliestMtimeMs - b.subtreeEarliestMtimeMs;
+    }
+    if (a.mtimeMs !== b.mtimeMs) {
+        return a.mtimeMs - b.mtimeMs;
+    }
+    return naturalCollator.compare(a.fileName, b.fileName);
+}
+
+/**
+ * Sorts a tree's roots and every node's children in place according to `sortOrder`.
+ * @param {ChatHistoryTreeNode[]} roots Root nodes
+ * @param {ChatHistorySortOrder} [sortOrder='newest'] Sort order (`'newest'` or `'oldest'`)
+ */
+export function sortChatHistoryTree(roots, sortOrder = 'newest') {
+    const comparator = sortOrder === 'oldest' ? compareTreeNodesOldest : compareTreeNodesNewest;
+    roots.sort(comparator);
+
+    // Iterative stack traversal avoids recursion limits on very deep branch chains
+    const stack = [...roots];
+    while (stack.length > 0) {
+        const node = stack.pop();
+        if (node.children.length > 1) {
+            node.children.sort(comparator);
+        }
+        for (let i = 0; i < node.children.length; i++) {
+            if (node.children[i].children.length > 0) {
+                stack.push(node.children[i]);
+            }
+        }
+    }
 }
 
 /**
  * Builds a cycle-safe collapsible tree of chats, branches, and checkpoints.
  * @param {ChatHistoryItem[]} items Chat items to organize
+ * @param {object} [options] Options
+ * @param {ChatHistorySortOrder} [options.sortOrder='newest'] Initial sort order (`'newest'` or `'oldest'`)
  * @returns {{ roots: ChatHistoryTreeNode[], nodeByName: Map<string, ChatHistoryTreeNode>, hasAnyBranches: boolean }}
  */
-export function buildChatHistoryTree(items) {
+export function buildChatHistoryTree(items, { sortOrder = 'newest' } = {}) {
     /** @type {Map<string, ChatHistoryTreeNode>} */
     const nodeByName = new Map();
 
-    for (const item of items) {
+    for (let i = 0; i < items.length; i++) {
+        const item = items[i];
         const fileName = String(item?.chat?.file_name ?? '');
         if (!fileName || nodeByName.has(fileName)) {
             continue;
         }
         const rawTimestamp = Number(item.timestampMs);
         const timestampMs = Number.isFinite(rawTimestamp) ? rawTimestamp : 0;
+        const rawMtime = Number(item.mtimeMs ?? item.chat.mtime_ms ?? 0);
+        const mtimeMs = Number.isFinite(rawMtime) ? rawMtime : 0;
         const explicitParent = typeof item.chat.main_chat === 'string' ? item.chat.main_chat.trim() : '';
 
         nodeByName.set(fileName, {
             chat: item.chat,
             date: item.date,
             timestampMs,
+            mtimeMs,
             fileName,
             parentName: explicitParent === fileName ? '' : explicitParent,
             attachedParentName: '',
@@ -122,6 +219,9 @@ export function buildChatHistoryTree(items) {
             branchCount: 0,
             checkpointCount: 0,
             subtreeLatestMs: timestampMs,
+            subtreeLatestMtimeMs: mtimeMs,
+            subtreeEarliestMs: timestampMs,
+            subtreeEarliestMtimeMs: mtimeMs,
             depth: 0,
         });
     }
@@ -172,25 +272,49 @@ export function buildChatHistoryTree(items) {
         node.attachedParentName = parentName;
     }
 
-    /**
-     * Computes depth, descendant counts, and subtree latest timestamps bottom-up, and sorts children.
-     * @param {ChatHistoryTreeNode} node Current node
-     * @param {number} depth Current depth
-     */
-    const finalizeSubtree = (node, depth) => {
+    // Compute depths top-down and aggregate descendant counts + min/max timestamps bottom-up iteratively
+    /** @type {ChatHistoryTreeNode[]} */
+    const postOrder = [];
+    /** @type {{ node: ChatHistoryTreeNode, depth: number }[]} */
+    const depthStack = [];
+    for (let i = roots.length - 1; i >= 0; i--) {
+        depthStack.push({ node: roots[i], depth: 0 });
+    }
+    while (depthStack.length > 0) {
+        const { node, depth } = depthStack.pop();
         node.depth = depth;
+        postOrder.push(node);
+        for (let i = node.children.length - 1; i >= 0; i--) {
+            depthStack.push({ node: node.children[i], depth: depth + 1 });
+        }
+    }
+
+    for (let i = postOrder.length - 1; i >= 0; i--) {
+        const node = postOrder[i];
         let descendantCount = 0;
         let branchCount = 0;
         let checkpointCount = 0;
         let subtreeLatestMs = node.timestampMs;
+        let subtreeLatestMtimeMs = node.mtimeMs;
+        let subtreeEarliestMs = node.timestampMs;
+        let subtreeEarliestMtimeMs = node.mtimeMs;
 
-        for (const child of node.children) {
-            finalizeSubtree(child, depth + 1);
+        for (let c = 0; c < node.children.length; c++) {
+            const child = node.children[c];
             descendantCount += 1 + child.descendantCount;
             branchCount += (child.kind === 'branch' ? 1 : 0) + child.branchCount;
             checkpointCount += (child.kind === 'checkpoint' ? 1 : 0) + child.checkpointCount;
             if (child.subtreeLatestMs > subtreeLatestMs) {
                 subtreeLatestMs = child.subtreeLatestMs;
+            }
+            if (child.subtreeLatestMtimeMs > subtreeLatestMtimeMs) {
+                subtreeLatestMtimeMs = child.subtreeLatestMtimeMs;
+            }
+            if (child.subtreeEarliestMs > 0 && (subtreeEarliestMs === 0 || child.subtreeEarliestMs < subtreeEarliestMs)) {
+                subtreeEarliestMs = child.subtreeEarliestMs;
+            }
+            if (child.subtreeEarliestMtimeMs > 0 && (subtreeEarliestMtimeMs === 0 || child.subtreeEarliestMtimeMs < subtreeEarliestMtimeMs)) {
+                subtreeEarliestMtimeMs = child.subtreeEarliestMtimeMs;
             }
         }
 
@@ -198,16 +322,103 @@ export function buildChatHistoryTree(items) {
         node.branchCount = branchCount;
         node.checkpointCount = checkpointCount;
         node.subtreeLatestMs = subtreeLatestMs;
-        node.children.sort(compareTreeNodes);
-    };
-
-    for (const root of roots) {
-        finalizeSubtree(root, 0);
+        node.subtreeLatestMtimeMs = subtreeLatestMtimeMs;
+        node.subtreeEarliestMs = subtreeEarliestMs;
+        node.subtreeEarliestMtimeMs = subtreeEarliestMtimeMs;
     }
-    roots.sort(compareTreeNodes);
+
+    sortChatHistoryTree(roots, sortOrder);
 
     const hasAnyBranches = roots.some(root => root.descendantCount > 0);
     return { roots, nodeByName, hasAnyBranches };
+}
+
+/**
+ * Flattens the currently visible portion of a chat history tree into an ordered list of
+ * rows and per-parent "Show more" markers. Runs iteratively in O(visible nodes) so
+ * even expanding 5,000+ branches computes in a few milliseconds without touching the DOM.
+ * @param {ChatHistoryTreeNode[]} roots Root nodes
+ * @param {object} [options] Options
+ * @param {boolean} [options.expandAllActive=false] Whether all non-manually-collapsed parents are expanded
+ * @param {Set<string>} [options.expandedParents] Manually expanded parent filenames
+ * @param {Set<string>} [options.collapsedParents] Manually collapsed parent filenames
+ * @param {Set<string>} [options.autoExpandSet] Auto-expanded parent filenames (e.g. current chat path)
+ * @param {Set<string>} [options.activeAncestorSet] Ancestor filenames containing the current chat
+ * @param {Map<string, number>} [options.childLimits] Per-parent visible direct child limits
+ * @param {number} [options.defaultChildPageSize=BRANCH_CHILDREN_PAGE_SIZE] Default direct children shown per expanded parent
+ * @param {boolean} [options.isSearching=false] Whether a search/filter query is active
+ * @returns {VisibleTreeEntry[]}
+ */
+export function flattenVisibleTree(roots, {
+    expandAllActive = false,
+    expandedParents = new Set(),
+    collapsedParents = new Set(),
+    autoExpandSet = new Set(),
+    activeAncestorSet = new Set(),
+    childLimits = new Map(),
+    defaultChildPageSize = BRANCH_CHILDREN_PAGE_SIZE,
+    isSearching = false,
+} = {}) {
+    /** @type {VisibleTreeEntry[]} */
+    const entries = [];
+    /** @type {({ kind: 'node', node: ChatHistoryTreeNode } | { kind: 'show_more', entry: VisibleTreeShowMoreEntry })[]} */
+    const stack = [];
+
+    for (let i = roots.length - 1; i >= 0; i--) {
+        stack.push({ kind: 'node', node: roots[i] });
+    }
+
+    while (stack.length > 0) {
+        const task = stack.pop();
+        if (task.kind === 'show_more') {
+            entries.push(task.entry);
+            continue;
+        }
+
+        const node = task.node;
+        const hasChildren = node.children.length > 0;
+        const isExpanded = hasChildren && !collapsedParents.has(node.fileName) && (
+            expandAllActive
+            || expandedParents.has(node.fileName)
+            || autoExpandSet.has(node.fileName)
+            || isSearching
+        );
+        const containsCurrentChat = hasChildren && activeAncestorSet.has(node.fileName);
+
+        entries.push({
+            type: 'node',
+            node,
+            visualDepth: Math.min(node.depth, MAX_VISUAL_TREE_DEPTH),
+            isExpanded,
+            containsCurrentChat,
+        });
+
+        if (isExpanded) {
+            const rawLimit = childLimits.get(node.fileName) ?? defaultChildPageSize;
+            const visibleCount = Math.min(rawLimit, node.children.length);
+            const remaining = node.children.length - visibleCount;
+
+            if (remaining > 0) {
+                stack.push({
+                    kind: 'show_more',
+                    entry: {
+                        type: 'show_more',
+                        parentNode: node,
+                        visualDepth: Math.min(node.depth + 1, MAX_VISUAL_TREE_DEPTH),
+                        shownCount: visibleCount,
+                        remainingCount: remaining,
+                        nextStep: Math.min(defaultChildPageSize, remaining),
+                    },
+                });
+            }
+
+            for (let i = visibleCount - 1; i >= 0; i--) {
+                stack.push({ kind: 'node', node: node.children[i] });
+            }
+        }
+    }
+
+    return entries;
 }
 
 /**
@@ -245,9 +456,14 @@ export function subtreeContainsChat(node, targetFileName) {
     if (!targetFileName || !node?.children?.length) {
         return false;
     }
-    for (const child of node.children) {
-        if (child.fileName === targetFileName || subtreeContainsChat(child, targetFileName)) {
+    const stack = [...node.children];
+    while (stack.length > 0) {
+        const current = stack.pop();
+        if (current.fileName === targetFileName) {
             return true;
+        }
+        for (let i = 0; i < current.children.length; i++) {
+            stack.push(current.children[i]);
         }
     }
     return false;
@@ -306,7 +522,12 @@ export function getPinnedChatSections(items, currentChat, { recentLimit = RECENT
         if (bTime !== aTime) {
             return bTime - aTime;
         }
-        return String(a.chat.file_name).localeCompare(String(b.chat.file_name));
+        const aMtime = Number.isFinite(Number(a.mtimeMs ?? a.chat.mtime_ms ?? 0)) ? Number(a.mtimeMs ?? a.chat.mtime_ms ?? 0) : 0;
+        const bMtime = Number.isFinite(Number(b.mtimeMs ?? b.chat.mtime_ms ?? 0)) ? Number(b.mtimeMs ?? b.chat.mtime_ms ?? 0) : 0;
+        if (bMtime !== aMtime) {
+            return bMtime - aMtime;
+        }
+        return naturalCollator.compare(String(b.chat.file_name), String(a.chat.file_name));
     });
 
     const recentItems = sorted.slice(0, recentLimit).map(enrich);

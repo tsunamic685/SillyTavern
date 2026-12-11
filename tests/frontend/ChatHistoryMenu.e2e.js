@@ -126,6 +126,7 @@ test.describe('Chat history', () => {
             const { accountStorage } = await import('/scripts/util/AccountStorage.js');
             accountStorage.setItem('chat_saved_filters', '[]');
             accountStorage.setItem('ChatHistoryRecentCollapsed', 'false');
+            accountStorage.setItem('ChatHistorySortOrder', 'newest');
             script.characters.push({ name: 'Test', avatar: 'Test.png', chat: 'Side Quest - Branch #1', data: { name: 'Test' } });
             script.setCharacterId(script.characters.length - 1);
         });
@@ -148,31 +149,43 @@ test.describe('Chat history', () => {
 
         // Main Story has 1 branch and 1 checkpoint, collapsed by default
         const mainStoryNode = page.locator('#select_chat_div .select_chat_tree_node[data-file-name="Main Story"]');
-        const mainStoryToggle = mainStoryNode.locator('> .select_chat_block_wrapper .select_chat_branch_toggle');
-        const mainStoryChildren = mainStoryNode.locator('> .select_chat_branch_children');
+        const mainStoryToggle = mainStoryNode.locator('.select_chat_branch_toggle');
+        const mainStoryChildren = page.locator('#select_chat_div .select_chat_tree_node[data-parent="Main Story"]');
         await expect(mainStoryToggle).toContainText('1 branch, 1 checkpoint');
-        await expect(mainStoryChildren).toBeHidden();
+        await expect(mainStoryChildren).toHaveCount(0);
 
         // Clicking the toggle expands Main Story's branch & checkpoint
         await mainStoryToggle.click();
-        await expect(mainStoryChildren).toBeVisible();
+        await expect(mainStoryChildren).toHaveCount(2);
         await expect(mainStoryChildren.locator('.select_chat_block_filename')).toHaveText([
             'Main Story - Branch #1',
             'Main Story - Checkpoint #1',
         ]);
 
+        // Reversible sort button switches between Newest first and Oldest first
+        const sortBtn = page.locator('#select_chat_div .select_chat_tree_sort_toggle');
+        await expect(sortBtn).toHaveAttribute('data-sort-order', 'newest');
+        await sortBtn.click();
+        await expect(sortBtn).toHaveAttribute('data-sort-order', 'oldest');
+        await expect(mainStoryChildren.locator('.select_chat_block_filename')).toHaveText([
+            'Main Story - Checkpoint #1',
+            'Main Story - Branch #1',
+        ]);
+        await sortBtn.click();
+        await expect(sortBtn).toHaveAttribute('data-sort-order', 'newest');
+
         // Side Quest was auto-expanded because the currently active chat is inside it
-        const sideQuestChildren = page.locator('#select_chat_div .select_chat_tree_node[data-file-name="Side Quest"] > .select_chat_branch_children');
-        await expect(sideQuestChildren).toBeVisible();
+        const sideQuestChildren = page.locator('#select_chat_div .select_chat_tree_node[data-parent="Side Quest"]');
+        await expect(sideQuestChildren).toHaveCount(1);
 
         // Collapse all hides both branch groups; Locate on a collapsed branch in Recent Messages expands its parent
         await page.locator('#select_chat_div .select_chat_tree_collapse_all').click();
-        await expect(mainStoryChildren).toBeHidden();
-        await expect(sideQuestChildren).toBeHidden();
+        await expect(mainStoryChildren).toHaveCount(0);
+        await expect(sideQuestChildren).toHaveCount(0);
 
         await recentItems.first().locator('.select_chat_quick_locate').click();
         await expect(page.locator('#shadow_select_chat_popup')).toBeVisible();
-        await expect(mainStoryChildren).toBeVisible();
+        await expect(mainStoryChildren).toHaveCount(2);
 
         // Recent Messages section itself can be collapsed and expanded
         const recentList = page.locator('#select_chat_div .select_chat_recent_list');
@@ -182,8 +195,8 @@ test.describe('Chat history', () => {
         await expect(recentList).toBeVisible();
 
         await page.locator('#select_chat_div .select_chat_tree_expand_all').click();
-        await expect(mainStoryChildren).toBeVisible();
-        await expect(sideQuestChildren).toBeVisible();
+        await expect(mainStoryChildren).toHaveCount(2);
+        await expect(sideQuestChildren).toHaveCount(1);
 
         // Searching hides Current Chat / Recent Messages and shows matching chats
         await page.locator('#select_chat_search').fill('Checkpoint');
@@ -226,28 +239,39 @@ test.describe('Chat history', () => {
         await expect(mainStoryToggle).toBeVisible();
     });
 
-    test('lazily renders and paginates large branch counts under a parent chat', async ({ page }) => {
-        const TOTAL_BRANCHES = 160;
-        const mockChats = [
-            {
-                file_name: 'Mega Story',
-                file_size: '50 KB',
-                message_count: 100,
-                last_mes: '2026-01-01T00:00:00.000Z',
-                preview_message: 'Root story message',
+    test('handles 5,000+ chats and clicking Expand all without freezing or crashing the tab', async ({ page }) => {
+        const ROOT_COUNT = 50;
+        const BRANCHES_PER_ROOT = 100;
+        const mockChats = [];
+        for (let r = 0; r < ROOT_COUNT; r++) {
+            const rootName = `Story ${r + 1}`;
+            const rootMs = Date.UTC(2026, 0, 1, r, 0);
+            mockChats.push({
+                file_name: rootName,
+                file_size: '20 KB',
+                message_count: 50,
+                last_mes: new Date(rootMs).toISOString(),
+                last_mes_ms: rootMs,
+                mtime_ms: rootMs,
+                preview_message: `Root ${r + 1} preview`,
                 main_chat: '',
                 tags: [],
-            },
-            ...Array.from({ length: TOTAL_BRANCHES }, (_, i) => ({
-                file_name: `Mega Story - Branch #${i + 1}`,
-                file_size: '10 KB',
-                message_count: 12,
-                last_mes: new Date(Date.UTC(2026, 0, 2, 0, i)).toISOString(),
-                preview_message: `Branch ${i + 1} preview`,
-                main_chat: 'Mega Story',
-                tags: [],
-            })),
-        ];
+            });
+            for (let b = 0; b < BRANCHES_PER_ROOT; b++) {
+                const branchMs = Date.UTC(2026, 1, 1, r, b);
+                mockChats.push({
+                    file_name: `${rootName} - Branch #${b + 1}`,
+                    file_size: '10 KB',
+                    message_count: 15,
+                    last_mes: new Date(branchMs).toISOString(),
+                    last_mes_ms: branchMs,
+                    mtime_ms: branchMs,
+                    preview_message: `${rootName} branch ${b + 1}`,
+                    main_chat: rootName,
+                    tags: [],
+                });
+            }
+        }
 
         await page.route('**/api/settings/save', route => route.fulfill({ json: { result: 'ok' } }));
         await page.route('**/api/settings/get', async (route) => {
@@ -264,7 +288,8 @@ test.describe('Chat history', () => {
             accountStorage.setItem('chat_saved_filters', '[]');
             accountStorage.setItem('ChatHistoryLimit', '0');
             accountStorage.setItem('ChatHistoryRecentCollapsed', 'false');
-            script.characters.push({ name: 'Test', avatar: 'Test.png', chat: 'Mega Story', data: { name: 'Test' } });
+            accountStorage.setItem('ChatHistorySortOrder', 'newest');
+            script.characters.push({ name: 'Test', avatar: 'Test.png', chat: 'Story 1', data: { name: 'Test' } });
             script.setCharacterId(script.characters.length - 1);
         });
 
@@ -272,28 +297,32 @@ test.describe('Chat history', () => {
         await page.locator('#option_select_chat').click();
         await expect(page.locator('#shadow_select_chat_popup')).toBeVisible();
 
-        // Collapsed branches are NOT materialized in DOM up front — only the 1 root chat block exists
-        await expect(page.locator('#select_chat_div .select_chat_block')).toHaveCount(1);
+        // Only the 50 root nodes are mounted initially (collapsed branches are NOT in DOM)
+        await expect(page.locator('#select_chat_div .select_chat_block')).toHaveCount(ROOT_COUNT);
+        await expect(page.locator('#select_chat_div .select_chat_tree_section .select_chat_section_title')).toContainText('5050');
 
-        const megaNode = page.locator('#select_chat_div .select_chat_tree_node[data-file-name="Mega Story"]');
-        const megaToggle = megaNode.locator('> .select_chat_block_wrapper .select_chat_branch_toggle');
-        const megaChildren = megaNode.locator('> .select_chat_branch_children');
-        await expect(megaToggle).toContainText('160 branches');
+        // Clicking Expand all on 5,050 chats stays windowed & responsive (<= 160 blocks mounted instead of 5,050)
+        await page.locator('#select_chat_div .select_chat_tree_expand_all').click();
+        const mountedAfterExpandAll = await page.locator('#select_chat_div .select_chat_block').count();
+        expect(mountedAfterExpandAll).toBeGreaterThan(50);
+        expect(mountedAfterExpandAll).toBeLessThanOrEqual(160);
+        await expect(page.locator('#select_chat_div .select_chat_tree_sentinel')).toBeVisible();
 
-        // Expanding renders only the first page (50 branches) + Show more controls
-        await megaToggle.click();
-        await expect(megaChildren).toBeVisible();
-        await expect(megaChildren.locator('> .select_chat_tree_node')).toHaveCount(50);
-        const showMoreBtn = megaChildren.locator('.select_chat_branch_show_more[data-show-all="false"]');
-        await expect(showMoreBtn).toContainText('Show 50 more (110 remaining)');
+        // First expanded branch under Story 50 is the newest (#100); toggling sort flips to oldest (#1) under Story 1
+        const firstChildFilename = page.locator('#select_chat_div .select_chat_tree_node.is-child-node .select_chat_block_filename').first();
+        await expect(firstChildFilename).toHaveText('Story 50 - Branch #100');
 
-        // Clicking Show more loads the next 50 (100 total)
-        await showMoreBtn.click();
-        await expect(megaChildren.locator('> .select_chat_tree_node')).toHaveCount(100);
+        const sortBtn = page.locator('#select_chat_div .select_chat_tree_sort_toggle');
+        await sortBtn.click();
+        await expect(sortBtn).toHaveAttribute('data-sort-order', 'oldest');
+        await expect(firstChildFilename).toHaveText('Story 1 - Branch #1');
 
-        // Clicking Show all loads the remaining 60 (160 total) and removes the bar
-        await megaChildren.locator('.select_chat_branch_show_more[data-show-all="true"]').click();
-        await expect(megaChildren.locator('> .select_chat_tree_node')).toHaveCount(TOTAL_BRANCHES);
-        await expect(megaChildren.locator('.select_chat_branch_more_bar')).toHaveCount(0);
+        await sortBtn.click();
+        await expect(sortBtn).toHaveAttribute('data-sort-order', 'newest');
+        await expect(firstChildFilename).toHaveText('Story 50 - Branch #100');
+
+        // Collapse all returns immediately to the 50 roots
+        await page.locator('#select_chat_div .select_chat_tree_collapse_all').click();
+        await expect(page.locator('#select_chat_div .select_chat_block')).toHaveCount(ROOT_COUNT);
     });
 });

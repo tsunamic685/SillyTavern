@@ -5549,24 +5549,49 @@ h5 {
     display: none;
 }
 
-.select_chat_branch_children {
-    margin-left: 12px;
+.select_chat_tree_node.is-child-node,
+.select_chat_branch_more_bar[data-depth] {
     padding-left: 10px;
     border-left: 1px solid var(--SmartThemeBorderColor);
 }
 
-.select_chat_branch_children[hidden] {
-    display: none;
+.select_chat_tree_node[data-depth="1"],
+.select_chat_branch_more_bar[data-depth="1"] {
+    margin-left: 12px;
 }
 
-.select_chat_branch_more_bar {
+.select_chat_tree_node[data-depth="2"],
+.select_chat_branch_more_bar[data-depth="2"] {
+    margin-left: 26px;
+}
+
+.select_chat_tree_node[data-depth="3"],
+.select_chat_branch_more_bar[data-depth="3"] {
+    margin-left: 40px;
+}
+
+.select_chat_tree_node[data-depth="4"],
+.select_chat_branch_more_bar[data-depth="4"] {
+    margin-left: 54px;
+}
+
+.select_chat_branch_more_bar,
+.select_chat_tree_sentinel,
+.select_chat_tree_window_bar {
     display: flex;
     align-items: center;
     gap: 6px;
     margin-top: 5px;
 }
 
-.select_chat_branch_show_more {
+.select_chat_tree_sentinel,
+.select_chat_tree_window_bar {
+    justify-content: center;
+}
+
+.select_chat_branch_show_more,
+.select_chat_tree_load_chunk,
+.select_chat_tree_jump_top {
     margin: 0;
     padding: 2px 8px;
     font-size: calc(var(--mainFontSize) * 0.8);

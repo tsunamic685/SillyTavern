@@ -2,10 +2,12 @@ import { describe, test, expect } from '@jest/globals';
 import {
     buildChatHistoryTree,
     classifyChildKind,
+    flattenVisibleTree,
     formatChildrenSummary,
     getAncestorFileNames,
     getPinnedChatSections,
     inferLegacyParentName,
+    sortChatHistoryTree,
     subtreeContainsChat,
 } from '../public/scripts/chat-history-tree.js';
 
@@ -162,9 +164,33 @@ describe('Enhanced Chat History tree helpers', () => {
         expect(recentItems[0].node?.parentName).toBe('Main A');
     });
 
-    test('handles thousands of branches quickly and accurately', () => {
+    test('supports newest-first vs oldest-first sorting with mtime and natural numeric tie-breaking', () => {
+        const sameTimestamp = 10_000;
+        const items = [
+            makeItem('Root', 1_000, { mtime_ms: 1_000 }),
+            makeItem('Root - Branch #1', sameTimestamp, { main_chat: 'Root', mtime_ms: 10_001 }),
+            makeItem('Root - Branch #2', sameTimestamp, { main_chat: 'Root', mtime_ms: 10_002 }),
+            makeItem('Root - Branch #10', sameTimestamp, { main_chat: 'Root', mtime_ms: 10_002 }),
+        ];
+
+        const tree = buildChatHistoryTree(items, { sortOrder: 'newest' });
+        expect(tree.nodeByName.get('Root').children.map(c => c.fileName)).toEqual([
+            'Root - Branch #10',
+            'Root - Branch #2',
+            'Root - Branch #1',
+        ]);
+
+        sortChatHistoryTree(tree.roots, 'oldest');
+        expect(tree.nodeByName.get('Root').children.map(c => c.fileName)).toEqual([
+            'Root - Branch #1',
+            'Root - Branch #2',
+            'Root - Branch #10',
+        ]);
+    });
+
+    test('handles 6,000+ branches quickly including full tree flattening and sort reversal', () => {
         const items = [];
-        for (let r = 0; r < 10; r++) {
+        for (let r = 0; r < 30; r++) {
             const rootName = `Story ${r}`;
             items.push(makeItem(rootName, 1_000 + r));
             for (let b = 0; b < 200; b++) {
@@ -175,19 +201,23 @@ describe('Enhanced Chat History tree helpers', () => {
         }
 
         const start = performance.now();
-        const tree = buildChatHistoryTree(items);
+        const tree = buildChatHistoryTree(items, { sortOrder: 'newest' });
+        const expandedEntries = flattenVisibleTree(tree.roots, { expandAllActive: true, defaultChildPageSize: 50 });
+        sortChatHistoryTree(tree.roots, 'oldest');
+        const oldestEntries = flattenVisibleTree(tree.roots, { expandAllActive: true, defaultChildPageSize: 50 });
         const pinned = getPinnedChatSections(items, 'Story 0 - Branch #2', { nodeByName: tree.nodeByName });
         const elapsedMs = performance.now() - start;
 
-        expect(tree.roots).toHaveLength(10);
-        expect(tree.nodeByName.size).toBe(2010);
-        expect(tree.roots[0].fileName).toBe('Story 9');
-        expect(tree.roots[0].descendantCount).toBe(200);
-        expect(tree.roots[0].checkpointCount).toBe(40);
-        expect(tree.roots[0].branchCount).toBe(160);
+        expect(tree.roots).toHaveLength(30);
+        expect(tree.nodeByName.size).toBe(6030);
+        expect(tree.roots[0].fileName).toBe('Story 0');
+        // Each of the 30 roots shows itself + 50 direct children + 1 show_more entry = 52 entries per root
+        expect(expandedEntries).toHaveLength(30 * 52);
+        expect(oldestEntries[0].type === 'node' && oldestEntries[0].node.fileName).toBe('Story 0');
+        expect(oldestEntries[1].type === 'node' && oldestEntries[1].node.fileName).toBe('Story 0 - Checkpoint #1');
         expect(pinned.currentItem?.chat.file_name).toBe('Story 0 - Branch #2');
         expect(pinned.recentItems).toHaveLength(5);
-        expect(pinned.recentItems[0].chat.file_name).toBe('Story 9 - Branch #200');
+        expect(pinned.recentItems[0].chat.file_name).toBe('Story 29 - Branch #200');
         expect(elapsedMs).toBeLessThan(500);
     });
 });
