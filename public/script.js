@@ -52,6 +52,28 @@ import {
 } from './scripts/world-info.js';
 
 import {
+    CHAT_TAG_COLOR_PRESETS,
+    applyChatTagStyle,
+    buildFilterQueryFromBuilder,
+    composeEffectiveChatSearchQuery,
+    createSavedChatFilter,
+    deleteSavedChatFilter,
+    disableAllActiveChatFilters,
+    extractTagNameFromFilterQuery,
+    formatChatTagSearchToken,
+    getChatScopeKey,
+    getChatTagStyle,
+    getChatTagsLibrary,
+    getSavedChatFiltersForScope,
+    parseCommaSeparatedTags,
+    rememberChatTags,
+    removeFromChatTagsLibrary,
+    renameInChatTagsLibrary,
+    setChatTagStyle,
+    toggleSavedChatFilter,
+} from './scripts/chat-tags.js';
+
+import {
     groups,
     selected_group,
     saveGroupChat,
@@ -8629,68 +8651,8 @@ export function cancelChatHistoryLoading() {
     chatHistoryAbortController?.abort();
 }
 
-const CHAT_TAGS_LIBRARY_KEY = 'chat_tags_library';
-
 /**
- * Loads the saved list of user-created / previously used chat tags from account storage.
- * @returns {string[]}
- */
-function getChatTagsLibrary() {
-    try {
-        const raw = accountStorage.getItem(CHAT_TAGS_LIBRARY_KEY);
-        const parsed = raw ? JSON.parse(raw) : [];
-        return Array.isArray(parsed) ? parsed.filter(x => typeof x === 'string' && x.trim()) : [];
-    } catch {
-        return [];
-    }
-}
-
-/**
- * Merges chat tags into the saved chat tag library in account storage (case-insensitive deduplication).
- * @param {string[]} tags Tags to remember
- * @returns {string[]} Updated library
- */
-function rememberChatTags(tags) {
-    const existing = getChatTagsLibrary();
-    const seen = new Set(existing.map(tag => tag.toLowerCase()));
-    let changed = false;
-
-    for (const rawTag of tags) {
-        if (typeof rawTag !== 'string') {
-            continue;
-        }
-        const cleaned = rawTag.replace(/\s+/g, ' ').trim().slice(0, 64);
-        if (!cleaned) {
-            continue;
-        }
-        const key = cleaned.toLowerCase();
-        if (!seen.has(key)) {
-            seen.add(key);
-            existing.push(cleaned);
-            changed = true;
-        }
-    }
-
-    if (changed) {
-        accountStorage.setItem(CHAT_TAGS_LIBRARY_KEY, JSON.stringify(existing));
-    }
-    return existing;
-}
-
-/**
- * Formats a chat tag as an exact search syntax token (`tag:=foo` or `tag:="foo bar"`).
- * @param {string} tag Tag name
- * @returns {string}
- */
-function formatChatTagSearchToken(tag) {
-    if (/[\s"':=]/.test(tag)) {
-        return `tag:="${tag.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
-    }
-    return `tag:=${tag}`;
-}
-
-/**
- * Renders tag pills inside a chat history row.
+ * Renders tag pills inside a chat history row, applying any saved tag colors.
  * @param {JQuery<HTMLElement>} row Chat row wrapper
  * @param {string[]} tags Tags on the chat
  */
@@ -8706,6 +8668,7 @@ function renderChatRowTags(row, tags) {
 
     for (const tag of normalized) {
         const pill = $('<span class="select_chat_tag"></span>').attr('data-tag', tag);
+        applyChatTagStyle(pill, tag);
         const label = $('<span class="select_chat_tag_name"></span>')
             .text(tag)
             .attr('title', t`Filter chats by tag "${tag}"`);
@@ -8739,8 +8702,27 @@ function renderChatTagSuggestions(row) {
             .attr('data-tag', tag)
             .append('<i class="fa-solid fa-plus fa-xs"></i>')
             .append($('<span></span>').text(tag));
+        applyChatTagStyle(chip, tag);
         suggestionsContainer.append(chip);
     }
+}
+
+/**
+ * Refreshes tag datalist options and re-applies saved tag colors across all visible chat rows and pills.
+ */
+function refreshVisibleChatTagColors() {
+    const datalist = $('#select_chat_tag_datalist');
+    datalist.empty();
+    for (const tag of getChatTagsLibrary()) {
+        datalist.append($('<option>').attr('value', tag));
+    }
+
+    $('#select_chat_div .select_chat_tag, #select_chat_div .select_chat_tag_suggestion, #select_chat_bulk_tag_picks .select_chat_tag_suggestion').each(function () {
+        const tag = String($(this).attr('data-tag') ?? '');
+        if (tag) {
+            applyChatTagStyle(this, tag);
+        }
+    });
 }
 
 /**
@@ -8767,18 +8749,73 @@ function getChatHistoryLimit() {
  * @returns {Promise<void>} Resolves when all chats are shown
  */
 export async function displayPastChats(hightlightNames = [], { onFirstRender = null } = {}) {
-    $('#select_chat_div').empty();
+    const chatListContainer = $('#select_chat_div');
+    chatListContainer.empty().removeClass('bulk-select-mode');
     $('#select_chat_search').val('').off('input');
+
     const syntaxHelpPanel = $('#select_chat_search_syntax_help');
     const syntaxHelpToggle = $('#select_chat_search_help');
+    const filtersPanel = $('#select_chat_filters_panel');
+    const filtersToggle = $('#select_chat_filters_toggle');
+    const bulkPanel = $('#select_chat_bulk_panel');
+    const bulkToggle = $('#select_chat_bulk_toggle');
+    const activeFiltersStrip = $('#select_chat_active_filters');
+
+    const chatDetails = getCurrentChatDetails();
+    const currentChat = chatDetails.sessionName;
+    const displayName = chatDetails.characterName;
+    const avatarImg = chatDetails.avatarImgURL;
+    const scopeAvatarUrl = selected_group ? null : characters[this_chid]?.avatar;
+    const scopeKey = getChatScopeKey(scopeAvatarUrl, selected_group);
+
+    // Page size chosen by the user, and the number of chats to load right now ("Load more" raises it)
+    let pageSize = getChatHistoryLimit();
+    let limit = pageSize;
+    /** @type {Set<string>} Selected chat file_names in bulk-select mode */
+    const selectedFiles = new Set();
+    /** @type {string|null} Anchor filename for Shift+Click range selection */
+    let lastCheckedFile = null;
+
+    const getActiveSavedFilters = () => getSavedChatFiltersForScope(scopeKey).filter(f => f.enabled);
+    const getEffectiveQuery = (rawUserQuery) => composeEffectiveChatSearchQuery(rawUserQuery, getActiveSavedFilters());
+
+    const setToolPanel = (panelName) => {
+        const panels = [
+            { name: 'syntax', panel: syntaxHelpPanel, toggle: syntaxHelpToggle },
+            { name: 'filters', panel: filtersPanel, toggle: filtersToggle },
+            { name: 'bulk', panel: bulkPanel, toggle: bulkToggle },
+        ];
+        for (const item of panels) {
+            const shouldOpen = item.name === panelName && item.panel.prop('hidden');
+            item.panel.prop('hidden', !shouldOpen);
+            item.toggle.toggleClass('active', shouldOpen).attr('aria-expanded', String(shouldOpen));
+        }
+        const bulkOpen = !bulkPanel.prop('hidden');
+        const bulkTarget = String($('input[name="select_chat_bulk_target"]:checked').val() ?? 'selected');
+        const activeBulkTab = String($('.select_chat_bulk_tab.active').attr('data-bulk-tab') ?? 'edit');
+        chatListContainer.toggleClass('bulk-select-mode', bulkOpen && activeBulkTab === 'edit' && bulkTarget === 'selected');
+        if (bulkOpen) {
+            renderBulkTagPicks();
+            renderTagColorManager();
+            updateBulkSelectionCount();
+        }
+        if (!filtersPanel.prop('hidden')) {
+            renderSavedFiltersPanel();
+        }
+    };
+
     syntaxHelpPanel.prop('hidden', true);
     syntaxHelpToggle.removeClass('active').attr('aria-expanded', 'false');
+    filtersPanel.prop('hidden', true);
+    filtersToggle.removeClass('active').attr('aria-expanded', 'false');
+    bulkPanel.prop('hidden', true);
+    bulkToggle.removeClass('active').attr('aria-expanded', 'false');
+    $('#select_chat_bulk_query, #select_chat_bulk_tags_input, #select_chat_bulk_from_tag, #select_chat_bulk_to_tag, #select_chat_filter_value, #select_chat_filter_label').val('');
+    $('#select_chat_bulk_selected_count').text('0');
 
-    syntaxHelpToggle.off('click').on('click', function () {
-        const isHidden = syntaxHelpPanel.prop('hidden');
-        syntaxHelpPanel.prop('hidden', !isHidden);
-        syntaxHelpToggle.toggleClass('active', isHidden).attr('aria-expanded', String(isHidden));
-    });
+    syntaxHelpToggle.off('click').on('click', () => setToolPanel('syntax'));
+    filtersToggle.off('click').on('click', () => setToolPanel('filters'));
+    bulkToggle.off('click').on('click', () => setToolPanel('bulk'));
 
     syntaxHelpPanel.off('click', '.select_chat_syntax_chip').on('click', '.select_chat_syntax_chip', function () {
         const token = String($(this).data('syntax') ?? '');
@@ -8796,15 +8833,6 @@ export async function displayPastChats(hightlightNames = [], { onFirstRender = n
         }
     });
 
-    const chatDetails = getCurrentChatDetails();
-    const currentChat = chatDetails.sessionName;
-    const displayName = chatDetails.characterName;
-    const avatarImg = chatDetails.avatarImgURL;
-
-    // Page size chosen by the user, and the number of chats to load right now ("Load more" raises it)
-    let pageSize = getChatHistoryLimit();
-    let limit = pageSize;
-
     const onOpened = () => {
         onFirstRender?.();
 
@@ -8816,7 +8844,7 @@ export async function displayPastChats(hightlightNames = [], { onFirstRender = n
     };
 
     /**
-     * @param {string} searchQuery Search query
+     * @param {string} userSearchQuery Live search box text (combined automatically with active saved filters)
      * @param {string[]} highlightNames Chat names to highlight
      * @param {object} [options] Options
      * @param {number} [options.renderLimit] Limit to fetch (defaults to current `limit`)
@@ -8824,18 +8852,567 @@ export async function displayPastChats(hightlightNames = [], { onFirstRender = n
      * @param {() => void} [options.onFirstRender] Called when the first chats are shown
      * @returns {Promise<boolean>} Whether the load completed without error
      */
-    const render = (searchQuery, highlightNames, { renderLimit = limit, keepScroll = false, onFirstRender = null } = {}) => displayChats(searchQuery, currentChat, displayName, avatarImg, selected_group, highlightNames, {
-        limit: renderLimit,
-        keepScroll,
-        onFirstRender,
-        onLoadMore: async () => {
-            const nextLimit = limit + pageSize;
-            const loaded = await render(searchQuery, [], { renderLimit: nextLimit, keepScroll: true });
-            if (loaded) {
-                limit = nextLimit;
+    const render = (userSearchQuery, highlightNames, { renderLimit = limit, keepScroll = false, onFirstRender = null } = {}) => {
+        const activeFilters = getActiveSavedFilters();
+        const effectiveQuery = composeEffectiveChatSearchQuery(userSearchQuery, activeFilters);
+        return displayChats(effectiveQuery, currentChat, displayName, avatarImg, selected_group, highlightNames, {
+            limit: renderLimit,
+            keepScroll,
+            onFirstRender,
+            hasActiveFilters: activeFilters.length > 0,
+            onDisableFilters: () => {
+                if (disableAllActiveChatFilters(scopeKey)) {
+                    renderActiveFiltersStrip();
+                    renderSavedFiltersPanel();
+                    limit = pageSize;
+                    render(String($('#select_chat_search').val() ?? ''), []);
+                }
+            },
+            onRowCreated: (row, chat) => {
+                row.find('.select_chat_bulk_checkbox').prop('checked', selectedFiles.has(chat.file_name));
+            },
+            onLoadMore: async () => {
+                const nextLimit = limit + pageSize;
+                const loaded = await render(userSearchQuery, [], { renderLimit: nextLimit, keepScroll: true });
+                if (loaded) {
+                    limit = nextLimit;
+                }
+            },
+        });
+    };
+
+    const renderActiveFiltersStrip = () => {
+        const active = getActiveSavedFilters();
+        filtersToggle.toggleClass('has-active-filters', active.length > 0);
+        activeFiltersStrip.empty();
+        if (active.length === 0) {
+            activeFiltersStrip.prop('hidden', true);
+            return;
+        }
+        activeFiltersStrip.append($('<span class="opacity70p"></span>').text(t`Active filters:`));
+        for (const filter of active) {
+            const pill = $('<button type="button" class="select_chat_active_filter_pill"></button>')
+                .attr('data-filter-id', filter.id)
+                .attr('title', `${filter.query} (${t`click to disable`})`)
+                .append($('<span></span>').text(filter.label))
+                .append('<i class="fa-solid fa-xmark fa-xs"></i>');
+            const tagName = extractTagNameFromFilterQuery(filter.query);
+            if (tagName) {
+                applyChatTagStyle(pill, tagName);
             }
-        },
-    });
+            activeFiltersStrip.append(pill);
+        }
+        activeFiltersStrip.append(
+            $('<button type="button" class="select_chat_active_filters_clear"></button>').text(t`Disable all`),
+        );
+        activeFiltersStrip.prop('hidden', false);
+    };
+
+    const renderSavedFiltersPanel = () => {
+        const list = $('#select_chat_saved_filters_list');
+        list.empty();
+        const filters = getSavedChatFiltersForScope(scopeKey);
+        for (const filter of filters) {
+            const item = $('<span class="select_chat_saved_filter_item"></span>')
+                .toggleClass('enabled', filter.enabled)
+                .attr('data-filter-id', filter.id);
+            const tagName = extractTagNameFromFilterQuery(filter.query);
+            if (filter.enabled && tagName) {
+                applyChatTagStyle(item, tagName);
+            }
+            const toggleBtn = $('<button type="button" class="select_chat_saved_filter_toggle"></button>')
+                .attr('title', filter.query)
+                .append(`<i class="fa-solid ${filter.enabled ? 'fa-check-circle' : 'fa-circle'} fa-xs"></i>`)
+                .append($('<span></span>').text(filter.label));
+            if (filter.scope !== 'global') {
+                toggleBtn.append($('<span class="select_chat_saved_filter_scope"></span>').text(t`(this chat list)`));
+            }
+            const deleteBtn = $('<button type="button" class="select_chat_saved_filter_delete fa-solid fa-xmark"></button>')
+                .attr('title', t`Delete filter`);
+            item.append(toggleBtn, deleteBtn);
+            list.append(item);
+        }
+    };
+
+    activeFiltersStrip.off('.chatFilters')
+        .on('click.chatFilters', '.select_chat_active_filter_pill', function () {
+            const id = String($(this).attr('data-filter-id') ?? '');
+            toggleSavedChatFilter(id);
+            renderActiveFiltersStrip();
+            renderSavedFiltersPanel();
+            limit = pageSize;
+            render(String($('#select_chat_search').val() ?? ''), []);
+        })
+        .on('click.chatFilters', '.select_chat_active_filters_clear', function () {
+            disableAllActiveChatFilters(scopeKey);
+            renderActiveFiltersStrip();
+            renderSavedFiltersPanel();
+            limit = pageSize;
+            render(String($('#select_chat_search').val() ?? ''), []);
+        });
+
+    filtersPanel.off('.chatFilters')
+        .on('click.chatFilters', '.select_chat_saved_filter_toggle', function () {
+            const id = String($(this).closest('.select_chat_saved_filter_item').attr('data-filter-id') ?? '');
+            toggleSavedChatFilter(id);
+            renderActiveFiltersStrip();
+            renderSavedFiltersPanel();
+            limit = pageSize;
+            render(String($('#select_chat_search').val() ?? ''), []);
+        })
+        .on('click.chatFilters', '.select_chat_saved_filter_delete', function () {
+            const id = String($(this).closest('.select_chat_saved_filter_item').attr('data-filter-id') ?? '');
+            deleteSavedChatFilter(id);
+            renderActiveFiltersStrip();
+            renderSavedFiltersPanel();
+            limit = pageSize;
+            render(String($('#select_chat_search').val() ?? ''), []);
+        })
+        .on('change.chatFilters', '#select_chat_filter_type', function () {
+            const type = String($(this).val() ?? 'tag');
+            const valInput = $('#select_chat_filter_value');
+            const isValueLess = type === 'untagged';
+            valInput.prop('disabled', isValueLess);
+            if (isValueLess) {
+                valInput.val('');
+            }
+        })
+        .on('click.chatFilters', '#select_chat_filter_add_btn', function () {
+            const type = String($('#select_chat_filter_type').val() ?? 'tag');
+            const rawValue = String($('#select_chat_filter_value').val() ?? '');
+            const query = buildFilterQueryFromBuilder(type, rawValue);
+            if (!query) {
+                toastr.warning(t`Enter a filter value first.`);
+                return;
+            }
+            const defaultLabel = type === 'untagged' ? t`Untagged` : (rawValue.trim() || query);
+            const label = String($('#select_chat_filter_label').val() ?? '').trim() || defaultLabel;
+            const isGlobal = Boolean($('#select_chat_filter_global').prop('checked'));
+            createSavedChatFilter({ label, query, enabled: true, scope: isGlobal ? 'global' : scopeKey });
+            $('#select_chat_filter_value').val('');
+            $('#select_chat_filter_label').val('');
+            renderActiveFiltersStrip();
+            renderSavedFiltersPanel();
+            limit = pageSize;
+            render(String($('#select_chat_search').val() ?? ''), []);
+        })
+        .on('keydown.chatFilters', '#select_chat_filter_value, #select_chat_filter_label', function (e) {
+            if (e.key === 'Enter') {
+                e.preventDefault();
+                $('#select_chat_filter_add_btn').trigger('click');
+            }
+        })
+        .on('click.chatFilters', '#select_chat_filter_save_current_btn', function () {
+            const currentBoxQuery = String($('#select_chat_search').val() ?? '').trim();
+            if (!currentBoxQuery) {
+                toastr.warning(t`Type a search or syntax query in the search box first.`);
+                return;
+            }
+            const label = String($('#select_chat_filter_label').val() ?? '').trim() || currentBoxQuery;
+            const isGlobal = Boolean($('#select_chat_filter_global').prop('checked'));
+            createSavedChatFilter({ label, query: currentBoxQuery, enabled: true, scope: isGlobal ? 'global' : scopeKey });
+            $('#select_chat_search').val('');
+            $('#select_chat_filter_label').val('');
+            renderActiveFiltersStrip();
+            renderSavedFiltersPanel();
+            limit = pageSize;
+            render('', []);
+        });
+
+    const updateBulkSelectionCount = () => {
+        $('#select_chat_bulk_selected_count').text(String(selectedFiles.size));
+    };
+
+    const renderBulkTagPicks = () => {
+        const container = $('#select_chat_bulk_tag_picks');
+        container.empty();
+        const action = String($('#select_chat_bulk_action').val() ?? 'add');
+        if (action === 'clear') {
+            return;
+        }
+        for (const tag of getChatTagsLibrary()) {
+            const chip = $('<button type="button" class="select_chat_tag_suggestion"></button>')
+                .attr('data-tag', tag)
+                .append('<i class="fa-solid fa-plus fa-xs"></i>')
+                .append($('<span></span>').text(tag));
+            applyChatTagStyle(chip, tag);
+            container.append(chip);
+        }
+    };
+
+    /**
+     * Runs a bulk chat tag operation via `POST /api/chats/tags/bulk`, syncs visible rows & active chat metadata.
+     * @param {object} payload Request payload
+     * @param {{ confirmThreshold?: number, confirmLabel?: string }} [options] Confirmation options
+     * @returns {Promise<{ ok: boolean, matched: number, updated: number, updated_files: { file_name: string, tags: string[] }[] }|null>}
+     */
+    const runBulkTagOperation = async (payload, { confirmThreshold = 1, confirmLabel = '' } = {}) => {
+        const avatarUrl = selected_group ? null : characters[this_chid]?.avatar;
+        const baseBody = {
+            avatar_url: avatarUrl,
+            group_id: selected_group || null,
+            is_group: Boolean(selected_group),
+            tz_offset: new Date().getTimezoneOffset(),
+            ...payload,
+        };
+
+        try {
+            // Preview how many chats will change when applying via query or destructive action
+            if (confirmThreshold > 0) {
+                const dryResponse = await fetch('/api/chats/tags/bulk', {
+                    method: 'POST',
+                    headers: getRequestHeaders(),
+                    body: JSON.stringify({ ...baseBody, dry_run: true }),
+                });
+                if (!dryResponse.ok) {
+                    const errData = await dryResponse.json().catch(() => ({}));
+                    throw new Error(errData.error || dryResponse.statusText);
+                }
+                const preview = await dryResponse.json();
+                if (preview.updated === 0) {
+                    toastr.info(preview.matched === 0 ? t`No chats matched.` : t`No matching chats needed changes.`);
+                    return preview;
+                }
+                if (preview.updated >= confirmThreshold) {
+                    const popupBody = $('<div></div>').append($('<h3></h3>').text(t`Bulk Update Chat Tags`));
+                    if (confirmLabel) {
+                        popupBody.append($('<p></p>').text(confirmLabel));
+                    }
+                    popupBody.append($('<p></p>').text(
+                        t`Update tags on ${preview.updated} of ${preview.matched} matching chat(s)?`,
+                    ));
+                    const confirmed = await callGenericPopup(popupBody, POPUP_TYPE.CONFIRM);
+                    if (confirmed !== POPUP_RESULT.AFFIRMATIVE) {
+                        return null;
+                    }
+                }
+            }
+
+            if (!Array.isArray(payload.file_names) || payload.file_names.includes(currentChat)) {
+                await saveChatConditional();
+            }
+
+            const response = await fetch('/api/chats/tags/bulk', {
+                method: 'POST',
+                headers: getRequestHeaders(),
+                body: JSON.stringify({ ...baseBody, dry_run: false }),
+            });
+            if (!response.ok) {
+                const errData = await response.json().catch(() => ({}));
+                throw new Error(errData.error || response.statusText);
+            }
+            const data = await response.json();
+            const updatedMap = new Map((data.updated_files ?? []).map(item => [item.file_name, item.tags]));
+            for (const [fileName, savedTags] of updatedMap) {
+                rememberChatTags(savedTags);
+                if (fileName === currentChat) {
+                    if (savedTags.length > 0) {
+                        chat_metadata.tags = savedTags;
+                    } else {
+                        delete chat_metadata.tags;
+                    }
+                }
+            }
+            chatListContainer.children('.select_chat_block_wrapper').each(function () {
+                const row = $(this);
+                const fileName = String(row.find('.select_chat_block').attr('file_name') ?? '');
+                if (updatedMap.has(fileName)) {
+                    renderChatRowTags(row, updatedMap.get(fileName));
+                    renderChatTagSuggestions(row);
+                }
+            });
+            refreshVisibleChatTagColors();
+            renderBulkTagPicks();
+            renderTagColorManager();
+            toastr.success(t`Updated tags on ${data.updated} chat(s).`);
+            return data;
+        } catch (error) {
+            console.error('Bulk chat tag update failed:', error);
+            toastr.error(error?.message || t`Failed to bulk update chat tags.`);
+            return null;
+        }
+    };
+
+    const renderTagColorManager = () => {
+        const list = $('#select_chat_color_manager_list');
+        list.empty();
+        const tags = getChatTagsLibrary();
+        for (const tag of tags) {
+            const style = getChatTagStyle(tag);
+            const row = $('<div class="select_chat_color_row"></div>').attr('data-tag', tag);
+            const pill = $('<span class="select_chat_tag"></span>').attr('data-tag', tag).text(tag);
+            applyChatTagStyle(pill, tag);
+
+            const swatches = $('<div class="select_chat_color_swatches"></div>');
+            for (const preset of CHAT_TAG_COLOR_PRESETS) {
+                const swatch = $('<button type="button" class="select_chat_color_swatch"></button>')
+                    .css('background-color', preset.bg)
+                    .attr('data-color', preset.bg)
+                    .attr('title', preset.name)
+                    .toggleClass('active', style?.bg === preset.bg);
+                swatches.append(swatch);
+            }
+
+            const colorPicker = $('<input type="color" class="select_chat_color_input">')
+                .val(style?.bg || '#2e7d32')
+                .attr('title', t`Custom tag color`);
+            const resetBtn = $('<button type="button" class="select_chat_color_action_btn fa-solid fa-rotate-left" data-action="reset"></button>')
+                .attr('title', t`Reset to default color`);
+            const renameBtn = $('<button type="button" class="select_chat_color_action_btn fa-solid fa-pen" data-action="rename"></button>')
+                .attr('title', t`Rename tag across all chats of this character/group`);
+            const removeBtn = $('<button type="button" class="select_chat_color_action_btn fa-solid fa-trash-can" data-action="delete"></button>')
+                .attr('title', t`Remove tag from all chats & tag library`);
+
+            const actions = $('<div class="select_chat_color_row_actions"></div>')
+                .append(colorPicker, resetBtn, renameBtn, removeBtn);
+
+            row.append(pill, swatches, actions);
+            list.append(row);
+        }
+        refreshVisibleChatTagColors();
+    };
+
+    const syncBulkControlsVisibility = () => {
+        const target = String($('input[name="select_chat_bulk_target"]:checked').val() ?? 'selected');
+        const action = String($('#select_chat_bulk_action').val() ?? 'add');
+        const activeTab = String($('.select_chat_bulk_tab.active').attr('data-bulk-tab') ?? 'edit');
+        const isQueryMode = target === 'query';
+        $('#select_chat_bulk_select_controls').prop('hidden', isQueryMode);
+        $('#select_chat_bulk_query_row').prop('hidden', !isQueryMode);
+        $('#select_chat_bulk_tags_input').prop('hidden', action === 'rename' || action === 'clear');
+        $('#select_chat_bulk_rename_inputs').prop('hidden', action !== 'rename');
+        chatListContainer.toggleClass('bulk-select-mode', !bulkPanel.prop('hidden') && activeTab === 'edit' && !isQueryMode);
+        renderBulkTagPicks();
+    };
+
+    bulkPanel.off('.chatBulk')
+        .on('click.chatBulk', '.select_chat_bulk_tab', function () {
+            const tab = String($(this).attr('data-bulk-tab') ?? 'edit');
+            $('.select_chat_bulk_tab').removeClass('active');
+            $(this).addClass('active');
+            $('#select_chat_bulk_tab_edit').prop('hidden', tab !== 'edit');
+            $('#select_chat_bulk_tab_colors').prop('hidden', tab !== 'colors');
+            $('#select_chat_bulk_hint').text(tab === 'edit'
+                ? t`Shift+Click checkboxes to select a range.`
+                : t`Colors apply across all chat lists and saved tag filters.`);
+            syncBulkControlsVisibility();
+            if (tab === 'colors') {
+                renderTagColorManager();
+            }
+        })
+        .on('change.chatBulk', 'input[name="select_chat_bulk_target"]', function () {
+            if ($(this).val() === 'query' && !String($('#select_chat_bulk_query').val() ?? '').trim()) {
+                $('#select_chat_bulk_query').val(getEffectiveQuery(String($('#select_chat_search').val() ?? '')));
+            }
+            syncBulkControlsVisibility();
+        })
+        .on('change.chatBulk', '#select_chat_bulk_action', syncBulkControlsVisibility)
+        .on('click.chatBulk', '#select_chat_bulk_select_all', function () {
+            chatListContainer.find('.select_chat_bulk_checkbox').each(function () {
+                const fileName = String($(this).closest('.select_chat_block').attr('file_name') ?? '');
+                if (fileName) {
+                    selectedFiles.add(fileName);
+                    $(this).prop('checked', true);
+                }
+            });
+            updateBulkSelectionCount();
+        })
+        .on('click.chatBulk', '#select_chat_bulk_select_none', function () {
+            selectedFiles.clear();
+            lastCheckedFile = null;
+            chatListContainer.find('.select_chat_bulk_checkbox').prop('checked', false);
+            updateBulkSelectionCount();
+        })
+        .on('click.chatBulk', '#select_chat_bulk_select_invert', function () {
+            chatListContainer.find('.select_chat_bulk_checkbox').each(function () {
+                const fileName = String($(this).closest('.select_chat_block').attr('file_name') ?? '');
+                if (!fileName) {
+                    return;
+                }
+                const next = !selectedFiles.has(fileName);
+                next ? selectedFiles.add(fileName) : selectedFiles.delete(fileName);
+                $(this).prop('checked', next);
+            });
+            updateBulkSelectionCount();
+        })
+        .on('click.chatBulk', '#select_chat_bulk_use_search', function () {
+            $('#select_chat_bulk_query').val(getEffectiveQuery(String($('#select_chat_search').val() ?? ''))).trigger('focus');
+        })
+        .on('click.chatBulk', '.select_chat_rule_preset', function () {
+            const rule = String($(this).attr('data-rule') ?? '');
+            const input = /** @type {HTMLInputElement|null} */ (document.getElementById('select_chat_bulk_query'));
+            if (!input) {
+                return;
+            }
+            if (!rule) {
+                input.value = '';
+            } else {
+                const current = input.value;
+                const prefix = current.length > 0 && !/\s$/.test(current) ? `${current} ` : current;
+                input.value = `${prefix}${rule}`;
+            }
+            input.focus();
+            input.setSelectionRange(input.value.length, input.value.length);
+        })
+        .on('click.chatBulk', '#select_chat_bulk_tag_picks .select_chat_tag_suggestion', function () {
+            const tag = String($(this).attr('data-tag') ?? '');
+            const action = String($('#select_chat_bulk_action').val() ?? 'add');
+            if (action === 'rename') {
+                $('#select_chat_bulk_from_tag').val(tag);
+                $('#select_chat_bulk_to_tag').trigger('focus');
+                return;
+            }
+            const input = $('#select_chat_bulk_tags_input');
+            const existing = parseCommaSeparatedTags(String(input.val() ?? ''));
+            if (!existing.some(t => t.toLowerCase() === tag.toLowerCase())) {
+                existing.push(tag);
+                input.val(existing.join(', '));
+            }
+            input.trigger('focus');
+        })
+        .on('click.chatBulk', '#select_chat_bulk_apply_btn', async function () {
+            const target = String($('input[name="select_chat_bulk_target"]:checked').val() ?? 'selected');
+            const action = String($('#select_chat_bulk_action').val() ?? 'add');
+            /** @type {Record<string, any>} */
+            const payload = { action };
+
+            if (target === 'selected') {
+                if (selectedFiles.size === 0) {
+                    toastr.warning(t`Select at least one chat first.`);
+                    return;
+                }
+                payload.file_names = [...selectedFiles];
+            } else {
+                payload.query = String($('#select_chat_bulk_query').val() ?? '').trim();
+            }
+
+            if (action === 'add' || action === 'remove') {
+                const parsedTags = parseCommaSeparatedTags(String($('#select_chat_bulk_tags_input').val() ?? ''));
+                if (parsedTags.length === 0) {
+                    toastr.warning(t`Enter one or more tag names.`);
+                    return;
+                }
+                payload.tags = parsedTags;
+            } else if (action === 'rename') {
+                const fromTag = String($('#select_chat_bulk_from_tag').val() ?? '').trim();
+                const toTag = String($('#select_chat_bulk_to_tag').val() ?? '').trim();
+                if (!fromTag || !toTag) {
+                    toastr.warning(t`Enter both the old and new tag names.`);
+                    return;
+                }
+                payload.from_tag = fromTag;
+                payload.to_tag = toTag;
+            }
+
+            const confirmThreshold = (target === 'query' || action === 'clear') ? 1 : 0;
+            const res = await runBulkTagOperation(payload, { confirmThreshold });
+            if (res && !res.dry_run) {
+                if (action === 'rename') {
+                    renameInChatTagsLibrary(payload.from_tag, payload.to_tag);
+                    $('#select_chat_bulk_from_tag').val('');
+                    $('#select_chat_bulk_to_tag').val('');
+                    renderTagColorManager();
+                    renderActiveFiltersStrip();
+                } else if (action === 'add' || action === 'remove') {
+                    $('#select_chat_bulk_tags_input').val('');
+                }
+            }
+        })
+        .on('click.chatBulk', '#select_chat_new_tag_create_btn', function () {
+            const name = String($('#select_chat_new_tag_name').val() ?? '').replace(/\s+/g, ' ').trim().slice(0, 64);
+            if (!name) {
+                toastr.warning(t`Enter a tag name.`);
+                return;
+            }
+            const color = String($('#select_chat_new_tag_color').val() ?? '');
+            rememberChatTags([name]);
+            if (color) {
+                setChatTagStyle(name, color);
+            }
+            $('#select_chat_new_tag_name').val('');
+            renderTagColorManager();
+            renderBulkTagPicks();
+            renderActiveFiltersStrip();
+            renderSavedFiltersPanel();
+        })
+        .on('keydown.chatBulk', '#select_chat_new_tag_name', function (e) {
+            if (e.key === 'Enter') {
+                e.preventDefault();
+                $('#select_chat_new_tag_create_btn').trigger('click');
+            }
+        })
+        .on('click.chatBulk', '.select_chat_color_swatch', function () {
+            const row = $(this).closest('.select_chat_color_row');
+            const tag = String(row.attr('data-tag') ?? '');
+            const color = String($(this).attr('data-color') ?? '');
+            setChatTagStyle(tag, color);
+            renderTagColorManager();
+            renderActiveFiltersStrip();
+            renderSavedFiltersPanel();
+        })
+        .on('input.chatBulk change.chatBulk', '.select_chat_color_row .select_chat_color_input', function () {
+            const row = $(this).closest('.select_chat_color_row');
+            const tag = String(row.attr('data-tag') ?? '');
+            const color = String($(this).val() ?? '');
+            setChatTagStyle(tag, color);
+            applyChatTagStyle(row.find('.select_chat_tag'), tag);
+            row.find('.select_chat_color_swatch').removeClass('active');
+            refreshVisibleChatTagColors();
+            renderActiveFiltersStrip();
+            renderSavedFiltersPanel();
+        })
+        .on('click.chatBulk', '.select_chat_color_action_btn', async function () {
+            const row = $(this).closest('.select_chat_color_row');
+            const tag = String(row.attr('data-tag') ?? '');
+            const action = String($(this).attr('data-action') ?? '');
+            if (!tag) {
+                return;
+            }
+            if (action === 'reset') {
+                setChatTagStyle(tag, '');
+                renderTagColorManager();
+                renderActiveFiltersStrip();
+                renderSavedFiltersPanel();
+                return;
+            }
+            if (action === 'rename') {
+                const renamePrompt = $('<p></p>').text(t`Rename chat tag "${tag}" across all chats of this character/group:`);
+                const newName = await callGenericPopup(renamePrompt, POPUP_TYPE.INPUT, tag);
+                const cleaned = typeof newName === 'string' ? newName.replace(/\s+/g, ' ').trim().slice(0, 64) : '';
+                if (!cleaned || cleaned === tag) {
+                    return;
+                }
+                const res = await runBulkTagOperation({ action: 'rename', from_tag: tag, to_tag: cleaned, query: '' }, {
+                    confirmThreshold: 1,
+                    confirmLabel: t`Rename "${tag}" to "${cleaned}"`,
+                });
+                if (res !== null) {
+                    renameInChatTagsLibrary(tag, cleaned);
+                    renderTagColorManager();
+                    renderBulkTagPicks();
+                    renderActiveFiltersStrip();
+                    renderSavedFiltersPanel();
+                }
+                return;
+            }
+            if (action === 'delete') {
+                const deleteBody = $('<div></div>')
+                    .append($('<h3></h3>').text(t`Delete Chat Tag`))
+                    .append($('<p></p>').text(t`Remove "${tag}" from all chats of this character/group and from your tag library?`));
+                const confirmed = await callGenericPopup(deleteBody, POPUP_TYPE.CONFIRM);
+                if (confirmed !== POPUP_RESULT.AFFIRMATIVE) {
+                    return;
+                }
+                const res = await runBulkTagOperation({ action: 'remove', tags: [tag], query: '' }, { confirmThreshold: 0 });
+                if (res !== null) {
+                    removeFromChatTagsLibrary(tag);
+                    renderTagColorManager();
+                    renderBulkTagPicks();
+                    renderActiveFiltersStrip();
+                    renderSavedFiltersPanel();
+                }
+            }
+        });
 
     $('#select_chat_limit').val(String(pageSize)).off('change').on('change', function () {
         pageSize = getChatHistoryLimitFromValue($(this).val());
@@ -8908,6 +9485,11 @@ export async function displayPastChats(hightlightNames = [], { onFirstRender = n
                 }
                 renderChatRowTags(row, savedTags);
                 renderChatTagSuggestions(row);
+                refreshVisibleChatTagColors();
+                if (!bulkPanel.prop('hidden')) {
+                    renderBulkTagPicks();
+                    renderTagColorManager();
+                }
             } catch (error) {
                 console.error('Failed to update chat tags:', error);
                 toastr.error(t`Failed to update chat tags.`);
@@ -8932,8 +9514,37 @@ export async function displayPastChats(hightlightNames = [], { onFirstRender = n
         renderChatTagSuggestions(row);
     };
 
-    const chatListContainer = $('#select_chat_div');
     chatListContainer.off('.chatTags');
+
+    chatListContainer.on('click.chatTags', '.select_chat_bulk_checkbox', function (e) {
+        e.stopPropagation();
+        const checkbox = $(this);
+        const fileName = String(checkbox.closest('.select_chat_block').attr('file_name') ?? '');
+        if (!fileName) {
+            return;
+        }
+        const isChecked = Boolean(checkbox.prop('checked'));
+        if (e.shiftKey && lastCheckedFile) {
+            const allCheckboxes = chatListContainer.find('.select_chat_bulk_checkbox').toArray();
+            const startIdx = allCheckboxes.findIndex(el => $(el).closest('.select_chat_block').attr('file_name') === lastCheckedFile);
+            const endIdx = allCheckboxes.indexOf(this);
+            if (startIdx !== -1 && endIdx !== -1) {
+                const [from, to] = startIdx < endIdx ? [startIdx, endIdx] : [endIdx, startIdx];
+                for (let idx = from; idx <= to; idx++) {
+                    const el = $(allCheckboxes[idx]);
+                    const name = String(el.closest('.select_chat_block').attr('file_name') ?? '');
+                    if (name) {
+                        isChecked ? selectedFiles.add(name) : selectedFiles.delete(name);
+                        el.prop('checked', isChecked);
+                    }
+                }
+            }
+        } else {
+            isChecked ? selectedFiles.add(fileName) : selectedFiles.delete(fileName);
+        }
+        lastCheckedFile = fileName;
+        updateBulkSelectionCount();
+    });
 
     chatListContainer.on('click.chatTags', '.manageChatTagsButton', function (e) {
         e.stopPropagation();
@@ -9011,6 +9622,8 @@ export async function displayPastChats(hightlightNames = [], { onFirstRender = n
         await addTagToRow(row, tag);
     });
 
+    renderActiveFiltersStrip();
+    refreshVisibleChatTagColors();
     addChatBackupsBrowser();
 
     // Everything above has to work while the chats are still being loaded
@@ -9040,7 +9653,7 @@ function getChatHistoryLimitFromValue(value) {
  * @param {boolean} [options.keepScroll=false] Keep the list's scroll position
  * @param {() => Promise<void>} [options.onLoadMore] Called when "Load more" is clicked
  */
-async function displayChats(searchQuery, currentChat, displayName, avatarImg, selected_group, highlightNames, { limit = 0, keepScroll = false, onLoadMore = null, onFirstRender = null } = {}) {
+async function displayChats(searchQuery, currentChat, displayName, avatarImg, selected_group, highlightNames, { limit = 0, keepScroll = false, onLoadMore = null, onFirstRender = null, hasActiveFilters = false, onDisableFilters = null, onRowCreated = null } = {}) {
     chatHistoryAbortController?.abort();
     const abortController = new AbortController();
     chatHistoryAbortController = abortController;
@@ -9121,6 +9734,8 @@ async function displayChats(searchQuery, currentChat, displayName, avatarImg, se
             template.find('.select_chat_block').attr('highlight', String(true));
         }
 
+        onRowCreated?.(template, chat);
+
         return template;
     };
 
@@ -9183,7 +9798,16 @@ async function displayChats(searchQuery, currentChat, displayName, avatarImg, se
         if (isPartial) {
             chatListElement.append('<div class="select_chat_loading"><i class="fa-solid fa-spinner fa-spin-pulse"></i></div>');
         } else if (items.length === 0 && searchQuery.trim().length > 0) {
-            chatListElement.append($('<div class="select_chat_empty"></div>').text(t`No matching chats found.`));
+            const emptyEl = $('<div class="select_chat_empty"></div>').text(
+                hasActiveFilters ? t`No matching chats found (active filters applied).` : t`No matching chats found.`,
+            );
+            if (hasActiveFilters && typeof onDisableFilters === 'function') {
+                const resetBtn = $('<button type="button" class="menu_button select_chat_empty_reset_btn"></button>')
+                    .text(t`Disable filters`)
+                    .on('click', () => onDisableFilters());
+                emptyEl.append(resetBtn);
+            }
+            chatListElement.append(emptyEl);
         } else if (hasMore && typeof onLoadMore === 'function') {
             const loadMoreButton = $('<div class="menu_button menu_button_icon select_chat_load_more"></div>');
             loadMoreButton.append('<i class="fa-solid fa-angles-down"></i>');
