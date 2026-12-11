@@ -2172,24 +2172,30 @@ export async function getGroupPastChats(groupId) {
         return [];
     }
 
-    const chats = [];
+    const chats = new Array(group.chats.length);
+    const concurrency = Math.min(8, Math.max(1, group.chats.length));
+    let nextIndex = 0;
 
     try {
-        for (const chatId of group.chats) {
-            const response = await fetch('/api/chats/group/info', {
-                method: 'POST',
-                headers: getRequestHeaders(),
-                body: JSON.stringify({ id: chatId }),
-            });
-            if (response.ok) {
-                const data = await response.json();
-                chats.push(data);
+        const worker = async () => {
+            while (nextIndex < group.chats.length) {
+                const index = nextIndex++;
+                const chatId = group.chats[index];
+                const response = await fetch('/api/chats/group/info', {
+                    method: 'POST',
+                    headers: getRequestHeaders(),
+                    body: JSON.stringify({ id: chatId }),
+                });
+                if (response.ok) {
+                    chats[index] = await response.json();
+                }
             }
-        }
+        };
+        await Promise.all(Array.from({ length: concurrency }, worker));
     } catch (err) {
         console.error(err);
     }
-    return chats;
+    return chats.filter(Boolean);
 }
 
 /**
@@ -2236,7 +2242,7 @@ export async function renameGroupChat(groupId, oldChatId, newChatId) {
     group.chats.splice(group.chats.indexOf(oldChatId), 1);
     group.chats.push(newChatId);
 
-    await editGroup(groupId, true, true);
+    await editGroup(groupId, true, false);
 }
 
 /**
@@ -2271,7 +2277,7 @@ export async function deleteGroupChatByName(groupId, chatName) {
         group.chat_id = newChatName;
     }
 
-    await editGroup(groupId, true, true);
+    await editGroup(groupId, true, false);
     await eventSource.emit(event_types.GROUP_CHAT_DELETED, chatName);
 }
 
@@ -2289,9 +2295,10 @@ export async function deleteGroupChat(groupId, chatId, { jumpToNewChat = true } 
         return;
     }
 
+    const wasCurrentChat = group.chat_id === chatId;
     group.chats.splice(group.chats.indexOf(chatId), 1);
 
-    if (group.chat_id === chatId) {
+    if (wasCurrentChat) {
         group.chat_id = '';
         updateChatMetadata({}, true);
     }
@@ -2303,12 +2310,14 @@ export async function deleteGroupChat(groupId, chatId, { jumpToNewChat = true } 
     });
 
     if (response.ok) {
-        if (jumpToNewChat) {
+        if (wasCurrentChat && jumpToNewChat) {
             if (group.chats.length) {
                 await openGroupChat(groupId, group.chats[group.chats.length - 1]);
             } else {
                 await createNewGroupChat(groupId);
             }
+        } else {
+            await editGroup(groupId, true, false);
         }
 
         await eventSource.emit(event_types.GROUP_CHAT_DELETED, chatId);

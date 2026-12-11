@@ -312,7 +312,7 @@ import { extractReasoningFromData, extractReasoningSignatureFromData, initReason
 import { accountStorage } from './scripts/util/AccountStorage.js';
 import { initWelcomeScreen, openPermanentAssistantChat, openPermanentAssistantCard, getPermanentAssistantAvatar } from './scripts/welcome-screen.js';
 import { initDataMaid } from './scripts/data-maid.js';
-import { clearItemizedPrompts, deleteItemizedPromptForMessage, deleteItemizedPrompts, findItemizedPromptSet, initItemizedPrompts, itemizedParams, itemizedPrompts, loadItemizedPrompts, promptItemize, replaceItemizedPromptText, saveItemizedPrompts, swapItemizedPrompts } from './scripts/itemized-prompts.js';
+import { clearItemizedPrompts, deleteItemizedPromptForMessage, deleteItemizedPrompts, findItemizedPromptSet, initItemizedPrompts, itemizedParams, itemizedPrompts, loadItemizedPrompts, promptItemize, renameItemizedPrompts, replaceItemizedPromptText, saveItemizedPrompts, swapItemizedPrompts } from './scripts/itemized-prompts.js';
 import { getSystemMessageByType, initSystemMessages, SAFETY_CHAT, sendSystemMessage, system_message_types, system_messages } from './scripts/system-messages.js';
 import { event_types, eventSource } from './scripts/events.js';
 import { initAccessibility } from './scripts/a11y.js';
@@ -1433,14 +1433,15 @@ export async function deleteCharacterChatByName(characterId, fileName) {
     }
 
     if (fileName === character.chat) {
-        const chatsResponse = await fetch('/api/characters/chats', {
+        const chatsResponse = await fetch('/api/chats/search', {
             method: 'POST',
             headers: getRequestHeaders(),
-            body: JSON.stringify({ avatar_url: character.avatar }),
+            body: JSON.stringify({ query: '', avatar_url: character.avatar, limit: 1 }),
         });
-        const chats = Object.values(await chatsResponse.json());
-        chats.sort((a, b) => sortMoments(timestampToMoment(a.last_mes), timestampToMoment(b.last_mes)));
-        const newChatName = chats.length && typeof chats[0] === 'object' ? chats[0].file_name.replace('.jsonl', '') : `${character.name} - ${humanizedDateTime()}`;
+        const chats = chatsResponse.ok ? await chatsResponse.json() : [];
+        const newChatName = Array.isArray(chats) && chats.length && typeof chats[0] === 'object'
+            ? String(chats[0].file_name).replace('.jsonl', '')
+            : `${character.name} - ${humanizedDateTime()}`;
         await updateRemoteChatName(characterId, newChatName);
     }
 
@@ -1450,19 +1451,18 @@ export async function deleteCharacterChatByName(characterId, fileName) {
 export async function replaceCurrentChat() {
     await clearChat({ clearData: true });
 
-    const chatsResponse = await fetch('/api/characters/chats', {
+    const chatsResponse = await fetch('/api/chats/search', {
         method: 'POST',
         headers: getRequestHeaders(),
-        body: JSON.stringify({ avatar_url: characters[this_chid].avatar }),
+        body: JSON.stringify({ query: '', avatar_url: characters[this_chid].avatar, limit: 1 }),
     });
 
     if (chatsResponse.ok) {
-        const chats = Object.values(await chatsResponse.json());
-        chats.sort((a, b) => sortMoments(timestampToMoment(a.last_mes), timestampToMoment(b.last_mes)));
+        const chats = await chatsResponse.json();
 
-        if (chats.length && typeof chats[0] === 'object') {
+        if (Array.isArray(chats) && chats.length && typeof chats[0] === 'object') {
             // pick existing chat
-            characters[this_chid].chat = chats[0].file_name.replace('.jsonl', '');
+            characters[this_chid].chat = String(chats[0].file_name).replace('.jsonl', '');
             $('#selected_chat_pole').val(characters[this_chid].chat);
             saveCharacterDebounced();
             await getChat();
@@ -7780,7 +7780,15 @@ async function getChatResult() {
     }
     await loadItemizedPrompts(getCurrentChatId());
     await printMessages();
-    select_selected_character(this_chid);
+    const isSameCharacterOpen = menu_type === 'character_edit'
+        && !selected_group
+        && String($('#avatar_url_pole').val()) === String(characters[this_chid].avatar);
+    if (isSameCharacterOpen) {
+        $('#selected_chat_pole').val(characters[this_chid].chat);
+        saveSettingsDebounced();
+    } else {
+        select_selected_character(this_chid);
+    }
 
     await eventSource.emit(event_types.CHAT_CHANGED, (getCurrentChatId()));
     if (freshChat) await eventSource.emit(event_types.CHAT_CREATED);
@@ -7833,7 +7841,7 @@ export async function openCharacterChat(file_name) {
     chat_metadata = {};
     await getChat();
     $('#selected_chat_pole').val(file_name);
-    await createOrEditCharacter(new CustomEvent('newChat'));
+    await updateRemoteChatName(this_chid, file_name);
 }
 
 ////////// OPTIMZED MAIN API CHANGE FUNCTION ////////////
@@ -8646,6 +8654,266 @@ const CHAT_HISTORY_LIMIT_DEFAULT = 100;
 const CHAT_HISTORY_FIRST_BATCH = 100;
 // How long the chat history may add rows before the browser can do something else, in milliseconds
 const CHAT_HISTORY_RENDER_BUDGET = 8;
+const CHAT_HISTORY_CACHE_TTL = 5 * 60 * 1000;
+const CHAT_HISTORY_CACHE_MAX_SCOPES = 20;
+
+/**
+ * Client-side LRU cache of unfiltered chat history results per character/group,
+ * validated cheaply against the filename list on reopen so reopening the menu is near-instant.
+ * @type {Map<string, { timestamp: number, hasMore: boolean, chats: any[], knownFileCount?: number }>}
+ */
+const chatHistoryCache = new Map();
+
+/**
+ * Live controller for the currently open Chat History popup so rename/delete actions
+ * can mutate the list and tree in place without closing/reopening or refetching.
+ * @type {{
+ *   scopeKey: string,
+ *   applyRename: (oldFileName: string, newFileName: string) => Promise<void>,
+ *   applyDelete: (deletedFileName: string, nextCurrentChat: string) => Promise<void>,
+ * } | null}
+ */
+let activeChatHistoryView = null;
+
+/**
+ * Gets the cache key for a character or group chat history scope.
+ * @param {string|null|undefined} avatarUrl Character avatar filename
+ * @param {string|null|undefined} groupId Group ID
+ * @returns {string|null}
+ */
+function getChatHistoryCacheKey(avatarUrl, groupId) {
+    if (groupId) {
+        return `group:${groupId}`;
+    }
+    return avatarUrl ? `character:${avatarUrl}` : null;
+}
+
+/**
+ * Invalidates cached chat history for a specific scope, or all scopes if omitted.
+ * @param {string|null} [cacheKey=null] Cache key to clear, or null to clear everything
+ */
+function invalidateChatHistoryCache(cacheKey = null) {
+    if (cacheKey) {
+        chatHistoryCache.delete(cacheKey);
+    } else {
+        chatHistoryCache.clear();
+    }
+}
+
+/**
+ * Stores unfiltered chat history results in the client-side LRU cache.
+ * @param {string|null} cacheKey Scope cache key
+ * @param {any[]} chats Chat summary items
+ * @param {boolean} hasMore Whether more chats exist beyond this list
+ */
+function setChatHistoryCache(cacheKey, chats, hasMore, knownFileCount = undefined) {
+    if (!cacheKey) {
+        return;
+    }
+    const existing = chatHistoryCache.get(cacheKey);
+    const resolvedCount = !hasMore
+        ? chats.length
+        : (Number.isSafeInteger(knownFileCount) ? knownFileCount : existing?.knownFileCount);
+    chatHistoryCache.delete(cacheKey);
+    chatHistoryCache.set(cacheKey, {
+        timestamp: Date.now(),
+        hasMore: Boolean(hasMore),
+        chats: chats.map(c => ({ ...c })),
+        knownFileCount: resolvedCount,
+    });
+    while (chatHistoryCache.size > CHAT_HISTORY_CACHE_MAX_SCOPES) {
+        chatHistoryCache.delete(chatHistoryCache.keys().next().value);
+    }
+}
+
+/**
+ * Updates the active chat's cached summary in memory when messages are sent/edited/deleted/swiped.
+ */
+function updateCachedCurrentChatHistoryEntry() {
+    const scopeKey = getChatHistoryCacheKey(selected_group ? null : characters[this_chid]?.avatar, selected_group);
+    const currentId = getCurrentChatId();
+    if (!scopeKey || !currentId) {
+        return;
+    }
+    const entry = chatHistoryCache.get(scopeKey);
+    if (!entry) {
+        return;
+    }
+    const item = entry.chats.find(c => c.file_name === currentId);
+    if (!item || !Array.isArray(chat)) {
+        return;
+    }
+    const lastMessage = chat[chat.length - 1];
+    const now = Date.now();
+    const rawMes = lastMessage ? (lastMessage.mes || '[The message is empty]') : '[The chat is empty]';
+    item.message_count = chat.length;
+    item.preview_message = rawMes.length > 400 ? '...' + rawMes.substring(rawMes.length - 400) : rawMes;
+    item.last_mes = lastMessage?.send_date || now;
+    const parsedMs = typeof item.last_mes === 'number' ? item.last_mes : (Date.parse(String(item.last_mes)) || now);
+    item.last_mes_ms = Number.isFinite(parsedMs) ? parsedMs : now;
+    item.mtime_ms = now;
+}
+
+/**
+ * Updates cached tags for a specific chat file in memory.
+ * @param {string|null} cacheKey Scope cache key
+ * @param {string} fileName Chat filename (without .jsonl)
+ * @param {string[]} tags Updated tags
+ */
+function updateCachedChatHistoryTags(cacheKey, fileName, tags) {
+    const entry = cacheKey ? chatHistoryCache.get(cacheKey) : null;
+    if (!entry) {
+        return;
+    }
+    const item = entry.chats.find(c => c.file_name === fileName);
+    if (item) {
+        item.tags = Array.isArray(tags) ? [...tags] : [];
+    }
+}
+
+/**
+ * Validates a cached chat history entry against the server's lightweight filename listing (characters)
+ * or in-memory group chat list (groups). Returns the slice ready to render, or null on miss.
+ * @param {string|null} cacheKey Scope cache key
+ * @param {string|null|undefined} avatarUrl Character avatar filename
+ * @param {string|null|undefined} groupId Group ID
+ * @param {number} requestedLimit Requested max chats (0 for all)
+ * @param {AbortSignal} signal Abort signal
+ * @returns {Promise<{ chats: any[], hasMore: boolean }|null>}
+ */
+async function tryGetValidatedChatHistoryCache(cacheKey, avatarUrl, groupId, requestedLimit, signal) {
+    if (!cacheKey) {
+        return null;
+    }
+    const entry = chatHistoryCache.get(cacheKey);
+    if (!entry || (Date.now() - entry.timestamp) >= CHAT_HISTORY_CACHE_TTL) {
+        chatHistoryCache.delete(cacheKey);
+        return null;
+    }
+    const canSatisfyLimit = !entry.hasMore || (requestedLimit > 0 && entry.chats.length >= requestedLimit);
+    if (!canSatisfyLimit) {
+        return null;
+    }
+
+    if (groupId) {
+        const group = groups.find(x => x.id === groupId);
+        if (!group || !Array.isArray(group.chats)) {
+            return null;
+        }
+        const fileSet = new Set(group.chats.map(String));
+        const isValid = !entry.hasMore
+            ? (fileSet.size === entry.chats.length && entry.chats.every(c => fileSet.has(c.file_name)))
+            : (entry.knownFileCount !== undefined && entry.knownFileCount === fileSet.size && entry.chats.every(c => fileSet.has(c.file_name)));
+        if (!isValid) {
+            chatHistoryCache.delete(cacheKey);
+            return null;
+        }
+    } else if (avatarUrl) {
+        try {
+            const response = await fetch('/api/characters/chats', {
+                method: 'POST',
+                headers: getRequestHeaders(),
+                signal,
+                body: JSON.stringify({ avatar_url: avatarUrl, simple: true }),
+            });
+            if (!response.ok) {
+                return null;
+            }
+            const data = await response.json();
+            if (!Array.isArray(data)) {
+                return null;
+            }
+            const fileSet = new Set(data.map(x => String(x?.file_name ?? '').replace('.jsonl', '')).filter(Boolean));
+            const isValid = !entry.hasMore
+                ? (fileSet.size === entry.chats.length && entry.chats.every(c => fileSet.has(c.file_name)))
+                : (entry.knownFileCount !== undefined && entry.knownFileCount === fileSet.size && entry.chats.every(c => fileSet.has(c.file_name)));
+            if (!isValid) {
+                chatHistoryCache.delete(cacheKey);
+                return null;
+            }
+        } catch (error) {
+            if (error?.name === 'AbortError') {
+                throw error;
+            }
+            return null;
+        }
+    } else {
+        return null;
+    }
+
+    // Refresh LRU position
+    chatHistoryCache.delete(cacheKey);
+    chatHistoryCache.set(cacheKey, entry);
+
+    if (requestedLimit > 0 && entry.chats.length > requestedLimit) {
+        return { chats: entry.chats.slice(0, requestedLimit).map(c => ({ ...c })), hasMore: true };
+    }
+    return { chats: entry.chats.map(c => ({ ...c })), hasMore: entry.hasMore };
+}
+
+for (const messageEvent of [
+    event_types.MESSAGE_SENT,
+    event_types.MESSAGE_RECEIVED,
+    event_types.MESSAGE_EDITED,
+    event_types.MESSAGE_UPDATED,
+    event_types.MESSAGE_DELETED,
+    event_types.MESSAGE_SWIPED,
+    event_types.MESSAGE_SWIPE_DELETED,
+].filter(Boolean)) {
+    eventSource.on(messageEvent, updateCachedCurrentChatHistoryEntry);
+}
+
+eventSource.on(event_types.CHAT_RENAMED, ({ avatarId, groupId, oldFileName, newFileName } = {}) => {
+    const cacheKey = getChatHistoryCacheKey(groupId ? null : avatarId, groupId);
+    const entry = cacheKey ? chatHistoryCache.get(cacheKey) : null;
+    if (!entry) {
+        return;
+    }
+    const oldId = String(oldFileName ?? '').replace('.jsonl', '');
+    const newId = String(newFileName ?? '').replace('.jsonl', '');
+    const item = entry.chats.find(c => c.file_name === oldId);
+    if (item && newId) {
+        item.file_name = newId;
+    }
+});
+
+eventSource.on(event_types.CHAT_DELETED, (fileName) => {
+    const cacheKey = getChatHistoryCacheKey(selected_group ? null : characters[this_chid]?.avatar, selected_group);
+    const entry = cacheKey ? chatHistoryCache.get(cacheKey) : null;
+    if (!entry) {
+        return;
+    }
+    const deletedId = String(fileName ?? '').replace('.jsonl', '');
+    const beforeLen = entry.chats.length;
+    entry.chats = entry.chats.filter(c => c.file_name !== deletedId);
+    if (entry.knownFileCount !== undefined && entry.chats.length < beforeLen) {
+        entry.knownFileCount = Math.max(0, entry.knownFileCount - 1);
+    }
+});
+
+eventSource.on(event_types.GROUP_CHAT_DELETED, (chatId) => {
+    const cacheKey = getChatHistoryCacheKey(null, selected_group);
+    const entry = cacheKey ? chatHistoryCache.get(cacheKey) : null;
+    if (!entry) {
+        return;
+    }
+    const deletedId = String(chatId ?? '').replace('.jsonl', '');
+    const beforeLen = entry.chats.length;
+    entry.chats = entry.chats.filter(c => c.file_name !== deletedId);
+    if (entry.knownFileCount !== undefined && entry.chats.length < beforeLen) {
+        entry.knownFileCount = Math.max(0, entry.knownFileCount - 1);
+    }
+});
+
+for (const invalidatingEvent of [
+    event_types.CHAT_CREATED,
+    event_types.GROUP_CHAT_CREATED,
+    event_types.CHARACTER_RENAMED,
+    event_types.CHARACTER_RENAMED_IN_PAST_CHAT,
+    event_types.CHARACTER_DELETED,
+].filter(Boolean)) {
+    eventSource.on(invalidatingEvent, () => invalidateChatHistoryCache());
+}
 
 /**
  * Aborts the previous chat history request when a new one is started.
@@ -8664,6 +8932,7 @@ export function cancelChatHistoryLoading() {
         chatHistorySearchTimer = null;
     }
     chatHistoryAbortController?.abort();
+    activeChatHistoryView = null;
 }
 
 /**
@@ -8777,11 +9046,13 @@ export async function displayPastChats(hightlightNames = [], { onFirstRender = n
     const activeFiltersStrip = $('#select_chat_active_filters');
 
     const chatDetails = getCurrentChatDetails();
-    const currentChat = chatDetails.sessionName;
+    let currentChat = chatDetails.sessionName;
     const displayName = chatDetails.characterName;
     const avatarImg = chatDetails.avatarImgURL;
     const scopeAvatarUrl = selected_group ? null : characters[this_chid]?.avatar;
     const scopeKey = getChatScopeKey(scopeAvatarUrl, selected_group);
+    const cacheScopeKey = getChatHistoryCacheKey(scopeAvatarUrl, selected_group);
+    activeChatHistoryView = null;
 
     // Page size chosen by the user, and the number of chats to load right now ("Load more" raises it)
     let pageSize = getChatHistoryLimit();
@@ -8919,6 +9190,10 @@ export async function displayPastChats(hightlightNames = [], { onFirstRender = n
             },
             enhancedTreeState,
             getRecentCollapsed: () => recentSectionCollapsed,
+            onCurrentChatChanged: (nextName) => {
+                currentChat = nextName;
+            },
+            selectedFiles,
             onLoadMore: async () => {
                 const nextLimit = limit + pageSize;
                 const loaded = await render(userSearchQuery, [], { renderLimit: nextLimit, keepScroll: true });
@@ -9153,6 +9428,7 @@ export async function displayPastChats(hightlightNames = [], { onFirstRender = n
             const updatedMap = new Map((data.updated_files ?? []).map(item => [item.file_name, item.tags]));
             for (const [fileName, savedTags] of updatedMap) {
                 rememberChatTags(savedTags);
+                updateCachedChatHistoryTags(cacheScopeKey, fileName, savedTags);
                 if (fileName === currentChat) {
                     if (savedTags.length > 0) {
                         chat_metadata.tags = savedTags;
@@ -9524,6 +9800,7 @@ export async function displayPastChats(hightlightNames = [], { onFirstRender = n
                 const data = await response.json();
                 const savedTags = Array.isArray(data?.tags) ? data.tags : [];
                 rememberChatTags(savedTags);
+                updateCachedChatHistoryTags(cacheScopeKey, fileName, savedTags);
                 if (fileName === currentChat) {
                     if (savedTags.length > 0) {
                         chat_metadata.tags = savedTags;
@@ -9751,6 +10028,7 @@ export async function displayPastChats(hightlightNames = [], { onFirstRender = n
 
     $('#select_chat_cross').off('.chatHistoryTree').on('click.chatHistoryTree', () => {
         enhancedTreeState.cleanupObserver?.();
+        activeChatHistoryView = null;
     });
 
     renderActiveFiltersStrip();
@@ -9784,21 +10062,47 @@ function getChatHistoryLimitFromValue(value) {
  * @param {boolean} [options.keepScroll=false] Keep the list's scroll position
  * @param {() => Promise<void>} [options.onLoadMore] Called when "Load more" is clicked
  */
-async function displayChats(searchQuery, currentChat, displayName, avatarImg, selected_group, highlightNames, { limit = 0, keepScroll = false, onLoadMore = null, onFirstRender = null, hasActiveFilters = false, onDisableFilters = null, onRowCreated = null, enhancedTreeState = null, getRecentCollapsed = () => false } = {}) {
+async function displayChats(searchQuery, currentChat, displayName, avatarImg, selected_group, highlightNames, { limit = 0, keepScroll = false, onLoadMore = null, onFirstRender = null, hasActiveFilters = false, onDisableFilters = null, onRowCreated = null, enhancedTreeState = null, getRecentCollapsed = () => false, onCurrentChatChanged = null, selectedFiles = null } = {}) {
     chatHistoryAbortController?.abort();
     const abortController = new AbortController();
     chatHistoryAbortController = abortController;
 
     // The character may be changed while the chats are loading
     const avatarUrl = selected_group ? null : characters[this_chid]?.avatar;
+    const cacheKey = getChatHistoryCacheKey(avatarUrl, selected_group);
     const useEnhancedMenu = power_user.enhanced_chat_history !== false;
+    const isUnfiltered = searchQuery.trim().length === 0;
+    let activeCurrentChat = currentChat;
+    /** @type {any[]} */
+    let renderedChats = [];
+    let renderedHasMore = false;
+    let renderedIsPartial = false;
+
+    /**
+     * Merges a new slice of chats onto an existing list without duplicate filenames.
+     * @param {any[]} existing Previously loaded chats
+     * @param {any[]} incoming Newly fetched chats
+     * @returns {any[]}
+     */
+    const mergeUniqueChats = (existing, incoming) => {
+        const merged = [...existing];
+        const seen = new Set(existing.map(c => c.file_name));
+        for (const item of incoming) {
+            if (item?.file_name && !seen.has(item.file_name)) {
+                seen.add(item.file_name);
+                merged.push(item);
+            }
+        }
+        return merged;
+    };
 
     /**
      * Fetches up to a number of chats, most recently modified first.
      * @param {number} count Maximum number of chats, 0 for no limit
+     * @param {number} [offset=0] Number of leading chats to skip
      * @returns {Promise<{ chats: any[], hasMore: boolean }>} The chats, and whether there are more
      */
-    const fetchChats = async (count) => {
+    const fetchChats = async (count, offset = 0) => {
         const response = await fetch('/api/chats/search', {
             method: 'POST',
             headers: getRequestHeaders(),
@@ -9810,7 +10114,8 @@ async function displayChats(searchQuery, currentChat, displayName, avatarImg, se
                 tz_offset: new Date().getTimezoneOffset(),
                 // Ask for one extra chat to know whether there are more to load
                 limit: count > 0 ? count + 1 : undefined,
-                current_chat: count > 0 ? currentChat : undefined,
+                offset: offset > 0 ? offset : undefined,
+                current_chat: (count > 0 || offset > 0) ? activeCurrentChat : undefined,
             }),
         });
 
@@ -9821,8 +10126,10 @@ async function displayChats(searchQuery, currentChat, displayName, avatarImg, se
         /** @type {any[]} */
         const chats = await response.json();
         const hasMore = count > 0 && chats.length > count;
+        const totalHeader = Number(response.headers?.get?.('X-Chat-Total-Count'));
+        const totalCount = Number.isSafeInteger(totalHeader) && totalHeader >= 0 ? totalHeader : undefined;
         // The server returns chats in the order they were scanned (most recently modified first)
-        return { chats: hasMore ? chats.slice(0, count) : chats, hasMore };
+        return { chats: hasMore ? chats.slice(0, count) : chats, hasMore, totalCount };
     };
 
     const chatListElement = $('#select_chat_div');
@@ -9888,7 +10195,7 @@ async function displayChats(searchQuery, currentChat, displayName, avatarImg, se
         const blockEl = wrapperEl.querySelector('.select_chat_block');
         if (blockEl) {
             blockEl.setAttribute('file_name', chat.file_name);
-            if (currentChat === chat.file_name) {
+            if (activeCurrentChat === chat.file_name) {
                 blockEl.setAttribute('highlight', 'true');
             }
         }
@@ -10100,9 +10407,9 @@ async function displayChats(searchQuery, currentChat, displayName, avatarImg, se
      * @param {string[]} options.highlightNames Chat names to highlight
      * @returns {Promise<JQuery<HTMLElement>|null>} The highlighted row that was added, if any
      */
-    const renderEnhancedChats = async (chats, { hasMore, isPartial, highlightNames }) => {
+    const renderEnhancedChats = async (chats, { hasMore, isPartial, highlightNames, preserveScroll = keepScroll }) => {
         enhancedTreeState?.cleanupObserver?.();
-        const prevScrollTop = keepScroll ? chatListElement.scrollTop() : 0;
+        const prevScrollTop = preserveScroll ? chatListElement.scrollTop() : 0;
         const expandedParents = enhancedTreeState?.expandedParents ?? new Set();
         const collapsedParents = enhancedTreeState?.collapsedParents ?? new Set();
         const childLimits = enhancedTreeState?.childLimits ?? new Map();
@@ -10127,7 +10434,7 @@ async function displayChats(searchQuery, currentChat, displayName, avatarImg, se
         }
 
         // O(depth) precomputation of ancestors for active chat & highlighted imports
-        const activeAncestors = getAncestorFileNames(tree.nodeByName, currentChat);
+        const activeAncestors = getAncestorFileNames(tree.nodeByName, activeCurrentChat);
         const activeAncestorSet = new Set(activeAncestors);
         const autoExpandSet = new Set();
 
@@ -10149,8 +10456,8 @@ async function displayChats(searchQuery, currentChat, displayName, avatarImg, se
             }
         };
 
-        if (currentChat && tree.nodeByName.has(currentChat)) {
-            ensurePathChildLimits(currentChat, activeAncestors, true);
+        if (activeCurrentChat && tree.nodeByName.has(activeCurrentChat)) {
+            ensurePathChildLimits(activeCurrentChat, activeAncestors, true);
         }
         if (Array.isArray(highlightNames)) {
             for (const name of highlightNames) {
@@ -10215,7 +10522,7 @@ async function displayChats(searchQuery, currentChat, displayName, avatarImg, se
 
         // Pinned Current Chat & Recent Messages sections (hidden while searching/filtering)
         if (!isSearching && items.length > 0) {
-            const { currentItem, recentItems } = getPinnedChatSections(items, currentChat, { nodeByName: tree.nodeByName });
+            const { currentItem, recentItems } = getPinnedChatSections(items, activeCurrentChat, { nodeByName: tree.nodeByName });
 
             if (currentItem) {
                 const currentSection = $('<div class="select_chat_section select_chat_current_section"></div>');
@@ -10585,7 +10892,7 @@ async function displayChats(searchQuery, currentChat, displayName, avatarImg, se
             };
         }
 
-        if (keepScroll) {
+        if (preserveScroll) {
             chatListElement.scrollTop(prevScrollTop);
         }
 
@@ -10599,12 +10906,19 @@ async function displayChats(searchQuery, currentChat, displayName, avatarImg, se
      * @param {boolean} options.hasMore Whether to show the "Load more" button
      * @param {boolean} options.isPartial Whether more chats of this page are still being loaded
      * @param {string[]} options.highlightNames Chat names to highlight
+     * @param {boolean} [options.preserveScroll=keepScroll] Whether to preserve the scroll offset
      * @returns {Promise<JQuery<HTMLElement>|null>} The highlighted row that was added, if any
      */
-    const renderChats = async (chats, { hasMore, isPartial, highlightNames }) => {
+    const renderChats = async (chats, { hasMore, isPartial, highlightNames, preserveScroll = keepScroll }) => {
+        renderedChats = chats;
+        renderedHasMore = hasMore;
+        renderedIsPartial = isPartial;
+
         if (useEnhancedMenu) {
-            return renderEnhancedChats(chats, { hasMore, isPartial, highlightNames });
+            return renderEnhancedChats(chats, { hasMore, isPartial, highlightNames, preserveScroll });
         }
+
+        const prevScrollTop = preserveScroll ? chatListElement.scrollTop() : 0;
 
         if (rows.size === 0) {
             chatListElement.empty();
@@ -10638,6 +10952,13 @@ async function displayChats(searchQuery, currentChat, displayName, avatarImg, se
                     highlightedRow = row;
                     flashHighlight(row, debounce_timeout.extended);
                 }
+            } else {
+                const block = row.find('.select_chat_block');
+                if (activeCurrentChat === chat.file_name) {
+                    block.attr('highlight', 'true');
+                } else {
+                    block.removeAttr('highlight');
+                }
             }
             previousRow = row;
 
@@ -10653,7 +10974,117 @@ async function displayChats(searchQuery, currentChat, displayName, avatarImg, se
         chatListElement.children(':not(.select_chat_block_wrapper)').remove();
         appendFooter(chatListElement, { isPartial, itemCount: items.length, hasMore });
 
+        if (preserveScroll) {
+            chatListElement.scrollTop(prevScrollTop);
+        }
+
         return highlightedRow;
+    };
+
+    const syncRowHighlights = () => {
+        for (const [fileName, row] of rows) {
+            const block = row.find('.select_chat_block');
+            if (fileName === activeCurrentChat) {
+                block.attr('highlight', 'true');
+            } else {
+                block.removeAttr('highlight');
+            }
+        }
+    };
+
+    const registerActiveView = () => {
+        if (!cacheKey) {
+            activeChatHistoryView = null;
+            return;
+        }
+        activeChatHistoryView = {
+            scopeKey: cacheKey,
+            applyRename: async (oldFileName, newFileName) => {
+                if (!oldFileName || !newFileName || oldFileName === newFileName) {
+                    return;
+                }
+                if (activeCurrentChat === oldFileName) {
+                    activeCurrentChat = newFileName;
+                    onCurrentChatChanged?.(newFileName);
+                }
+                for (const item of renderedChats) {
+                    if (item.file_name === oldFileName) {
+                        item.file_name = newFileName;
+                    }
+                }
+                const existingRow = rows.get(oldFileName);
+                if (existingRow) {
+                    rows.delete(oldFileName);
+                    existingRow.find('.select_chat_block').attr('file_name', newFileName);
+                    existingRow.find('.select_chat_block_filename').text(newFileName);
+                    existingRow.find('.PastChat_cross').attr('file_name', newFileName);
+                    rows.set(newFileName, existingRow);
+                }
+                if (enhancedTreeState) {
+                    if (enhancedTreeState.expandedParents.delete(oldFileName)) {
+                        enhancedTreeState.expandedParents.add(newFileName);
+                    }
+                    if (enhancedTreeState.collapsedParents.delete(oldFileName)) {
+                        enhancedTreeState.collapsedParents.add(newFileName);
+                    }
+                    if (enhancedTreeState.childLimits.has(oldFileName)) {
+                        const prevLimit = enhancedTreeState.childLimits.get(oldFileName);
+                        enhancedTreeState.childLimits.delete(oldFileName);
+                        enhancedTreeState.childLimits.set(newFileName, prevLimit);
+                    }
+                }
+                if (selectedFiles?.delete(oldFileName)) {
+                    selectedFiles.add(newFileName);
+                }
+                syncRowHighlights();
+                await renderChats(renderedChats, {
+                    hasMore: renderedHasMore,
+                    isPartial: renderedIsPartial,
+                    highlightNames: [newFileName],
+                    preserveScroll: true,
+                });
+            },
+            applyDelete: async (deletedFileName, nextCurrentChat) => {
+                activeCurrentChat = nextCurrentChat;
+                onCurrentChatChanged?.(nextCurrentChat);
+                renderedChats = renderedChats.filter(c => c.file_name !== deletedFileName);
+                const deletedRow = rows.get(deletedFileName);
+                if (deletedRow) {
+                    deletedRow.remove();
+                    rows.delete(deletedFileName);
+                }
+                enhancedTreeState?.expandedParents.delete(deletedFileName);
+                enhancedTreeState?.collapsedParents.delete(deletedFileName);
+                enhancedTreeState?.childLimits.delete(deletedFileName);
+                selectedFiles?.delete(deletedFileName);
+
+                // If deleting the last chat created a brand-new chat, add it to the open list immediately
+                if (nextCurrentChat && !renderedChats.some(c => c.file_name === nextCurrentChat)) {
+                    const lastMes = Array.isArray(chat) ? chat[chat.length - 1] : null;
+                    const now = Date.now();
+                    const rawMes = lastMes ? (lastMes.mes || '[The message is empty]') : '[The chat is empty]';
+                    renderedChats.unshift({
+                        file_name: nextCurrentChat,
+                        file_size: '0 B',
+                        message_count: Array.isArray(chat) ? chat.length : 0,
+                        last_mes: lastMes?.send_date || now,
+                        last_mes_ms: now,
+                        mtime_ms: now,
+                        preview_message: rawMes.length > 400 ? '...' + rawMes.substring(rawMes.length - 400) : rawMes,
+                        tags: Array.isArray(chat_metadata?.tags) ? [...chat_metadata.tags] : [],
+                        main_chat: typeof chat_metadata?.main_chat === 'string' ? chat_metadata.main_chat : '',
+                    });
+                }
+
+                syncRowHighlights();
+                await renderChats(renderedChats, {
+                    hasMore: renderedHasMore,
+                    isPartial: renderedIsPartial,
+                    highlightNames: [],
+                    preserveScroll: true,
+                });
+            },
+        };
     };
 
     const scrollToHighlightedRow = (row) => {
@@ -10665,27 +11096,72 @@ async function displayChats(searchQuery, currentChat, displayName, avatarImg, se
     };
 
     try {
+        // Fast path: serve unfiltered opens from the validated client-side cache without scanning chat files
+        if (isUnfiltered && !keepScroll) {
+            const cachedPage = await tryGetValidatedChatHistoryCache(cacheKey, avatarUrl, selected_group, limit, abortController.signal);
+            if (abortController.signal.aborted) {
+                return false;
+            }
+            if (cachedPage) {
+                const highlightedRow = await renderChats(cachedPage.chats, { hasMore: cachedPage.hasMore, isPartial: false, highlightNames });
+                if (abortController.signal.aborted) {
+                    return false;
+                }
+                registerActiveView();
+                onFirstRender?.();
+                scrollToHighlightedRow(highlightedRow);
+                return true;
+            }
+        }
+
         // A newly opened or searched list shows the most recent chats first, and loads the rest of the page after them.
         // Reading chats that are not cached yet takes the longest, and the first few are enough to start with.
         const showFirstBatch = !keepScroll && (limit === 0 || limit > CHAT_HISTORY_FIRST_BATCH);
+        /** @type {any[]|null} */
+        let firstBatchChats = null;
         if (showFirstBatch) {
             const firstBatch = await fetchChats(CHAT_HISTORY_FIRST_BATCH);
             if (abortController.signal.aborted) {
                 return false;
             }
+            firstBatchChats = firstBatch.chats;
             const highlightedRow = await renderChats(firstBatch.chats, { hasMore: false, isPartial: firstBatch.hasMore, highlightNames });
             if (abortController.signal.aborted) {
                 return false;
             }
+            registerActiveView();
             onFirstRender?.();
             onFirstRender = null;
             scrollToHighlightedRow(highlightedRow);
             if (!firstBatch.hasMore) {
+                if (isUnfiltered) {
+                    setChatHistoryCache(cacheKey, firstBatch.chats, false, firstBatch.totalCount);
+                }
                 return true;
             }
         }
 
-        const page = await fetchChats(limit);
+        let page;
+        if (isUnfiltered && firstBatchChats) {
+            const remainingCount = limit > 0 ? Math.max(1, limit - firstBatchChats.length) : 0;
+            const tail = await fetchChats(remainingCount, firstBatchChats.length);
+            page = {
+                chats: mergeUniqueChats(firstBatchChats, tail.chats),
+                hasMore: tail.hasMore,
+                totalCount: tail.totalCount,
+            };
+        } else if (isUnfiltered && keepScroll && limit > 0 && chatHistoryCache.get(cacheKey)?.chats?.length > 0 && chatHistoryCache.get(cacheKey).chats.length < limit) {
+            const existingCached = chatHistoryCache.get(cacheKey).chats;
+            const tail = await fetchChats(limit - existingCached.length, existingCached.length);
+            page = {
+                chats: mergeUniqueChats(existingCached, tail.chats),
+                hasMore: tail.hasMore,
+                totalCount: tail.totalCount,
+            };
+        } else {
+            page = await fetchChats(limit);
+        }
+
         // A newer request was started while this one was being read
         if (abortController.signal.aborted) {
             return false;
@@ -10694,6 +11170,10 @@ async function displayChats(searchQuery, currentChat, displayName, avatarImg, se
         if (abortController.signal.aborted) {
             return false;
         }
+        if (isUnfiltered) {
+            setChatHistoryCache(cacheKey, page.chats, page.hasMore, page.totalCount);
+        }
+        registerActiveView();
         onFirstRender?.();
         scrollToHighlightedRow(highlightedRow);
         return true;
@@ -11557,6 +12037,7 @@ export async function importCharacterChat(formData, { refresh = true } = {}) {
 
     if (fetchResult.ok) {
         const data = await fetchResult.json();
+        invalidateChatHistoryCache(getChatHistoryCacheKey(characters[this_chid]?.avatar, null));
         if (data.res && refresh) {
             await displayPastChats();
         }
@@ -12759,6 +13240,11 @@ export async function doNewChat({ deleteCurrentChat = false } = {}) {
  */
 export async function renameGroupOrCharacterChat({ characterId, groupId, oldFileName, newFileName, loader: showLoader }) {
     const currentChatId = getCurrentChatId();
+    const isRenamingActiveChat = Boolean(
+        currentChatId
+        && oldFileName === currentChatId
+        && (groupId ? String(groupId) === String(selected_group) : (characterId !== undefined && String(characterId) === String(this_chid))),
+    );
     const body = {
         is_group: !!groupId,
         avatar_url: characters[characterId]?.avatar,
@@ -12768,11 +13254,11 @@ export async function renameGroupOrCharacterChat({ characterId, groupId, oldFile
 
     if (body.original_file === body.renamed_file) {
         console.debug('Chat rename cancelled, old and new names are the same');
-        return;
+        return null;
     }
     if (equalsIgnoreCaseAndAccents(body.original_file, body.renamed_file)) {
         toastr.warning(t`Name not accepted, as it is the same as before (ignoring case and accents).`, t`Rename Chat`);
-        return;
+        return null;
     }
 
     const loaderHandle = showLoader ? loader.show({
@@ -12805,38 +13291,51 @@ export async function renameGroupOrCharacterChat({ characterId, groupId, oldFile
 
         if (groupId) {
             await renameGroupChat(groupId, oldFileName, newFileName);
-        } else if (characterId !== undefined && String(characterId) === String(this_chid) && characters[characterId]?.chat === oldFileName) {
+        } else if (characterId !== undefined && characters[characterId]?.chat === oldFileName) {
             characters[characterId].chat = newFileName;
-            $('#selected_chat_pole').val(characters[characterId].chat);
-            await createOrEditCharacter();
+            if (String(characterId) === String(this_chid)) {
+                $('#selected_chat_pole').val(characters[characterId].chat);
+            }
+            await updateRemoteChatName(characterId, newFileName);
         }
 
-        if (currentChatId) {
-            await reloadCurrentChat();
+        if (isRenamingActiveChat) {
+            await renameItemizedPrompts(oldFileName, newFileName);
         }
 
-        const eventData = { avatarId: body.avatar_url, groupId, oldFileName: body.original_file, newFileName: body.renamed_file };
+        const eventData = { avatarId: body.avatar_url, groupId, oldFileName: body.original_file, newFileName: `${newFileName}.jsonl` };
         await eventSource.emit(event_types.CHAT_RENAMED, eventData);
+
+        // Notify listeners (e.g. top bar dropdowns) of the renamed active chat ID without wiping/reloading the chat DOM
+        if (isRenamingActiveChat) {
+            await eventSource.emit(event_types.CHAT_CHANGED, getCurrentChatId());
+        }
+
+        return newFileName;
     } catch {
         await delay(500);
         await callGenericPopup('An error has occurred. Chat was not renamed.', POPUP_TYPE.TEXT);
+        return null;
     } finally {
         await loaderHandle?.hide();
     }
 }
 
 /**
- * Renames the currently selected chat.
+ * Renames a chat for the currently selected character or group.
  * @param {string} oldFileName Old name of the chat (no JSONL extension)
  * @param {string} newName New name for the chat (no JSONL extension)
+ * @param {object} [options] Options
+ * @param {boolean} [options.loader=true] Whether to show a blocking loader overlay
+ * @returns {Promise<string|null>} Sanitized new chat name on success, or null if cancelled/failed
  */
-export async function renameChat(oldFileName, newName) {
+export async function renameChat(oldFileName, newName, { loader: showLoader = true } = {}) {
     return await renameGroupOrCharacterChat({
         characterId: this_chid,
         groupId: selected_group,
         oldFileName: oldFileName,
         newFileName: newName,
-        loader: true,
+        loader: showLoader,
     });
 }
 
@@ -13379,15 +13878,22 @@ jQuery(async function () {
      * @returns {Promise<void>}
      */
     async function handleDeleteChat(chatFile, group, fromSlashCommand = false) {
-        // Close past chat popup.
-        $('#select_chat_cross').trigger('click');
+        if (fromSlashCommand) {
+            // Close past chat popup when invoked via /delchat.
+            $('#select_chat_cross').trigger('click');
+        }
 
-        const loaderHandle = loader.show({
+        const currentScopeKey = getChatHistoryCacheKey(group ? null : characters[this_chid]?.avatar, group);
+        const canUpdateInPlace = !fromSlashCommand
+            && $('#shadow_select_chat_popup').is(':visible')
+            && activeChatHistoryView?.scopeKey === currentScopeKey;
+
+        const loaderHandle = fromSlashCommand ? loader.show({
             slug: 'chat-delete',
             title: t`Delete Chat`,
             message: t`Deleting chat…`,
             toastMode: loader.ToastMode.STATIC,
-        });
+        }) : null;
 
         try {
             if (group) {
@@ -13396,19 +13902,19 @@ jQuery(async function () {
                 await delChat(`${chatFile}.jsonl`);
             }
         } catch (error) {
-            loaderHandle.hide();
+            loaderHandle?.hide();
             throw error;
         }
 
         if (fromSlashCommand) {  // When called from `/delchat` command, don't re-open the history view.
             $('#options').hide();  // Hide option popup menu.
-            await loaderHandle.hide();
-        } else {  // Open the history view again after 2 seconds (delay to avoid edge cases for deleting last chat).
-            setTimeout(async function () {
-                $('#option_select_chat').trigger('click');
-                $('#options').hide();  // Hide option popup menu.
-                await loaderHandle.hide();
-            }, 2000);
+            await loaderHandle?.hide();
+        } else if (canUpdateInPlace) {
+            await activeChatHistoryView.applyDelete(chatFile, getCurrentChatDetails().sessionName);
+            $('#options').hide();
+        } else {
+            $('#option_select_chat').trigger('click');
+            $('#options').hide();
         }
     }
 
@@ -13594,10 +14100,20 @@ jQuery(async function () {
             return;
         }
 
-        await renameChat(oldFileName, newName);
+        const currentScopeKey = getChatHistoryCacheKey(selected_group ? null : characters[this_chid]?.avatar, selected_group);
+        const canUpdateInPlace = $('#shadow_select_chat_popup').is(':visible')
+            && activeChatHistoryView?.scopeKey === currentScopeKey;
 
-        await delay(250);
-        $('#option_select_chat').trigger('click');
+        const savedName = await renameChat(oldFileName, newName, { loader: !canUpdateInPlace });
+        if (!savedName) {
+            return;
+        }
+
+        if (canUpdateInPlace) {
+            await activeChatHistoryView.applyRename(oldFileName, savedName);
+        } else {
+            $('#option_select_chat').trigger('click');
+        }
         $('#options').hide();
     });
 
@@ -14216,6 +14732,7 @@ jQuery(async function () {
         }
 
         if (importedFileNames.length > 0) {
+            invalidateChatHistoryCache(getChatHistoryCacheKey(selected_group ? null : characters[this_chid]?.avatar, selected_group));
             toastr.success(t`Successfully imported ${importedFileNames.length} chat(s).`);
         }
 
