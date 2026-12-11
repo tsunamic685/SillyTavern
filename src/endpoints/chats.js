@@ -14,6 +14,21 @@ import bytes from 'bytes';
 import validateAvatarUrlMiddleware from '../middleware/validateFileName.js';
 import { CHAT_BACKUPS_PREFIX, backupChat, getBackupKey, setChatBackupsExiting } from '../chat-backups.js';
 import {
+    EMPTY_PERSONA_REGISTRY,
+    addHeaderParticipants,
+    addMessageParticipants,
+    createParticipantAccumulator,
+    finalizeParticipants,
+    loadPersonaRegistry,
+    matchesParticipantFilters,
+    matchesRangeFilter,
+    matchesTagFilters,
+    messageMatchesSpeaker,
+    normalizeChatTags,
+    parseChatSearchQuery,
+    parseChatTimestampMs,
+} from '../chat-search-syntax.js';
+import {
     getConfigValue,
     humanizedDateTime,
     tryParse,
@@ -782,6 +797,113 @@ function getLongestFragment({ fragments }) {
 }
 
 /**
+ * Compiled chat search query combining structured syntax filters with ranked text matching.
+ * @typedef {object} CompiledChatSearch
+ * @property {import('../chat-search-syntax.js').ParsedChatSearchQuery} parsed Parsed syntax AST
+ * @property {ChatTextQuery|null} textQuery Ranked positive text query, or null if no positive text
+ * @property {ChatTextQuery[]} excludeQueries Compiled whole-word/phrase exclusion queries
+ * @property {import('../chat-search-syntax.js').PersonaRegistry} personaRegistry User persona name/title lookup
+ * @property {number} maxRank Maximum rank (`textQuery ? textQuery.maxRank : 1`)
+ * @property {boolean} hasSyntax Whether any syntax filter or exclusion was parsed
+ * @property {boolean} invalid Whether any filter had an invalid value (matches nothing)
+ * @property {boolean} needsParticipants Whether `char:`, `persona:`, or `from:` filters are present
+ * @property {boolean} hasPositiveSpeakers Whether positive `from:` filters scope the text query
+ * @property {boolean} needsMessageScan Whether messages need to be inspected (text, exclusions, or participants)
+ */
+
+/**
+ * Compiles a raw chat search string into a {@link CompiledChatSearch} object.
+ * @param {string} rawQuery Raw search string
+ * @param {object} [options] Compilation options
+ * @param {number} [options.now] Reference epoch ms for relative date filters
+ * @param {number} [options.tzOffsetMinutes=0] User timezone offset in minutes (`Date.prototype.getTimezoneOffset()`)
+ * @param {import('../chat-search-syntax.js').PersonaRegistry} [options.personaRegistry] Persona name/title lookup
+ * @returns {CompiledChatSearch}
+ */
+export function createChatSearchMatcher(rawQuery, { now = Date.now(), tzOffsetMinutes = 0, personaRegistry = EMPTY_PERSONA_REGISTRY } = {}) {
+    const parsed = parseChatSearchQuery(rawQuery, { now, tzOffsetMinutes });
+    const textQuery = parsed.text ? createSearchQuery(parsed.text) : null;
+    const excludeQueries = parsed.excludedTexts
+        .map(term => createSearchQuery(term))
+        .filter(Boolean);
+    const needsParticipants = parsed.characters.length > 0 || parsed.personas.length > 0 || parsed.speakers.length > 0;
+    const hasPositiveSpeakers = parsed.speakers.some(filter => !filter.negated);
+    const needsMessageScan = Boolean(textQuery || excludeQueries.length > 0 || needsParticipants);
+
+    return {
+        parsed,
+        textQuery,
+        excludeQueries,
+        personaRegistry: personaRegistry ?? EMPTY_PERSONA_REGISTRY,
+        maxRank: textQuery ? textQuery.maxRank : 1,
+        hasSyntax: parsed.hasSyntax,
+        invalid: parsed.invalid,
+        needsParticipants,
+        hasPositiveSpeakers,
+        needsMessageScan,
+    };
+}
+
+/**
+ * Checks whether a chat filename matches all `name:` filters and avoids all `-term` exclusions.
+ * @param {string} fileId Chat filename without extension
+ * @param {CompiledChatSearch} syntaxQuery Compiled syntax search
+ * @returns {boolean}
+ */
+function matchesFileNameSyntax(fileId, syntaxQuery) {
+    const lowerName = String(fileId ?? '').toLowerCase();
+    for (const filter of syntaxQuery.parsed.names) {
+        const found = lowerName.includes(filter.value);
+        if (filter.negated ? found : !found) {
+            return false;
+        }
+    }
+    for (const excludeQuery of syntaxQuery.excludeQueries) {
+        if (rankText(excludeQuery, lowerName) >= excludeQuery.maxRank) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/**
+ * Checks whether a chat's summary timestamps, tags, and message count satisfy `created`, `updated`, `messages`, `tag`, and `has:tag` filters.
+ * @param {{ createdMs: number, updatedMs: number, chat_items: number, tags?: string[] }} summary Chat summary fields
+ * @param {CompiledChatSearch} syntaxQuery Compiled syntax search
+ * @returns {boolean}
+ */
+function matchesSummarySyntax(summary, syntaxQuery) {
+    if (!matchesTagFilters(summary.tags, syntaxQuery.parsed)) {
+        return false;
+    }
+    for (const filter of syntaxQuery.parsed.created) {
+        if (!matchesRangeFilter(summary.createdMs, filter)) {
+            return false;
+        }
+    }
+    for (const filter of syntaxQuery.parsed.updated) {
+        if (!matchesRangeFilter(summary.updatedMs, filter)) {
+            return false;
+        }
+    }
+    for (const filter of syntaxQuery.parsed.messages) {
+        if (!matchesRangeFilter(summary.chat_items, filter)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/**
+ * Computes a fallback creation timestamp from file stats when neither header `create_date` nor first message `send_date` exists.
+ * @param {fs.Stats} stats File stats
+ * @returns {number}
+ */
+function getFallbackCreatedMs(stats) {
+    return stats.birthtimeMs > 0 ? Math.min(stats.birthtimeMs, stats.mtimeMs) : stats.mtimeMs;
+}
+
+/**
  * Cached summary of a chat file, valid for as long as the file's size, inode and modification times are unchanged.
  * @typedef {object} ChatInfoCacheEntry
  * @property {number} size - File size in bytes
@@ -791,6 +913,9 @@ function getLongestFragment({ fragments }) {
  * @property {number} chat_items - Number of chat items
  * @property {string} mes - The last message
  * @property {number|string} last_mes - The timestamp of the last message
+ * @property {number} createdMs - Creation timestamp in epoch ms
+ * @property {number} updatedMs - Last message / modification timestamp in epoch ms
+ * @property {string[]} tags - Normalized chat tags from `chat_metadata.tags`
  * @property {boolean} hasLastLine - Whether the file ended with a non-empty line
  */
 
@@ -798,6 +923,60 @@ function getLongestFragment({ fragments }) {
 const chatInfoCache = new Map();
 const CHAT_INFO_CACHE_MAX_ENTRIES = 10_000;
 const CHAT_INFO_CACHE_MAX_MESSAGE_LENGTH = 32 * 1024;
+
+/**
+ * Cached participants extracted from a chat file, valid while size/inode/mtime/ctime are unchanged.
+ * @typedef {object} ChatParticipantCacheEntry
+ * @property {number} size
+ * @property {number} ino
+ * @property {number} mtimeMs
+ * @property {number} ctimeMs
+ * @property {import('../chat-search-syntax.js').ChatParticipants} participants
+ */
+
+/** @type {Map<string, ChatParticipantCacheEntry>} */
+const chatParticipantCache = new Map();
+const CHAT_PARTICIPANT_CACHE_MAX_ENTRIES = 10_000;
+
+/**
+ * Gets cached chat participants if the file hasn't changed since they were extracted.
+ * @param {string} pathToFile Path to the chat file
+ * @param {fs.Stats} stats Current file stats
+ * @returns {import('../chat-search-syntax.js').ChatParticipants|null}
+ */
+function getCachedParticipants(pathToFile, stats) {
+    const entry = chatParticipantCache.get(pathToFile);
+    if (!entry) {
+        return null;
+    }
+    if (entry.size !== stats.size || entry.ino !== stats.ino || entry.mtimeMs !== stats.mtimeMs || entry.ctimeMs !== stats.ctimeMs) {
+        chatParticipantCache.delete(pathToFile);
+        return null;
+    }
+    chatParticipantCache.delete(pathToFile);
+    chatParticipantCache.set(pathToFile, entry);
+    return entry.participants;
+}
+
+/**
+ * Stores extracted chat participants in the LRU cache.
+ * @param {string} pathToFile Path to the chat file
+ * @param {fs.Stats} stats File stats
+ * @param {import('../chat-search-syntax.js').ChatParticipants} participants Extracted participants
+ */
+function setCachedParticipants(pathToFile, stats, participants) {
+    chatParticipantCache.delete(pathToFile);
+    chatParticipantCache.set(pathToFile, {
+        size: stats.size,
+        ino: stats.ino,
+        mtimeMs: stats.mtimeMs,
+        ctimeMs: stats.ctimeMs,
+        participants,
+    });
+    while (chatParticipantCache.size > CHAT_PARTICIPANT_CACHE_MAX_ENTRIES) {
+        chatParticipantCache.delete(chatParticipantCache.keys().next().value);
+    }
+}
 
 /**
  * Gets the cached summary of a chat file if the file hasn't changed since it was cached.
@@ -928,11 +1107,11 @@ function decodeLinePart(bytes) {
 }
 
 /**
- * Finds the line count and the first and last lines of chat file contents, exactly like reading
+ * Finds the line count and the first, second and last lines of chat file contents, exactly like reading
  * the file with readline and crlfDelay: Infinity, where "\n", "\r\n" and a lone "\r" end a line
  * and a trailing empty line isn't counted.
  * @param {Buffer} contents File contents
- * @returns {{ lineCount: number, firstLine: string|undefined, lastLine: string|undefined }}
+ * @returns {{ lineCount: number, firstLine: string|undefined, secondLine: string|undefined, lastLine: string|undefined }}
  */
 function getLineSummary(contents) {
     const lastLineEndAt = (/** @type {number} */ end) => end < 0 ? -1 : Math.max(contents.lastIndexOf(LF, end), contents.lastIndexOf(CR, end));
@@ -956,17 +1135,35 @@ function getLineSummary(contents) {
     const trailing = decodeLinePart(contents.subarray(lastLineEnd + 1));
 
     if (lastLineEnd === -1) {
-        return trailing ? { lineCount: 1, firstLine: trailing, lastLine: trailing } : { lineCount: 0, firstLine: undefined, lastLine: undefined };
+        return trailing
+            ? { lineCount: 1, firstLine: trailing, secondLine: undefined, lastLine: trailing }
+            : { lineCount: 0, firstLine: undefined, secondLine: undefined, lastLine: undefined };
     }
 
     const firstLine = decodeLineEndingAt(0, firstLineEnd);
-    if (trailing) {
-        return { lineCount: lineEndings + 1, firstLine, lastLine: trailing };
+    const lineCount = trailing ? lineEndings + 1 : lineEndings;
+    const lastLine = trailing
+        ? trailing
+        : (() => {
+            const lastLineEndStart = contents[lastLineEnd] === LF && lastLineEnd > 0 && contents[lastLineEnd - 1] === CR ? lastLineEnd - 1 : lastLineEnd;
+            const previousLineEnd = lastLineEndAt(lastLineEndStart - 1);
+            return decodeLineEndingAt(previousLineEnd + 1, lastLineEndStart);
+        })();
+
+    let secondLine;
+    if (lineCount === 2) {
+        secondLine = lastLine;
+    } else if (lineCount > 2) {
+        const secondLineStart = contents[firstLineEnd] === CR && contents[firstLineEnd + 1] === LF
+            ? firstLineEnd + 2
+            : firstLineEnd + 1;
+        const secondLineEnds = [contents.indexOf(LF, secondLineStart), contents.indexOf(CR, secondLineStart)].filter(i => i !== -1);
+        secondLine = secondLineEnds.length > 0
+            ? decodeLineEndingAt(secondLineStart, Math.min(...secondLineEnds))
+            : decodeLinePart(contents.subarray(secondLineStart));
     }
 
-    const lastLineEndStart = contents[lastLineEnd] === LF && lastLineEnd > 0 && contents[lastLineEnd - 1] === CR ? lastLineEnd - 1 : lastLineEnd;
-    const previousLineEnd = lastLineEndAt(lastLineEndStart - 1);
-    return { lineCount: lineEndings, firstLine, lastLine: decodeLineEndingAt(previousLineEnd + 1, lastLineEndStart) };
+    return { lineCount, firstLine, secondLine, lastLine };
 }
 
 /**
@@ -975,9 +1172,17 @@ function getLineSummary(contents) {
  * @param {fs.Stats} stats File stats
  * @param {number} lineCount Number of lines
  * @param {string|undefined} lastLine The last line
+ * @param {string|undefined} [firstLine] The header line
+ * @param {string|undefined} [secondLine] The first message line
  * @returns {ChatInfoCacheEntry}
  */
-function createChatSummary(pathToFile, stats, lineCount, lastLine) {
+function createChatSummary(pathToFile, stats, lineCount, lastLine, firstLine = undefined, secondLine = undefined) {
+    const headerData = firstLine ? tryParse(firstLine) : null;
+    const firstMessageData = secondLine ? tryParse(secondLine) : null;
+    const createdMs = parseChatTimestampMs(headerData?.create_date)
+        ?? parseChatTimestampMs(firstMessageData?.send_date)
+        ?? getFallbackCreatedMs(stats);
+
     /** @type {ChatInfoCacheEntry} */
     const summary = {
         size: stats.size,
@@ -987,6 +1192,9 @@ function createChatSummary(pathToFile, stats, lineCount, lastLine) {
         chat_items: 0,
         mes: '[The chat is empty]',
         last_mes: stats.mtimeMs,
+        createdMs,
+        updatedMs: stats.mtimeMs,
+        tags: normalizeChatTags(headerData?.chat_metadata?.tags),
         hasLastLine: !!lastLine,
     };
 
@@ -996,6 +1204,7 @@ function createChatSummary(pathToFile, stats, lineCount, lastLine) {
             summary.chat_items = (lineCount - 1);
             summary.mes = jsonData.mes || '[The message is empty]';
             summary.last_mes = jsonData.send_date || new Date(Math.round(stats.mtimeMs)).toISOString();
+            summary.updatedMs = parseChatTimestampMs(jsonData.send_date) ?? stats.mtimeMs;
         } else {
             // The last line is unparseable or lacks known fields (e.g. a truncated write or an external edit).
             // Resolve a degraded preview from the stat data instead of hiding an otherwise intact chat
@@ -1264,11 +1473,12 @@ function deleteSearchIndexEntry(pathToFile) {
 }
 
 /**
- * Removes a chat file from the summary cache and search index.
+ * Removes a chat file from the summary cache, participant cache, and search index.
  * @param {string} pathToFile Path to the chat file
  */
 export function invalidateChatCache(pathToFile) {
     chatInfoCache.delete(pathToFile);
+    chatParticipantCache.delete(pathToFile);
     deleteSearchIndexEntry(pathToFile);
 }
 
@@ -1484,11 +1694,151 @@ function rankIndexMessages(text, query, fragment) {
 }
 
 /**
+ * Evaluates a single {@link ChatTextQuery} against a chat file using the in-memory search index
+ * (if available) and raw buffer scan, without falling back to streaming.
+ * @param {string} pathToFile Path to the chat file
+ * @param {fs.Stats} stats File stats
+ * @param {Buffer|null} contents Previously read file contents, if any
+ * @param {ChatTextQuery} query Text query with at least one fragment
+ * @param {number} minRank Minimum rank of interest
+ * @param {object} options Scan options
+ * @param {AbortSignal} [options.signal] Abort signal
+ * @param {Set<string>} options.searchedFiles Files of the current search
+ * @param {boolean} [options.allowHeadCheck=true] Whether early head-check optimization is allowed
+ * @returns {Promise<{ rank: number|null, contents: Buffer|null, vanished: boolean }>}
+ */
+async function evaluateTextQueryFast(pathToFile, stats, contents, query, minRank, { signal, searchedFiles, allowHeadCheck = true }) {
+    const canUseIndex = getSearchIndexCapacity() > 0
+        && query.fragments.every(fragment => fragment.isWellFormed() && !fragment.includes(MESSAGE_SEPARATOR));
+    const encodedFragments = canUseIndex ? query.fragments.map(fragment => Buffer.from(fragment, 'utf8')) : [];
+    let indexEntry = canUseIndex ? getSearchIndexEntry(pathToFile, stats) : null;
+    if (indexEntry) {
+        const isMatch = searchIndexEntry(indexEntry, query, encodedFragments, minRank);
+        if (isMatch !== null) {
+            return { rank: isMatch, contents, vanished: false };
+        }
+    }
+
+    const shouldIndex = canUseIndex && !indexEntry && hasSearchIndexRoom(searchedFiles, stats.size);
+
+    try {
+        if (!contents) {
+            const checkHead = (!allowHeadCheck || shouldIndex)
+                ? undefined
+                : (/** @type {Buffer} */ head) => searchChatContents(head, query, true, query.maxRank) >= query.maxRank;
+            contents = await readChatFile(pathToFile, stats.size, signal, checkHead);
+            if (!contents) {
+                return { rank: query.maxRank, contents: null, vanished: false };
+            }
+        }
+    } catch (error) {
+        if (error.code === 'ENOENT') {
+            return { rank: 0, contents: null, vanished: true };
+        }
+        throw error;
+    }
+
+    if (contents.length !== stats.size) {
+        return { rank: null, contents: null, vanished: false };
+    }
+
+    if (shouldIndex) {
+        indexEntry = indexChatFile(pathToFile, stats, contents, searchedFiles);
+        const isMatch = indexEntry ? searchIndexEntry(indexEntry, query, encodedFragments, minRank) : null;
+        if (isMatch !== null) {
+            return { rank: isMatch, contents, vanished: false };
+        }
+    }
+
+    const isMatch = searchChatContents(contents, query, false, minRank);
+    return { rank: isMatch, contents, vanished: false };
+}
+
+/**
+ * Evaluates a compiled syntax query over an uncompressed chat file buffer in one pass,
+ * extracting participants, checking exclusions, and ranking messages (optionally scoped to `from:` speakers).
+ * @param {Buffer} contents Full file contents
+ * @param {CompiledChatSearch} syntaxQuery Compiled syntax query
+ * @param {number} effectiveMinRank Minimum rank of interest for `syntaxQuery.textQuery`
+ * @returns {{ participants: import('../chat-search-syntax.js').ChatParticipants, filtersMatched: boolean, matchRank: number }}
+ */
+function scanBufferForSyntax(contents, syntaxQuery, effectiveMinRank) {
+    const lines = decodeLinePart(contents).split(/\r?\n|\r(?!\n)/);
+    if (lines[lines.length - 1] === '') {
+        lines.pop();
+    }
+
+    const acc = createParticipantAccumulator();
+    if (lines.length > 0) {
+        addHeaderParticipants(acc, tryParse(lines[0]));
+    }
+
+    const { textQuery, excludeQueries, parsed, personaRegistry, hasPositiveSpeakers } = syntaxQuery;
+    const positiveSpeakers = hasPositiveSpeakers ? parsed.speakers.filter(f => !f.negated) : [];
+    const rankMessage = textQuery?.rankMessage;
+    let remainingFragments = textQuery && !rankMessage ? [...textQuery.fragments] : [];
+    let matchRank = 0;
+    let excluded = false;
+
+    for (let i = 1; i < lines.length; i++) {
+        const jsonData = tryParse(lines[i]);
+        if (!jsonData) {
+            continue;
+        }
+        addMessageParticipants(acc, jsonData);
+
+        if (excluded) {
+            continue;
+        }
+
+        const needsText = excludeQueries.length > 0 || (textQuery && matchRank < syntaxQuery.maxRank);
+        if (!needsText) {
+            continue;
+        }
+
+        const text = String(jsonData.mes || '').toLowerCase();
+        if (excludeQueries.length > 0) {
+            for (const exQuery of excludeQueries) {
+                if (rankText(exQuery, text) >= exQuery.maxRank) {
+                    excluded = true;
+                    break;
+                }
+            }
+            if (excluded) {
+                continue;
+            }
+        }
+
+        if (textQuery && matchRank < syntaxQuery.maxRank) {
+            if (hasPositiveSpeakers && !positiveSpeakers.some(filter => messageMatchesSpeaker(jsonData, filter.value, personaRegistry))) {
+                continue;
+            }
+            if (rankMessage) {
+                const lineRank = rankMessage(text);
+                if (lineRank >= effectiveMinRank && lineRank > matchRank) {
+                    matchRank = lineRank;
+                }
+            } else {
+                remainingFragments = remainingFragments.filter(fragment => !text.includes(fragment));
+                if (remainingFragments.length === 0) {
+                    matchRank = syntaxQuery.maxRank;
+                }
+            }
+        }
+    }
+
+    const participants = finalizeParticipants(acc);
+    const filtersMatched = !excluded && matchesParticipantFilters(participants, parsed, personaRegistry);
+    const finalRank = !filtersMatched ? 0 : (textQuery ? (matchRank >= effectiveMinRank ? matchRank : 0) : 1);
+    return { participants, filtersMatched, matchRank: finalRank };
+}
+
+/**
  * Reads the information from a chat file.
  * @param {string} pathToFile - Path to the chat file
  * @param {object} additionalData - Additional data to include in the result
  * @param {boolean} withMetadata - Whether to read chat metadata
- * @param {ChatMatchFunction|ChatTextQuery|null} matcher - Optional function or text query to match messages
+ * @param {ChatMatchFunction|ChatTextQuery|CompiledChatSearch|null} matcher - Optional function, text query, or compiled syntax query to match messages
  * @param {object} [options] - Additional options
  * @param {AbortSignal} [options.signal] - Aborts reading the file. The returned promise is then rejected.
  * @param {Set<string>} [options.searchedFiles] - All files of the current search, whose search index entries are kept
@@ -1504,8 +1854,11 @@ export async function getChatInfo(pathToFile, additionalData = {}, withMetadata 
     // Compressed chat backups are read through a decompressing stream
     const isCompressed = pathToFile.endsWith('.gz');
     const matchFunction = typeof matcher === 'function' ? matcher : null;
-    const textQuery = !matchFunction && Array.isArray(matcher?.fragments) ? matcher : null;
-    const hasMatcher = !!(matchFunction || textQuery);
+    const syntaxQuery = !matchFunction && matcher?.parsed ? /** @type {CompiledChatSearch} */ (matcher) : null;
+    const textQuery = syntaxQuery
+        ? syntaxQuery.textQuery
+        : (!matchFunction && Array.isArray(matcher?.fragments) ? /** @type {ChatTextQuery} */ (matcher) : null);
+    const hasMatcher = !!(matchFunction || textQuery || syntaxQuery);
     if (textQuery && !(textQuery.maxRank >= 1)) {
         throw new TypeError('A text query needs a maximum rank');
     }
@@ -1518,6 +1871,17 @@ export async function getChatInfo(pathToFile, additionalData = {}, withMetadata 
         console.warn('Chat file was deleted while it was being scanned:', pathToFile);
         return { match: false };
     };
+
+    if (syntaxQuery && (syntaxQuery.invalid || !matchesFileNameSyntax(parsedPath.name, syntaxQuery))) {
+        return {
+            match: false,
+            match_rank: 0,
+            filters_matched: false,
+            file_id: parsedPath.name,
+            file_name: parsedPath.base,
+            ...additionalData,
+        };
+    }
 
     let stats;
     try {
@@ -1533,17 +1897,28 @@ export async function getChatInfo(pathToFile, additionalData = {}, withMetadata 
 
     const chatData = {
         match: false,
-        ...(textQuery ? { match_rank: 0 } : {}),
+        ...(textQuery || syntaxQuery ? { match_rank: 0 } : {}),
+        ...(syntaxQuery ? { filters_matched: false } : {}),
         file_id: parsedPath.name,
         file_name: parsedPath.base,
         file_size: formatBytes(stats.size),
         chat_items: 0,
         mes: '[The chat is empty]',
         last_mes: stats.mtimeMs,
+        tags: [],
         ...additionalData,
     };
 
     if (stats.size === 0) {
+        if (syntaxQuery) {
+            const emptySummary = { createdMs: getFallbackCreatedMs(stats), updatedMs: stats.mtimeMs, chat_items: 0, tags: [] };
+            const emptyParticipants = finalizeParticipants(createParticipantAccumulator());
+            const filtersMatched = matchesSummarySyntax(emptySummary, syntaxQuery)
+                && matchesParticipantFilters(emptyParticipants, syntaxQuery.parsed, syntaxQuery.personaRegistry);
+            chatData.filters_matched = filtersMatched;
+            chatData.match_rank = filtersMatched && !textQuery ? 1 : 0;
+            chatData.match = chatData.match_rank > 0;
+        }
         return chatData;
     }
 
@@ -1551,18 +1926,26 @@ export async function getChatInfo(pathToFile, additionalData = {}, withMetadata 
      * Fills the chat data from a file summary.
      * @param {ChatInfoCacheEntry} summary File summary
      * @param {number} matchRank Rank of the best match the matcher found, 0 if none
+     * @param {boolean} [filtersMatched=true] Whether syntax filters matched
      * @returns {ChatInfo}
      */
-    const applySummary = (summary, matchRank) => {
+    const applySummary = (summary, matchRank, filtersMatched = true) => {
+        if (syntaxQuery) {
+            chatData.filters_matched = Boolean(filtersMatched);
+        }
         // A file without a final non-empty line is treated like an empty chat
         if (summary.hasLastLine) {
             chatData.chat_items = summary.chat_items;
             chatData.mes = summary.mes;
             chatData.last_mes = summary.last_mes;
+            chatData.tags = summary.tags;
             chatData.match = hasMatcher ? matchRank > 0 : true;
-            if (textQuery) {
+            if (textQuery || syntaxQuery) {
                 chatData.match_rank = matchRank;
             }
+        } else if (syntaxQuery && filtersMatched) {
+            chatData.match_rank = !textQuery ? 1 : 0;
+            chatData.match = chatData.match_rank > 0;
         }
         return chatData;
     };
@@ -1598,7 +1981,7 @@ export async function getChatInfo(pathToFile, additionalData = {}, withMetadata 
         // Otherwise the file changed after the stat; the line-by-line reader below handles it like before
         if (contents.length === stats.size) {
             const lines = getLineSummary(contents);
-            cached = createChatSummary(pathToFile, stats, lines.lineCount, lines.lastLine);
+            cached = createChatSummary(pathToFile, stats, lines.lineCount, lines.lastLine, lines.firstLine, lines.secondLine);
             setCachedChatInfo(pathToFile, cached);
             if (withMetadata && lines.lineCount > 0) {
                 readMetadata(lines.firstLine);
@@ -1609,11 +1992,96 @@ export async function getChatInfo(pathToFile, additionalData = {}, withMetadata 
         }
     }
 
+    // With a summary, check summary-level syntax filters before doing any message scan
+    if (cached && syntaxQuery) {
+        if (!matchesSummarySyntax(cached, syntaxQuery)) {
+            return applySummary(cached, 0, false);
+        }
+    }
+
     // With a summary, the file only needs to be read for the metadata or until the matcher finds a match
     const needsMetadata = withMetadata && !hasReadMetadata;
-    const needsMatch = hasMatcher && (!cached || cached.hasLastLine);
+    const needsMatch = hasMatcher && (!cached || cached.hasLastLine || Boolean(syntaxQuery));
     if (cached && !needsMetadata && !needsMatch) {
-        return applySummary(cached, 0);
+        return applySummary(cached, 0, true);
+    }
+
+    if (cached && syntaxQuery && !needsMetadata && !syntaxQuery.needsMessageScan) {
+        return applySummary(cached, 1, true);
+    }
+
+    // Fast paths for syntax queries when the summary is cached and metadata isn't requested
+    if (cached && syntaxQuery && !needsMetadata && !isCompressed && stats.size <= CHAT_READ_AT_ONCE_MAX_SIZE) {
+        const cachedParticipants = syntaxQuery.needsParticipants ? getCachedParticipants(pathToFile, stats) : null;
+        if (cachedParticipants && !matchesParticipantFilters(cachedParticipants, syntaxQuery.parsed, syntaxQuery.personaRegistry)) {
+            return applySummary(cached, 0, false);
+        }
+
+        // Fast path A: participants aren't needed (or already verified from cache) and text isn't scoped to `from:` speakers
+        const canUseTextFastPath = (!syntaxQuery.needsParticipants || Boolean(cachedParticipants))
+            && !(syntaxQuery.hasPositiveSpeakers && textQuery);
+        if (canUseTextFastPath) {
+            let fellBack = false;
+            for (const exQuery of syntaxQuery.excludeQueries) {
+                if (exQuery.fragments.length === 0) {
+                    continue;
+                }
+                const exRes = await evaluateTextQueryFast(pathToFile, stats, contents, exQuery, exQuery.maxRank, {
+                    signal,
+                    searchedFiles,
+                    allowHeadCheck: true,
+                });
+                if (exRes.vanished) {
+                    return chatVanished();
+                }
+                contents = exRes.contents;
+                if (exRes.rank === null) {
+                    fellBack = true;
+                    break;
+                }
+                if (exRes.rank >= exQuery.maxRank) {
+                    return applySummary(cached, 0, false);
+                }
+            }
+
+            if (!fellBack) {
+                if (!textQuery) {
+                    return applySummary(cached, 1, true);
+                }
+                if (textQuery.fragments.length > 0) {
+                    const textRes = await evaluateTextQueryFast(pathToFile, stats, contents, textQuery, effectiveMinRank, {
+                        signal,
+                        searchedFiles,
+                        allowHeadCheck: true,
+                    });
+                    if (textRes.vanished) {
+                        return chatVanished();
+                    }
+                    contents = textRes.contents;
+                    if (textRes.rank !== null) {
+                        return applySummary(cached, textRes.rank, true);
+                    }
+                }
+            }
+        } else {
+            // Fast path B: single-pass buffer scan for participants and/or `from:` speaker-scoped text
+            try {
+                if (!contents) {
+                    contents = await readChatFile(pathToFile, stats.size, signal);
+                }
+            } catch (error) {
+                if (error.code === 'ENOENT') {
+                    return chatVanished();
+                }
+                throw error;
+            }
+
+            if (contents && contents.length === stats.size) {
+                const scan = scanBufferForSyntax(contents, syntaxQuery, effectiveMinRank);
+                setCachedParticipants(pathToFile, stats, scan.participants);
+                return applySummary(cached, scan.matchRank, scan.filtersMatched);
+            }
+        }
     }
 
     const rankMessage = textQuery?.rankMessage;
@@ -1663,53 +2131,21 @@ export async function getChatInfo(pathToFile, additionalData = {}, withMetadata 
         }
     };
 
-    // Fast path for searches: with a summary, only the message texts need to be searched
-    const canSearchContents = cached && needsMatch && textQuery && !needsMetadata && !isCompressed
+    // Fast path for plain text searches: with a summary, only the message texts need to be searched
+    const canSearchContents = !syntaxQuery && cached && needsMatch && textQuery && !needsMetadata && !isCompressed
         && textQuery.fragments.length > 0
         && stats.size <= CHAT_READ_AT_ONCE_MAX_SIZE;
     if (canSearchContents) {
-        // The index stores UTF-8, which can't represent lone surrogates in a fragment, and uses a separator
-        const canUseIndex = getSearchIndexCapacity() > 0 && textQuery.fragments.every(fragment => fragment.isWellFormed() && !fragment.includes(MESSAGE_SEPARATOR));
-        const encodedFragments = canUseIndex ? textQuery.fragments.map(fragment => Buffer.from(fragment, 'utf8')) : [];
-        let indexEntry = canUseIndex ? getSearchIndexEntry(pathToFile, stats) : null;
-        if (indexEntry) {
-            const isMatch = searchIndexEntry(indexEntry, textQuery, encodedFragments, effectiveMinRank);
-            if (isMatch !== null) {
-                return applySummary(cached, isMatch);
-            }
+        const res = await evaluateTextQueryFast(pathToFile, stats, contents, textQuery, effectiveMinRank, {
+            signal,
+            searchedFiles,
+            allowHeadCheck: true,
+        });
+        if (res.vanished) {
+            return chatVanished();
         }
-        // Indexing a file needs all of it
-        const shouldIndex = canUseIndex && !indexEntry && hasSearchIndexRoom(searchedFiles, stats.size);
-
-        try {
-            if (!contents) {
-                // Chats often match early, so the start of a large file is searched before the rest is read
-                const checkHead = shouldIndex ? undefined : (/** @type {Buffer} */ head) => searchChatContents(head, textQuery, true, maxRank) >= maxRank;
-                contents = await readChatFile(pathToFile, stats.size, signal, checkHead);
-                if (!contents) {
-                    return applySummary(cached, maxRank);
-                }
-            }
-        } catch (error) {
-            if (error.code === 'ENOENT') {
-                return chatVanished();
-            }
-            throw error;
-        }
-
-        // Otherwise the file changed after the stat and the summary can't be trusted
-        if (contents.length === stats.size) {
-            if (shouldIndex) {
-                indexEntry = indexChatFile(pathToFile, stats, contents, searchedFiles);
-                const isMatch = indexEntry ? searchIndexEntry(indexEntry, textQuery, encodedFragments, effectiveMinRank) : null;
-                if (isMatch !== null) {
-                    return applySummary(cached, isMatch);
-                }
-            }
-            const isMatch = searchChatContents(contents, textQuery, false, effectiveMinRank);
-            if (isMatch !== null) {
-                return applySummary(cached, isMatch);
-            }
+        if (res.rank !== null) {
+            return applySummary(cached, res.rank);
         }
     }
 
@@ -1765,28 +2201,83 @@ export async function getChatInfo(pathToFile, additionalData = {}, withMetadata 
         // readline re-emits input stream errors; without a listener the emit throws
         rl.on('error', onError);
 
+        let firstLine;
+        let secondLine;
         let lastLine;
         let itemCounter = 0;
         let matchBuffer = [];
+        const participantAcc = syntaxQuery?.needsParticipants ? createParticipantAccumulator() : null;
+        const positiveSpeakers = syntaxQuery?.hasPositiveSpeakers ? syntaxQuery.parsed.speakers.filter(f => !f.negated) : [];
+        let excluded = false;
 
         rl.on('line', (line) => {
             if (settled) {
                 return;
             }
-            if (withMetadata && itemCounter === 0) {
-                readMetadata(line);
-            }
-            // Skip matching if the best match was already found
-            if (hasMatcher && matchRank < maxRank && itemCounter > 0) {
-                if (textQuery) {
-                    matchTextQuery(line);
-                } else {
-                    const jsonData = tryParse(line);
-                    if (jsonData) {
-                        matchBuffer.push(jsonData.mes || '');
-                        if (matchFunction(matchBuffer)) {
-                            matchRank = maxRank;
-                            matchBuffer = [];
+            if (itemCounter === 0) {
+                firstLine = line;
+                if (withMetadata) {
+                    readMetadata(line);
+                }
+                if (participantAcc) {
+                    addHeaderParticipants(participantAcc, tryParse(line));
+                }
+            } else {
+                if (itemCounter === 1) {
+                    secondLine = line;
+                }
+                if (syntaxQuery) {
+                    const needsPerMessageParse = Boolean(participantAcc || syntaxQuery.excludeQueries.length > 0 || syntaxQuery.hasPositiveSpeakers);
+                    if (needsPerMessageParse) {
+                        const jsonData = tryParse(line);
+                        if (jsonData) {
+                            if (participantAcc) {
+                                addMessageParticipants(participantAcc, jsonData);
+                            }
+                            if (!excluded) {
+                                const needsText = syntaxQuery.excludeQueries.length > 0 || (textQuery && matchRank < maxRank);
+                                if (needsText) {
+                                    const text = String(jsonData.mes || '').toLowerCase();
+                                    for (const exQuery of syntaxQuery.excludeQueries) {
+                                        if (rankText(exQuery, text) >= exQuery.maxRank) {
+                                            excluded = true;
+                                            break;
+                                        }
+                                    }
+                                    if (!excluded && textQuery && matchRank < maxRank) {
+                                        const speakerOk = !syntaxQuery.hasPositiveSpeakers
+                                            || positiveSpeakers.some(filter => messageMatchesSpeaker(jsonData, filter.value, syntaxQuery.personaRegistry));
+                                        if (speakerOk) {
+                                            if (rankMessage) {
+                                                const lineRank = rankMessage(text);
+                                                if (lineRank >= effectiveMinRank && lineRank > matchRank) {
+                                                    matchRank = lineRank;
+                                                }
+                                            } else {
+                                                remainingFragments = remainingFragments.filter(fragment => !text.includes(fragment));
+                                                if (remainingFragments.length === 0) {
+                                                    matchRank = maxRank;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else if (textQuery && matchRank < maxRank) {
+                        matchTextQuery(line);
+                    }
+                } else if (hasMatcher && matchRank < maxRank) {
+                    if (textQuery) {
+                        matchTextQuery(line);
+                    } else {
+                        const jsonData = tryParse(line);
+                        if (jsonData) {
+                            matchBuffer.push(jsonData.mes || '');
+                            if (matchFunction(matchBuffer)) {
+                                matchRank = maxRank;
+                                matchBuffer = [];
+                            }
                         }
                     }
                 }
@@ -1794,9 +2285,18 @@ export async function getChatInfo(pathToFile, additionalData = {}, withMetadata 
             itemCounter++;
             lastLine = line;
 
-            // Everything else is already known from the summary
-            if (cached && (!needsMatch || matchRank >= maxRank)) {
-                finish(res, applySummary(cached, matchRank));
+            // Stop early when everything else is already known from the summary
+            const canFinishEarly = cached && (
+                !syntaxQuery
+                    ? (!needsMatch || matchRank >= maxRank)
+                    : (excluded || (!participantAcc && syntaxQuery.excludeQueries.length === 0 && (!textQuery || matchRank >= maxRank)))
+            );
+            if (canFinishEarly) {
+                if (syntaxQuery) {
+                    finish(res, applySummary(cached, excluded ? 0 : (textQuery ? matchRank : 1), !excluded));
+                } else {
+                    finish(res, applySummary(cached, matchRank));
+                }
             }
         });
 
@@ -1805,8 +2305,21 @@ export async function getChatInfo(pathToFile, additionalData = {}, withMetadata 
                 return;
             }
 
-            const summary = createChatSummary(pathToFile, stats, itemCounter, lastLine);
-            setCachedChatInfo(pathToFile, summary);
+            const summary = cached ?? createChatSummary(pathToFile, stats, itemCounter, lastLine, firstLine, secondLine);
+            if (!cached) {
+                setCachedChatInfo(pathToFile, summary);
+            }
+            if (syntaxQuery) {
+                let filtersMatched = !excluded && matchesSummarySyntax(summary, syntaxQuery);
+                if (participantAcc) {
+                    const participants = finalizeParticipants(participantAcc);
+                    setCachedParticipants(pathToFile, stats, participants);
+                    filtersMatched = filtersMatched && matchesParticipantFilters(participants, syntaxQuery.parsed, syntaxQuery.personaRegistry);
+                }
+                const finalRank = !filtersMatched ? 0 : (textQuery ? (matchRank >= effectiveMinRank ? matchRank : 0) : 1);
+                finish(res, applySummary(summary, finalRank, filtersMatched));
+                return;
+            }
             finish(res, applySummary(summary, matchRank));
         });
     });
@@ -2345,10 +2858,23 @@ router.post('/search', validateAvatarUrlMiddleware, async function (request, res
          * @property {string} [preview_message] - A preview of the last message
          */
 
-        // Rank matches by whole-word / sentence precision in one pass (see createSearchQuery).
+        // Parse optional chat search syntax (char:, persona:, from:, after:, before:, created:, updated:, name:, messages:, -exclusions)
+        // and rank matches by whole-word / sentence precision in one pass (see createSearchQuery).
+        const tzOffsetMinutes = Number.isFinite(Number(request.body.tz_offset)) ? Number(request.body.tz_offset) : 0;
+        const compiled = query ? createChatSearchMatcher(String(query), { tzOffsetMinutes }) : null;
+        if (compiled?.invalid) {
+            return response.send([]);
+        }
+        if (compiled?.hasSyntax && (compiled.parsed.personas.length > 0 || compiled.parsed.speakers.length > 0)) {
+            compiled.personaRegistry = await loadPersonaRegistry(request.user?.directories?.root);
+        }
+
+        const syntaxQuery = compiled?.hasSyntax ? compiled : null;
         /** @type {ChatTextQuery|null} */
-        const matcher = query ? createSearchQuery(String(query)) : null;
-        const maxRank = matcher ? matcher.maxRank : 1;
+        const textQuery = compiled ? compiled.textQuery : null;
+        /** @type {ChatTextQuery|CompiledChatSearch|null} */
+        const matcher = syntaxQuery ?? textQuery;
+        const maxRank = textQuery ? textQuery.maxRank : 1;
 
         /**
          * Ranks the name of a chat like a message.
@@ -2356,8 +2882,15 @@ router.post('/search', validateAvatarUrlMiddleware, async function (request, res
          * @returns {number} Rank, 0 if it doesn't match
          */
         const rankName = (name) => {
-            return matcher ? rankText(matcher, name.toLowerCase()) : maxRank;
+            if (syntaxQuery?.hasPositiveSpeakers) {
+                return 0;
+            }
+            return textQuery ? rankText(textQuery, name.toLowerCase()) : maxRank;
         };
+
+        if (syntaxQuery && (syntaxQuery.parsed.names.length > 0 || syntaxQuery.excludeQueries.length > 0)) {
+            chatFiles = chatFiles.filter(file => matchesFileNameSyntax(path.parse(file).name, syntaxQuery));
+        }
 
         // When a limit is requested, scan the most recently modified files first and stop early
         // once enough results are found, so that large chat histories don't need to be read in full.
@@ -2439,8 +2972,13 @@ router.post('/search', validateAvatarUrlMiddleware, async function (request, res
                     continue;
                 }
 
-                // Without a query, every chat is included. Empty chats only match by their name.
-                const messageRank = matcher ? chatInfo.match_rank ?? 0 : maxRank;
+                // Chats that failed structured syntax filters are excluded regardless of chat name
+                if (syntaxQuery && !chatInfo.filters_matched) {
+                    continue;
+                }
+
+                // Without a text query, every chat passing the syntax filters is included. Empty chats only match text by their name.
+                const messageRank = textQuery ? chatInfo.match_rank ?? 0 : maxRank;
                 const rank = Math.max(messageRank, rankName(chatInfo.file_id ?? ''));
                 if (rank === 0) {
                     continue;
@@ -2462,6 +3000,7 @@ router.post('/search', validateAvatarUrlMiddleware, async function (request, res
                     message_count: chatInfo.chat_items,
                     last_mes: chatInfo.last_mes,
                     preview_message: getPreviewMessage(chatInfo.mes),
+                    tags: chatInfo.tags ?? [],
                 };
                 for (let r = minRank; r <= rank; r++) {
                     if (!hasLimit || resultsByRank[r].length < limit) {
@@ -2478,6 +3017,123 @@ router.post('/search', validateAvatarUrlMiddleware, async function (request, res
     } catch (error) {
         console.error('Chat search error:', error);
         return response.status(500).json({ error: 'Search failed' });
+    }
+});
+
+/**
+ * Updates `chat_metadata.tags` on line 0 of a chat JSONL file while preserving all message lines untouched.
+ * @param {string} chatFilePath Full path to the `.jsonl` chat file
+ * @param {string[]} tags Normalized tags to store
+ * @returns {boolean} True if updated, false if header could not be parsed as an object
+ */
+function updateChatFileTags(chatFilePath, tags) {
+    const raw = fs.readFileSync(chatFilePath, 'utf8');
+    if (raw.length === 0) {
+        const header = {
+            chat_metadata: tags.length > 0 ? { tags } : {},
+            user_name: 'unused',
+            character_name: 'unused',
+        };
+        writeFileAtomicSync(chatFilePath, JSON.stringify(header), 'utf8');
+        invalidateChatCache(chatFilePath);
+        return true;
+    }
+
+    const lfIndex = raw.indexOf('\n');
+    const crIndex = raw.indexOf('\r');
+    const firstBreak = lfIndex === -1 ? crIndex : (crIndex === -1 ? lfIndex : Math.min(lfIndex, crIndex));
+    const firstLine = firstBreak === -1 ? raw : raw.slice(0, firstBreak);
+    const rest = firstBreak === -1 ? '' : raw.slice(firstBreak);
+
+    const parsedHeader = tryParse(firstLine);
+    if (!parsedHeader || typeof parsedHeader !== 'object' || Array.isArray(parsedHeader)) {
+        return false;
+    }
+
+    const isHeaderObject = Object.hasOwn(parsedHeader, 'chat_metadata')
+        || Object.hasOwn(parsedHeader, 'user_name')
+        || Object.hasOwn(parsedHeader, 'character_name');
+
+    if (isHeaderObject) {
+        const metadata = (parsedHeader.chat_metadata && typeof parsedHeader.chat_metadata === 'object' && !Array.isArray(parsedHeader.chat_metadata))
+            ? { ...parsedHeader.chat_metadata }
+            : {};
+        if (tags.length > 0) {
+            metadata.tags = tags;
+        } else {
+            delete metadata.tags;
+        }
+        const updatedHeader = { ...parsedHeader, chat_metadata: metadata };
+        writeFileAtomicSync(chatFilePath, `${JSON.stringify(updatedHeader)}${rest}`, 'utf8');
+    } else {
+        // Legacy headerless chat: prepend a valid header line
+        const newHeader = {
+            chat_metadata: tags.length > 0 ? { tags } : {},
+            user_name: 'unused',
+            character_name: 'unused',
+        };
+        writeFileAtomicSync(chatFilePath, `${JSON.stringify(newHeader)}\n${raw}`, 'utf8');
+    }
+
+    invalidateChatCache(chatFilePath);
+    return true;
+}
+
+router.post('/tags', validateAvatarUrlMiddleware, function (request, response) {
+    try {
+        const { avatar_url, group_id, is_group, file_name, tags } = request.body || {};
+        const isGroup = Boolean(is_group || group_id);
+
+        if (typeof file_name !== 'string' || !file_name.trim() || !Array.isArray(tags)) {
+            return response.status(400).json({ error: 'Invalid file_name or tags' });
+        }
+
+        if (!isGroup && (typeof avatar_url !== 'string' || !avatar_url.trim())) {
+            return response.status(400).json({ error: 'Missing avatar_url' });
+        }
+
+        const chatFileName = file_name.endsWith('.jsonl') ? file_name : `${file_name}.jsonl`;
+        const sanitizedFileName = sanitize(chatFileName);
+        if (!sanitizedFileName || !sanitizedFileName.endsWith('.jsonl') || sanitizedFileName === '.jsonl') {
+            return response.status(400).json({ error: 'Invalid file_name' });
+        }
+
+        const baseDir = isGroup
+            ? request.user.directories.groupChats
+            : path.join(request.user.directories.chats, String(avatar_url).replace('.png', ''));
+
+        if (!isGroup && !isPathUnderParent(request.user.directories.chats, baseDir)) {
+            return response.sendStatus(400);
+        }
+
+        const chatFilePath = path.join(baseDir, sanitizedFileName);
+        const parentBoundary = isGroup ? request.user.directories.groupChats : request.user.directories.chats;
+        if (!isPathUnderParent(parentBoundary, chatFilePath)) {
+            return response.sendStatus(400);
+        }
+
+        let fileStats;
+        try {
+            fileStats = fs.statSync(chatFilePath);
+        } catch (err) {
+            if (err.code === 'ENOENT') {
+                return response.status(404).json({ error: 'Chat file not found' });
+            }
+            throw err;
+        }
+        if (!fileStats.isFile()) {
+            return response.status(404).json({ error: 'Chat file not found' });
+        }
+
+        const normalizedTags = normalizeChatTags(tags);
+        if (!updateChatFileTags(chatFilePath, normalizedTags)) {
+            return response.status(400).json({ error: 'Invalid chat header' });
+        }
+
+        return response.json({ ok: true, tags: normalizedTags });
+    } catch (error) {
+        console.error('Error updating chat tags:', error);
+        return response.status(500).json({ error: 'Failed to update chat tags' });
     }
 });
 

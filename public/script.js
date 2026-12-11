@@ -8629,6 +8629,120 @@ export function cancelChatHistoryLoading() {
     chatHistoryAbortController?.abort();
 }
 
+const CHAT_TAGS_LIBRARY_KEY = 'chat_tags_library';
+
+/**
+ * Loads the saved list of user-created / previously used chat tags from account storage.
+ * @returns {string[]}
+ */
+function getChatTagsLibrary() {
+    try {
+        const raw = accountStorage.getItem(CHAT_TAGS_LIBRARY_KEY);
+        const parsed = raw ? JSON.parse(raw) : [];
+        return Array.isArray(parsed) ? parsed.filter(x => typeof x === 'string' && x.trim()) : [];
+    } catch {
+        return [];
+    }
+}
+
+/**
+ * Merges chat tags into the saved chat tag library in account storage (case-insensitive deduplication).
+ * @param {string[]} tags Tags to remember
+ * @returns {string[]} Updated library
+ */
+function rememberChatTags(tags) {
+    const existing = getChatTagsLibrary();
+    const seen = new Set(existing.map(tag => tag.toLowerCase()));
+    let changed = false;
+
+    for (const rawTag of tags) {
+        if (typeof rawTag !== 'string') {
+            continue;
+        }
+        const cleaned = rawTag.replace(/\s+/g, ' ').trim().slice(0, 64);
+        if (!cleaned) {
+            continue;
+        }
+        const key = cleaned.toLowerCase();
+        if (!seen.has(key)) {
+            seen.add(key);
+            existing.push(cleaned);
+            changed = true;
+        }
+    }
+
+    if (changed) {
+        accountStorage.setItem(CHAT_TAGS_LIBRARY_KEY, JSON.stringify(existing));
+    }
+    return existing;
+}
+
+/**
+ * Formats a chat tag as an exact search syntax token (`tag:=foo` or `tag:="foo bar"`).
+ * @param {string} tag Tag name
+ * @returns {string}
+ */
+function formatChatTagSearchToken(tag) {
+    if (/[\s"':=]/.test(tag)) {
+        return `tag:="${tag.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+    }
+    return `tag:=${tag}`;
+}
+
+/**
+ * Renders tag pills inside a chat history row.
+ * @param {JQuery<HTMLElement>} row Chat row wrapper
+ * @param {string[]} tags Tags on the chat
+ */
+function renderChatRowTags(row, tags) {
+    const normalized = Array.isArray(tags) ? tags : [];
+    row.data('chatTags', normalized);
+    const container = row.find('.select_chat_tags');
+    container.empty();
+    if (normalized.length === 0) {
+        container.prop('hidden', true);
+        return;
+    }
+
+    for (const tag of normalized) {
+        const pill = $('<span class="select_chat_tag"></span>').attr('data-tag', tag);
+        const label = $('<span class="select_chat_tag_name"></span>')
+            .text(tag)
+            .attr('title', t`Filter chats by tag "${tag}"`);
+        const removeBtn = $('<button type="button" class="select_chat_tag_remove fa-solid fa-xmark"></button>')
+            .attr('title', t`Remove tag "${tag}"`);
+        pill.append(label, removeBtn);
+        container.append(pill);
+    }
+    container.prop('hidden', false);
+}
+
+/**
+ * Renders clickable suggestion pills inside a row's inline tag editor.
+ * @param {JQuery<HTMLElement>} row Chat row wrapper
+ */
+function renderChatTagSuggestions(row) {
+    const editor = row.find('.select_chat_tag_editor');
+    const suggestionsContainer = editor.find('.select_chat_tag_suggestions');
+    suggestionsContainer.empty();
+
+    const currentTags = /** @type {string[]} */ (row.data('chatTags') ?? []);
+    const currentSet = new Set(currentTags.map(tag => tag.toLowerCase()));
+    const filterText = String(editor.find('.select_chat_tag_input').val() ?? '').trim().toLowerCase();
+    const available = getChatTagsLibrary().filter(tag => {
+        const lower = tag.toLowerCase();
+        return !currentSet.has(lower) && (!filterText || lower.includes(filterText));
+    });
+
+    for (const tag of available) {
+        const chip = $('<button type="button" class="select_chat_tag_suggestion"></button>')
+            .attr('data-tag', tag)
+            .append('<i class="fa-solid fa-plus fa-xs"></i>')
+            .append($('<span></span>').text(tag));
+        suggestionsContainer.append(chip);
+    }
+}
+
 /**
  * Gets the user's preferred maximum number of chats to load in the chat history menu.
  * @returns {number} The limit, or 0 for no limit. Defaults to {@link CHAT_HISTORY_LIMIT_DEFAULT}.
@@ -8655,6 +8769,32 @@ function getChatHistoryLimit() {
 export async function displayPastChats(hightlightNames = [], { onFirstRender = null } = {}) {
     $('#select_chat_div').empty();
     $('#select_chat_search').val('').off('input');
+    const syntaxHelpPanel = $('#select_chat_search_syntax_help');
+    const syntaxHelpToggle = $('#select_chat_search_help');
+    syntaxHelpPanel.prop('hidden', true);
+    syntaxHelpToggle.removeClass('active').attr('aria-expanded', 'false');
+
+    syntaxHelpToggle.off('click').on('click', function () {
+        const isHidden = syntaxHelpPanel.prop('hidden');
+        syntaxHelpPanel.prop('hidden', !isHidden);
+        syntaxHelpToggle.toggleClass('active', isHidden).attr('aria-expanded', String(isHidden));
+    });
+
+    syntaxHelpPanel.off('click', '.select_chat_syntax_chip').on('click', '.select_chat_syntax_chip', function () {
+        const token = String($(this).data('syntax') ?? '');
+        const searchInput = /** @type {HTMLInputElement|null} */ (document.getElementById('select_chat_search'));
+        if (!token || !searchInput) {
+            return;
+        }
+        const currentValue = searchInput.value;
+        const prefix = currentValue.length > 0 && !/\s$/.test(currentValue) ? `${currentValue} ` : currentValue;
+        searchInput.value = `${prefix}${token}`;
+        searchInput.focus();
+        searchInput.setSelectionRange(searchInput.value.length, searchInput.value.length);
+        if (!token.endsWith(':') && token !== '-') {
+            $(searchInput).trigger('input');
+        }
+    });
 
     const chatDetails = getCurrentChatDetails();
     const currentChat = chatDetails.sessionName;
@@ -8717,6 +8857,160 @@ export async function displayPastChats(hightlightNames = [], { onFirstRender = n
         }, debounce_timeout.standard);
     });
 
+    /** @type {Map<string, Promise<void>>} Serializes concurrent tag edits per chat file */
+    const tagMutationQueues = new Map();
+
+    /**
+     * Queues a tag mutation for a chat row so rapid add/remove clicks never race or clobber each other.
+     * @param {JQuery<HTMLElement>} row Chat row wrapper
+     * @param {(currentTags: string[]) => string[]|null} computeNextTags Computes the next tag list from the latest tags, or null to skip
+     */
+    const enqueueRowTagMutation = (row, computeNextTags) => {
+        const fileName = String(row.find('.select_chat_block').attr('file_name') ?? '');
+        if (!fileName) {
+            return Promise.resolve();
+        }
+        const avatarUrl = selected_group ? null : characters[this_chid]?.avatar;
+        const previous = tagMutationQueues.get(fileName) ?? Promise.resolve();
+        const next = previous.then(async () => {
+            const currentTags = /** @type {string[]} */ (row.data('chatTags') ?? []);
+            const nextTags = computeNextTags(currentTags);
+            if (!nextTags) {
+                return;
+            }
+            try {
+                if (fileName === currentChat) {
+                    await saveChatConditional();
+                }
+                const response = await fetch('/api/chats/tags', {
+                    method: 'POST',
+                    headers: getRequestHeaders(),
+                    body: JSON.stringify({
+                        avatar_url: avatarUrl,
+                        group_id: selected_group || null,
+                        is_group: Boolean(selected_group),
+                        file_name: fileName,
+                        tags: nextTags,
+                    }),
+                });
+                if (!response.ok) {
+                    throw new Error(response.statusText);
+                }
+                const data = await response.json();
+                const savedTags = Array.isArray(data?.tags) ? data.tags : [];
+                rememberChatTags(savedTags);
+                if (fileName === currentChat) {
+                    if (savedTags.length > 0) {
+                        chat_metadata.tags = savedTags;
+                    } else {
+                        delete chat_metadata.tags;
+                    }
+                }
+                renderChatRowTags(row, savedTags);
+                renderChatTagSuggestions(row);
+            } catch (error) {
+                console.error('Failed to update chat tags:', error);
+                toastr.error(t`Failed to update chat tags.`);
+            }
+        });
+        tagMutationQueues.set(fileName, next);
+        return next;
+    };
+
+    const addTagToRow = async (row, rawTag) => {
+        const cleaned = String(rawTag ?? '').replace(/\s+/g, ' ').trim().slice(0, 64);
+        if (!cleaned) {
+            return;
+        }
+        row.find('.select_chat_tag_input').val('').trigger('focus');
+        await enqueueRowTagMutation(row, (currentTags) => {
+            if (currentTags.some(tag => tag.toLowerCase() === cleaned.toLowerCase())) {
+                return null;
+            }
+            return [...currentTags, cleaned];
+        });
+        renderChatTagSuggestions(row);
+    };
+
+    const chatListContainer = $('#select_chat_div');
+    chatListContainer.off('.chatTags');
+
+    chatListContainer.on('click.chatTags', '.manageChatTagsButton', function (e) {
+        e.stopPropagation();
+        const row = $(this).closest('.select_chat_block_wrapper');
+        const editor = row.find('.select_chat_tag_editor');
+        const isHidden = editor.prop('hidden');
+        editor.prop('hidden', !isHidden);
+        $(this).toggleClass('active', isHidden);
+        if (isHidden) {
+            renderChatTagSuggestions(row);
+            editor.find('.select_chat_tag_input').trigger('focus');
+        }
+    });
+
+    chatListContainer.on('click.chatTags', '.select_chat_tags, .select_chat_tag_editor', function (e) {
+        e.stopPropagation();
+    });
+
+    chatListContainer.on('click.chatTags', '.select_chat_tag_name', function (e) {
+        e.stopPropagation();
+        const tag = String($(this).closest('.select_chat_tag').attr('data-tag') ?? '');
+        if (!tag) {
+            return;
+        }
+        const token = formatChatTagSearchToken(tag);
+        const searchInput = $('#select_chat_search');
+        searchInput.val(token).trigger('focus');
+        if (chatHistorySearchTimer !== null) {
+            clearTimeout(chatHistorySearchTimer);
+            chatHistorySearchTimer = null;
+        }
+        limit = pageSize;
+        render(token, []);
+    });
+
+    chatListContainer.on('click.chatTags', '.select_chat_tag_remove', async function (e) {
+        e.stopPropagation();
+        const row = $(this).closest('.select_chat_block_wrapper');
+        const tagToRemove = String($(this).closest('.select_chat_tag').attr('data-tag') ?? '');
+        await enqueueRowTagMutation(row, (currentTags) => {
+            const nextTags = currentTags.filter(tag => tag.toLowerCase() !== tagToRemove.toLowerCase());
+            return nextTags.length === currentTags.length ? null : nextTags;
+        });
+    });
+
+    chatListContainer.on('click.chatTags', '.select_chat_tag_add_btn', async function (e) {
+        e.stopPropagation();
+        const row = $(this).closest('.select_chat_block_wrapper');
+        const inputVal = row.find('.select_chat_tag_input').val();
+        await addTagToRow(row, inputVal);
+    });
+
+    chatListContainer.on('keydown.chatTags', '.select_chat_tag_input', async function (e) {
+        e.stopPropagation();
+        const row = $(this).closest('.select_chat_block_wrapper');
+        if (e.key === 'Enter') {
+            e.preventDefault();
+            await addTagToRow(row, $(this).val());
+        } else if (e.key === 'Escape') {
+            e.preventDefault();
+            row.find('.select_chat_tag_editor').prop('hidden', true);
+            row.find('.manageChatTagsButton').removeClass('active');
+        }
+    });
+
+    chatListContainer.on('input.chatTags', '.select_chat_tag_input', function () {
+        const row = $(this).closest('.select_chat_block_wrapper');
+        renderChatTagSuggestions(row);
+    });
+
+    chatListContainer.on('click.chatTags', '.select_chat_tag_suggestion', async function (e) {
+        e.stopPropagation();
+        const row = $(this).closest('.select_chat_block_wrapper');
+        const tag = String($(this).attr('data-tag') ?? '');
+        await addTagToRow(row, tag);
+    });
+
     addChatBackupsBrowser();
 
     // Everything above has to work while the chats are still being loaded
@@ -8768,6 +9062,7 @@ async function displayChats(searchQuery, currentChat, displayName, avatarImg, se
                 query: searchQuery,
                 avatar_url: avatarUrl,
                 group_id: selected_group || null,
+                tz_offset: new Date().getTimezoneOffset(),
                 // Ask for one extra chat to know whether there are more to load
                 limit: count > 0 ? count + 1 : undefined,
                 current_chat: count > 0 ? currentChat : undefined,
@@ -8815,6 +9110,12 @@ async function displayChats(searchQuery, currentChat, displayName, avatarImg, se
         template.find('.select_chat_block_mes').text(chat.preview_message);
         template.find('.PastChat_cross').attr('file_name', chat.file_name);
         template.find('.chat_messages_date').text(date.format('lll'));
+
+        const chatTags = Array.isArray(chat.tags) ? chat.tags : [];
+        if (chatTags.length > 0) {
+            rememberChatTags(chatTags);
+        }
+        renderChatRowTags(template, chatTags);
 
         if (currentChat === chat.file_name) {
             template.find('.select_chat_block').attr('highlight', String(true));
@@ -8881,6 +9182,8 @@ async function displayChats(searchQuery, currentChat, displayName, avatarImg, se
 
         if (isPartial) {
             chatListElement.append('<div class="select_chat_loading"><i class="fa-solid fa-spinner fa-spin-pulse"></i></div>');
+        } else if (items.length === 0 && searchQuery.trim().length > 0) {
+            chatListElement.append($('<div class="select_chat_empty"></div>').text(t`No matching chats found.`));
         } else if (hasMore && typeof onLoadMore === 'function') {
             const loadMoreButton = $('<div class="menu_button menu_button_icon select_chat_load_more"></div>');
             loadMoreButton.append('<i class="fa-solid fa-angles-down"></i>');
