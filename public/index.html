@@ -6815,12 +6815,19 @@
                         <option value="500">500</option>
                         <option value="0" data-i18n="All">All</option>
                     </select>
-                    <input type="search" id="select_chat_search" class="text_pole flex1" data-i18n="[placeholder]Search...;[title]Search messages, chat names, or filter with tag:, has:tag, char:, persona:, from:, after:, before:, created:, updated:, name:, messages:, -exclude" placeholder="Search..." title="Search messages, chat names, or filter with tag:, has:tag, char:, persona:, from:, after:, before:, created:, updated:, name:, messages:, -exclude" autocomplete="off">
+                    <input type="search" id="select_chat_search" class="text_pole flex1" data-i18n="[placeholder]Search...;[title]Search messages, chat names, or filter with tag:, has:tag, is:branch, branch:, char:, persona:, from:, after:, before:, created:, updated:, name:, messages:, -exclude" placeholder="Search..." title="Search messages, chat names, or filter with tag:, has:tag, is:branch, branch:, char:, persona:, from:, after:, before:, created:, updated:, name:, messages:, -exclude" autocomplete="off">
                     <button type="button" id="select_chat_search_help" class="menu_button menu_button_icon" aria-expanded="false" aria-controls="select_chat_search_syntax_help" title="Search syntax filters" data-i18n="[title]Search syntax filters">
                         <i class="fa-solid fa-sliders"></i>
                     </button>
+                    <button type="button" id="select_chat_filters_toggle" class="menu_button menu_button_icon" aria-expanded="false" aria-controls="select_chat_filters_panel" title="Saved &amp; automatic filters" data-i18n="[title]Saved & automatic filters">
+                        <i class="fa-solid fa-filter"></i>
+                    </button>
+                    <button type="button" id="select_chat_bulk_toggle" class="menu_button menu_button_icon" aria-expanded="false" aria-controls="select_chat_bulk_panel" title="Bulk edit tags &amp; tag colors" data-i18n="[title]Bulk edit tags & tag colors">
+                        <i class="fa-solid fa-list-check"></i>
+                    </button>
                     <div id="select_chat_cross" class="opacity50p hoverglow fa-solid fa-circle-xmark fontsize120p" alt="Close Past Chat Popup"></div>
                 </div>
+                <div id="select_chat_active_filters" class="select_chat_active_filters" hidden></div>
                 <div id="select_chat_search_syntax_help" class="select_chat_search_syntax_help" hidden>
                     <div class="select_chat_syntax_grid">
                         <button type="button" class="select_chat_syntax_chip" data-syntax="tag:">
@@ -6830,6 +6837,18 @@
                         <button type="button" class="select_chat_syntax_chip" data-syntax="has:tag">
                             <code>has:tag</code>
                             <span data-i18n="Has any tag">Has any tag</span>
+                        </button>
+                        <button type="button" class="select_chat_syntax_chip" data-syntax="is:branch">
+                            <code>is:branch</code>
+                            <span data-i18n="Branch or checkpoint">Branch or checkpoint</span>
+                        </button>
+                        <button type="button" class="select_chat_syntax_chip" data-syntax="-is:branch">
+                            <code>-is:branch</code>
+                            <span data-i18n="Main chats only">Main chats only</span>
+                        </button>
+                        <button type="button" class="select_chat_syntax_chip" data-syntax="branch:">
+                            <code>branch:chat</code>
+                            <span data-i18n="Branch of parent chat">Branch of parent chat</span>
                         </button>
                         <button type="button" class="select_chat_syntax_chip" data-syntax="char:">
                             <code>char:name</code>
@@ -6875,6 +6894,109 @@
                     <div class="select_chat_syntax_note" data-i18n="Click a filter to insert it. Use quotes for names with spaces (e.g. persona:&quot;Sir Arthur&quot;) and combine filters with text.">
                         Click a filter to insert it. Use quotes for names with spaces (e.g. persona:"Sir Arthur") and combine filters with text.
                     </div>
+                </div>
+                <div id="select_chat_filters_panel" class="select_chat_tool_panel" hidden>
+                    <div class="select_chat_panel_header flex-container alignitemscenter justifySpaceBetween">
+                        <strong data-i18n="Automatic Filters">Automatic Filters</strong>
+                        <small class="opacity70p" data-i18n="Enabled filters stay active every time you open Chat History.">Enabled filters stay active every time you open Chat History.</small>
+                    </div>
+                    <div id="select_chat_saved_filters_list" class="select_chat_saved_filters_list"></div>
+                    <div class="select_chat_panel_row flex-container alignitemscenter">
+                        <select id="select_chat_filter_type" class="text_pole widthFitContent margin0">
+                            <option value="tag" data-i18n="Tag">Tag</option>
+                            <option value="exclude-tag" data-i18n="Exclude tag">Exclude tag</option>
+                            <option value="persona" data-i18n="Persona">Persona</option>
+                            <option value="character" data-i18n="Character">Character</option>
+                            <option value="after" data-i18n="Created after">Created after</option>
+                            <option value="before" data-i18n="Created before">Created before</option>
+                            <option value="untagged" data-i18n="Untagged chats">Untagged chats</option>
+                            <option value="main-only" data-i18n="Hide branches &amp; checkpoints">Hide branches &amp; checkpoints</option>
+                            <option value="branches-only" data-i18n="Branches &amp; checkpoints only">Branches &amp; checkpoints only</option>
+                            <option value="custom" data-i18n="Custom query">Custom query</option>
+                        </select>
+                        <input type="text" id="select_chat_filter_value" class="text_pole flex1 margin0" list="select_chat_tag_datalist" data-i18n="[placeholder]Value (e.g. SFW, Sir Arthur)..." placeholder="Value (e.g. SFW, Sir Arthur)..." autocomplete="off">
+                        <input type="text" id="select_chat_filter_label" class="text_pole select_chat_filter_label_input margin0" maxlength="64" data-i18n="[placeholder]Label (optional)" placeholder="Label (optional)" autocomplete="off">
+                    </div>
+                    <div class="select_chat_panel_row flex-container alignitemscenter justifySpaceBetween">
+                        <label class="checkbox_label margin0" title="Apply this filter across all characters and groups when enabled." data-i18n="[title]Apply this filter across all characters and groups when enabled.">
+                            <input type="checkbox" id="select_chat_filter_global" checked>
+                            <span data-i18n="All characters &amp; groups">All characters &amp; groups</span>
+                        </label>
+                        <div class="flex-container gap5px">
+                            <button type="button" id="select_chat_filter_save_current_btn" class="menu_button margin0" title="Save the current search box text as an automatic filter" data-i18n="Save search">Save search</button>
+                            <button type="button" id="select_chat_filter_add_btn" class="menu_button margin0" data-i18n="Add &amp; Enable">Add &amp; Enable</button>
+                        </div>
+                    </div>
+                </div>
+                <div id="select_chat_bulk_panel" class="select_chat_tool_panel" hidden>
+                    <div class="select_chat_bulk_tabs flex-container alignitemscenter justifySpaceBetween">
+                        <div class="flex-container gap5px">
+                            <button type="button" class="menu_button select_chat_bulk_tab active" data-bulk-tab="edit" data-i18n="Bulk Edit Tags">Bulk Edit Tags</button>
+                            <button type="button" class="menu_button select_chat_bulk_tab" data-bulk-tab="colors" data-i18n="Tag Colors &amp; Library">Tag Colors &amp; Library</button>
+                        </div>
+                        <small id="select_chat_bulk_hint" class="opacity70p" data-i18n="Shift+Click checkboxes to select a range.">Shift+Click checkboxes to select a range.</small>
+                    </div>
+                    <div id="select_chat_bulk_tab_edit" class="select_chat_bulk_tab_content">
+                        <div class="select_chat_panel_row flex-container alignitemscenter justifySpaceBetween">
+                            <div class="flex-container alignitemscenter gap5px">
+                                <label class="checkbox_label margin0">
+                                    <input type="radio" name="select_chat_bulk_target" value="selected" checked>
+                                    <span><span data-i18n="Selected">Selected</span> (<span id="select_chat_bulk_selected_count">0</span>)</span>
+                                </label>
+                                <label class="checkbox_label margin0">
+                                    <input type="radio" name="select_chat_bulk_target" value="query">
+                                    <span data-i18n="All matching rule/search">All matching rule/search</span>
+                                </label>
+                            </div>
+                            <div id="select_chat_bulk_select_controls" class="flex-container gap5px">
+                                <button type="button" id="select_chat_bulk_select_all" class="menu_button margin0" data-i18n="All">All</button>
+                                <button type="button" id="select_chat_bulk_select_none" class="menu_button margin0" data-i18n="None">None</button>
+                                <button type="button" id="select_chat_bulk_select_invert" class="menu_button margin0" data-i18n="Invert">Invert</button>
+                            </div>
+                        </div>
+                        <div id="select_chat_bulk_query_row" class="select_chat_bulk_query_section" hidden>
+                            <div class="select_chat_panel_row flex-container alignitemscenter">
+                                <input type="text" id="select_chat_bulk_query" class="text_pole flex1 margin0" data-i18n="[placeholder]Rule or search query (empty = ALL chats of this character/group)..." placeholder="Rule or search query (empty = ALL chats of this character/group)..." autocomplete="off">
+                                <button type="button" id="select_chat_bulk_use_search" class="menu_button margin0" title="Copy current search &amp; active filters" data-i18n="Use current">Use current</button>
+                            </div>
+                            <div class="select_chat_bulk_rule_presets flex-container gap5px">
+                                <button type="button" class="select_chat_rule_preset" data-rule="name:" data-i18n="By title (name:)">By title (name:)</button>
+                                <button type="button" class="select_chat_rule_preset" data-rule="persona:" data-i18n="By persona (persona:)">By persona (persona:)</button>
+                                <button type="button" class="select_chat_rule_preset" data-rule="char:" data-i18n="By character (char:)">By character (char:)</button>
+                                <button type="button" class="select_chat_rule_preset" data-rule="before:" data-i18n="Created before (before:)">Created before (before:)</button>
+                                <button type="button" class="select_chat_rule_preset" data-rule="after:" data-i18n="Created after (after:)">Created after (after:)</button>
+                                <button type="button" class="select_chat_rule_preset" data-rule="-has:tag" data-i18n="Untagged (-has:tag)">Untagged (-has:tag)</button>
+                                <button type="button" class="select_chat_rule_preset" data-rule="is:branch" data-i18n="Branches (is:branch)">Branches (is:branch)</button>
+                                <button type="button" class="select_chat_rule_preset" data-rule="-is:branch" data-i18n="Main chats (-is:branch)">Main chats (-is:branch)</button>
+                                <button type="button" class="select_chat_rule_preset" data-rule="" data-i18n="All chats">All chats</button>
+                            </div>
+                        </div>
+                        <div class="select_chat_panel_row flex-container alignitemscenter">
+                            <select id="select_chat_bulk_action" class="text_pole widthFitContent margin0">
+                                <option value="add" data-i18n="Add tag(s)">Add tag(s)</option>
+                                <option value="remove" data-i18n="Remove tag(s)">Remove tag(s)</option>
+                                <option value="rename" data-i18n="Rename tag">Rename tag</option>
+                                <option value="clear" data-i18n="Clear all tags">Clear all tags</option>
+                            </select>
+                            <input type="text" id="select_chat_bulk_tags_input" class="text_pole flex1 margin0" list="select_chat_tag_datalist" data-i18n="[placeholder]Tag names (comma-separated)..." placeholder="Tag names (comma-separated)..." autocomplete="off">
+                            <div id="select_chat_bulk_rename_inputs" class="flex-container alignitemscenter flex1 gap5px" hidden>
+                                <input type="text" id="select_chat_bulk_from_tag" class="text_pole flex1 margin0" list="select_chat_tag_datalist" data-i18n="[placeholder]Old tag..." placeholder="Old tag..." autocomplete="off">
+                                <span class="opacity70p">&rarr;</span>
+                                <input type="text" id="select_chat_bulk_to_tag" class="text_pole flex1 margin0" data-i18n="[placeholder]New tag..." placeholder="New tag..." autocomplete="off">
+                            </div>
+                            <button type="button" id="select_chat_bulk_apply_btn" class="menu_button margin0" data-i18n="Apply">Apply</button>
+                        </div>
+                        <div id="select_chat_bulk_tag_picks" class="select_chat_tag_suggestions"></div>
+                    </div>
+                    <div id="select_chat_bulk_tab_colors" class="select_chat_bulk_tab_content" hidden>
+                        <div class="select_chat_panel_row flex-container alignitemscenter">
+                            <input type="text" id="select_chat_new_tag_name" class="text_pole flex1 margin0" maxlength="64" data-i18n="[placeholder]Create new tag..." placeholder="Create new tag..." autocomplete="off">
+                            <input type="color" id="select_chat_new_tag_color" class="select_chat_color_input" value="#2e7d32" title="Tag color">
+                            <button type="button" id="select_chat_new_tag_create_btn" class="menu_button margin0" data-i18n="Create">Create</button>
+                        </div>
+                        <div id="select_chat_color_manager_list" class="select_chat_color_manager_list"></div>
+                    </div>
+                    <datalist id="select_chat_tag_datalist"></datalist>
                 </div>
                 <div id="select_chat_div"></div>
             </div>
@@ -6960,6 +7082,7 @@
                 <div class="select_chat_block  wide100p flex-container" file_name="">
                     <div id="select_chat_name_wrapper" class="flex-container alignitemscenter justifySpaceBetween wide100p">
                         <div class="flex-container alignItemsCenter">
+                            <input type="checkbox" class="select_chat_bulk_checkbox" title="Select chat for bulk tag edit" data-i18n="[title]Select chat for bulk tag edit">
                             <small class="select_chat_block_filename select_chat_block_filename_item"></small>
                             <div title="Rename chat file" class="renameChatButton hoverglow opacity50p fa-solid fa-pencil fa-sm" data-i18n="[title]Rename chat file"></div>
                         </div>

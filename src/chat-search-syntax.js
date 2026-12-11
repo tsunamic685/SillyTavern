@@ -28,6 +28,10 @@ const FILTER_ALIASES = Object.freeze({
     tag: 'tag',
     tags: 'tag',
     has: 'has',
+    is: 'is',
+    branch: 'branch',
+    checkpoint: 'branch',
+    parent: 'branch',
     messages: 'messages',
     msgs: 'messages',
 });
@@ -111,7 +115,9 @@ export function matchesWordStart(haystackLower, needleLower) {
  * @property {StringFilter[]} speakers `from:` / `speaker:` filters
  * @property {StringFilter[]} names `name:` / `title:` filters
  * @property {StringFilter[]} tags `tag:` / `tags:` filters
- * @property {StringFilter[]} has `has:` filters (e.g. `has:tag`, `-has:tag`)
+ * @property {StringFilter[]} has `has:` filters (e.g. `has:tag`, `-has:tag`, `has:parent`)
+ * @property {StringFilter[]} is `is:` filters (e.g. `is:branch`, `-is:branch`, `is:checkpoint`, `is:main`)
+ * @property {StringFilter[]} branches `branch:` / `checkpoint:` / `parent:` parent-chat filters
  * @property {RangeFilter[]} created Creation date filters (`after:`, `before:`, `since:`, `on:`, `during:`, `created:`)
  * @property {RangeFilter[]} updated Last-message/updated date filters (`updated:`, `modified:`, `updated-after:`, `updated-before:`)
  * @property {RangeFilter[]} messages Message count filters (`messages:`, `msgs:`)
@@ -583,6 +589,8 @@ export function parseChatSearchQuery(rawQuery, { now = Date.now(), tzOffsetMinut
         names: [],
         tags: [],
         has: [],
+        is: [],
+        branches: [],
         created: [],
         updated: [],
         messages: [],
@@ -616,7 +624,7 @@ export function parseChatSearchQuery(rawQuery, { now = Date.now(), tzOffsetMinut
                 i += filterHeader[0].length;
 
                 let exact = false;
-                if (canonical === 'tag' && i < input.length && input[i] === '=') {
+                if ((canonical === 'tag' || canonical === 'branch') && i < input.length && input[i] === '=') {
                     exact = true;
                     i++;
                 }
@@ -654,8 +662,28 @@ export function parseChatSearchQuery(rawQuery, { now = Date.now(), tzOffsetMinut
                     const hasValue = trimmedValue.toLowerCase();
                     if (hasValue === 'tag' || hasValue === 'tags') {
                         result.has.push({ value: 'tag', negated });
+                    } else if (hasValue === 'parent') {
+                        result.has.push({ value: 'parent', negated });
                     } else {
                         result.invalid = true;
+                    }
+                } else if (canonical === 'is') {
+                    const isValue = trimmedValue.toLowerCase();
+                    if (isValue === 'branch' || isValue === 'branches' || isValue === 'checkpoint' || isValue === 'checkpoints' || isValue === 'bookmark' || isValue === 'bookmarks') {
+                        result.is.push({ value: 'branch', negated });
+                    } else if (isValue === 'main' || isValue === 'root') {
+                        result.is.push({ value: 'branch', negated: !negated });
+                    } else {
+                        result.invalid = true;
+                    }
+                } else if (canonical === 'branch') {
+                    const branchValue = trimmedValue.toLowerCase();
+                    if (!exact && (branchValue === 'true' || branchValue === 'yes')) {
+                        result.is.push({ value: 'branch', negated });
+                    } else if (!exact && (branchValue === 'false' || branchValue === 'no' || branchValue === 'none')) {
+                        result.is.push({ value: 'branch', negated: !negated });
+                    } else {
+                        result.branches.push({ value: branchValue, negated, exact });
                     }
                 } else if (canonical === 'messages') {
                     const parsed = parseNumberFilter(trimmedValue, negated);
@@ -1221,6 +1249,50 @@ export function matchesTagFilters(chatTags, parsed) {
         const found = filter.exact
             ? lowerTags.some(tag => tag === filter.value)
             : lowerTags.some(tag => matchesWordStart(tag, filter.value));
+        if (filter.negated ? found : !found) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+/**
+ * Checks whether a chat's parent (`chat_metadata.main_chat`) satisfies all `is:branch`, `is:checkpoint`,
+ * `is:main`, `has:parent`, and `branch:` / `checkpoint:` / `parent:` filters in a parsed search query.
+ * @param {string|null|undefined} mainChat Parent chat name from `chat_metadata.main_chat`, or empty if not a branch/checkpoint
+ * @param {ParsedChatSearchQuery} parsed Parsed search query
+ * @returns {boolean}
+ */
+export function matchesBranchFilters(mainChat, parsed) {
+    const normalized = typeof mainChat === 'string' ? mainChat.trim() : '';
+    const isBranch = normalized.length > 0;
+
+    for (const filter of parsed.is) {
+        if (filter.value === 'branch') {
+            if (filter.negated ? isBranch : !isBranch) {
+                return false;
+            }
+        }
+    }
+
+    for (const filter of parsed.has) {
+        if (filter.value === 'parent') {
+            if (filter.negated ? isBranch : !isBranch) {
+                return false;
+            }
+        }
+    }
+
+    if (parsed.branches.length === 0) {
+        return true;
+    }
+
+    const lowerMain = normalized.toLowerCase();
+    for (const filter of parsed.branches) {
+        const found = isBranch && (filter.exact
+            ? lowerMain === filter.value
+            : matchesWordStart(lowerMain, filter.value));
         if (filter.negated ? found : !found) {
             return false;
         }
