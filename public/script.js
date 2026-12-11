@@ -8810,6 +8810,8 @@ export async function displayPastChats(hightlightNames = [], { onFirstRender = n
     filtersToggle.removeClass('active').attr('aria-expanded', 'false');
     bulkPanel.prop('hidden', true);
     bulkToggle.removeClass('active').attr('aria-expanded', 'false');
+    $('#select_chat_bulk_query, #select_chat_bulk_tags_input, #select_chat_bulk_from_tag, #select_chat_bulk_to_tag, #select_chat_filter_value, #select_chat_filter_label').val('');
+    $('#select_chat_bulk_selected_count').text('0');
 
     syntaxHelpToggle.off('click').on('click', () => setToolPanel('syntax'));
     filtersToggle.off('click').on('click', () => setToolPanel('filters'));
@@ -8969,7 +8971,7 @@ export async function displayPastChats(hightlightNames = [], { onFirstRender = n
         .on('change.chatFilters', '#select_chat_filter_type', function () {
             const type = String($(this).val() ?? 'tag');
             const valInput = $('#select_chat_filter_value');
-            const isValueLess = type === 'untagged' || type === 'main-only' || type === 'branches-only';
+            const isValueLess = type === 'untagged';
             valInput.prop('disabled', isValueLess);
             if (isValueLess) {
                 valInput.val('');
@@ -8983,13 +8985,7 @@ export async function displayPastChats(hightlightNames = [], { onFirstRender = n
                 toastr.warning(t`Enter a filter value first.`);
                 return;
             }
-            const defaultLabel = type === 'untagged'
-                ? t`Untagged`
-                : type === 'main-only'
-                    ? t`Main chats`
-                    : type === 'branches-only'
-                        ? t`Branches & checkpoints`
-                        : rawValue.trim() || query;
+            const defaultLabel = type === 'untagged' ? t`Untagged` : (rawValue.trim() || query);
             const label = String($('#select_chat_filter_label').val() ?? '').trim() || defaultLabel;
             const isGlobal = Boolean($('#select_chat_filter_global').prop('checked'));
             createSavedChatFilter({ label, query, enabled: true, scope: isGlobal ? 'global' : scopeKey });
@@ -9074,14 +9070,18 @@ export async function displayPastChats(hightlightNames = [], { onFirstRender = n
                 }
                 const preview = await dryResponse.json();
                 if (preview.updated === 0) {
-                    toastr.info(preview.matched === 0 ? t`No chats matched.` : t`All matching chats already have those tags.`);
+                    toastr.info(preview.matched === 0 ? t`No chats matched.` : t`No matching chats needed changes.`);
                     return preview;
                 }
                 if (preview.updated >= confirmThreshold) {
-                    const msg = confirmLabel
-                        ? `${confirmLabel}<br><br>${t`This will update ${preview.updated} of ${preview.matched} matching chat(s).`}`
-                        : t`Update tags on ${preview.updated} of ${preview.matched} matching chat(s)?`;
-                    const confirmed = await callGenericPopup(`<h3>${t`Bulk Update Chat Tags`}</h3><p>${msg}</p>`, POPUP_TYPE.CONFIRM);
+                    const popupBody = $('<div></div>').append($('<h3></h3>').text(t`Bulk Update Chat Tags`));
+                    if (confirmLabel) {
+                        popupBody.append($('<p></p>').text(confirmLabel));
+                    }
+                    popupBody.append($('<p></p>').text(
+                        t`Update tags on ${preview.updated} of ${preview.matched} matching chat(s)?`,
+                    ));
+                    const confirmed = await callGenericPopup(popupBody, POPUP_TYPE.CONFIRM);
                     if (confirmed !== POPUP_RESULT.AFFIRMATIVE) {
                         return null;
                     }
@@ -9376,7 +9376,8 @@ export async function displayPastChats(hightlightNames = [], { onFirstRender = n
                 return;
             }
             if (action === 'rename') {
-                const newName = await callGenericPopup(t`Rename chat tag "${tag}" across all chats of this character/group:`, POPUP_TYPE.INPUT, tag);
+                const renamePrompt = $('<p></p>').text(t`Rename chat tag "${tag}" across all chats of this character/group:`);
+                const newName = await callGenericPopup(renamePrompt, POPUP_TYPE.INPUT, tag);
                 const cleaned = typeof newName === 'string' ? newName.replace(/\s+/g, ' ').trim().slice(0, 64) : '';
                 if (!cleaned || cleaned === tag) {
                     return;
@@ -9395,19 +9396,21 @@ export async function displayPastChats(hightlightNames = [], { onFirstRender = n
                 return;
             }
             if (action === 'delete') {
-                const confirmed = await callGenericPopup(
-                    `<h3>${t`Delete Chat Tag`}</h3><p>${t`Remove "${tag}" from all chats of this character/group and from your tag library?`}</p>`,
-                    POPUP_TYPE.CONFIRM,
-                );
+                const deleteBody = $('<div></div>')
+                    .append($('<h3></h3>').text(t`Delete Chat Tag`))
+                    .append($('<p></p>').text(t`Remove "${tag}" from all chats of this character/group and from your tag library?`));
+                const confirmed = await callGenericPopup(deleteBody, POPUP_TYPE.CONFIRM);
                 if (confirmed !== POPUP_RESULT.AFFIRMATIVE) {
                     return;
                 }
-                await runBulkTagOperation({ action: 'remove', tags: [tag], query: '' }, { confirmThreshold: 0 });
-                removeFromChatTagsLibrary(tag);
-                renderTagColorManager();
-                renderBulkTagPicks();
-                renderActiveFiltersStrip();
-                renderSavedFiltersPanel();
+                const res = await runBulkTagOperation({ action: 'remove', tags: [tag], query: '' }, { confirmThreshold: 0 });
+                if (res !== null) {
+                    removeFromChatTagsLibrary(tag);
+                    renderTagColorManager();
+                    renderBulkTagPicks();
+                    renderActiveFiltersStrip();
+                    renderSavedFiltersPanel();
+                }
             }
         });
 
