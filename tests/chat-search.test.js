@@ -222,12 +222,20 @@ describe('Chat search', () => {
         writeChat('curly', ['“Don’t go,” O’Brien said, a well–known warning.']);
         writeChat('ascii', ['Don\'t look back.']);
         writeChat('prefix', ['Don\'ts and do\'s.']);
+        writeChat('midword', ['An unwell–known outcome.']);
         writeChat('noise', ['London to Paris. Don took it.']);
         expect(await search('don\'t')).toEqual(['ascii', 'curly']);
         expect(await search('O\'Brien')).toEqual(['curly']);
         // While typing a contraction or name with an apostrophe
         expect(await search('O\'Brie')).toEqual(['curly']);
         expect(await search('well-known')).toEqual(['curly']);
+        // Mid-word substrings still match typographic apostrophes/dashes when no stronger match exists
+        expect(await search('on\'t')).toEqual(['ascii', 'curly', 'prefix']);
+        expect(await search('l-known')).toEqual(['curly', 'midword']);
+        // A chat with a mid-word match followed by a whole-word match still reaches the top rank
+        const tight = chats.createSearchQuery('don\'t');
+        expect(tight.rankMessage('london’t, then don’t!')).toBe(3);
+        expect(tight.rankMessage('london’t')).toBe(1);
     });
 
     test('non-spaced scripts match anywhere without spurious word boundaries', async () => {
@@ -235,9 +243,23 @@ describe('Chat search', () => {
         writeChat('inline', ['私は東京に行きました']);
         writeChat('other', ['大阪に行きました']);
         expect(await search('東京')).toEqual(['inline', 'punct']);
+
+        // Katakana prolonged sound mark (ー, U+30FC) is Script=Common / Script_Extensions=Hiragana,Katakana
+        writeChat('coffee-punct', ['コーヒー。']);
+        writeChat('coffee-inline', ['コーヒーを飲みました']);
+        expect(await search('コーヒー')).toEqual(['coffee-inline', 'coffee-punct']);
+
+        // Latin words, numbers, and contractions embedded in non-spaced scripts keep whole-word boundaries
+        writeChat('mixed-jp', ['彼はkingです。2025年にdon’tと言った。']);
+        writeChat('mixed-thai', ['ที่king arrived']);
+        writeChat('spaced-en', ['The king spoke in 2025.']);
+        writeChat('noise-en', ['She was looking at the kingdom.']);
+        expect(await search('king')).toEqual(['mixed-jp', 'mixed-thai', 'spaced-en']);
+        expect(await search('2025')).toEqual(['mixed-jp', 'spaced-en']);
+        expect(await search('don\'t')).toEqual(['mixed-jp']);
     });
 
-    test('symbols and variation selectors respect end boundaries', async () => {
+    test('symbols and variation selectors respect word boundaries', async () => {
         writeChat('plain', ['I write C++ and spend $100.']);
         writeChat('longer', ['It costs $1000 and abc++.']);
         expect(await search('$100')).toEqual(['plain']);
@@ -247,6 +269,13 @@ describe('Chat search', () => {
         writeChat('emoji-heart', ['a \u2764\uFE0F b']);
         expect(await search('\u2764')).toEqual(['bare-heart']);
         expect(await search('\u2764\uFE0F')).toEqual(['emoji-heart']);
+
+        // Variation selectors attached to preceding symbols don't turn the following word into a mid-word match
+        writeChat('emoji-prefix', ['\u2764\uFE0Fking sat and \u26A0\uFE0Fwell\u2013known']);
+        writeChat('decomposed-midword', ['cafe\u0301king sat']);
+        expect(await search('king')).toEqual(['emoji-prefix']);
+        expect(await search('king sat')).toEqual(['emoji-prefix']);
+        expect(await search('well-known')).toEqual(['emoji-prefix']);
     });
 
     test('limit applies consistently across intermediate whole-word ranks', async () => {
