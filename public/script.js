@@ -82,6 +82,7 @@ import {
     buildChatHistoryTree,
     flattenVisibleTree,
     formatChildrenSummary,
+    formatShortParentLabel,
     getAncestorFileNames,
     getPinnedChatSections,
     sortChatHistoryTree,
@@ -9723,10 +9724,10 @@ export async function displayPastChats(hightlightNames = [], { onFirstRender = n
                 .toggleClass('fa-chevron-down', !recentSectionCollapsed)
                 .toggleClass('fa-chevron-right', recentSectionCollapsed);
         })
-        .on('click.chatHistoryTree', '.select_chat_quick_locate', function (e) {
+        .on('click.chatHistoryTree', '.select_chat_quick_locate, .select_chat_lineage_link', function (e) {
             e.stopPropagation();
             e.preventDefault();
-            const targetFile = String($(this).attr('data-file-name') ?? '');
+            const targetFile = String($(this).attr('data-file-name') ?? $(this).attr('data-target-file') ?? '');
             if (!targetFile) {
                 return;
             }
@@ -9965,7 +9966,7 @@ async function displayChats(searchQuery, currentChat, displayName, avatarImg, se
     const decorateTreeRow = (row, node, { isExpanded, containsCurrentChat }) => {
         const block = row.find('.select_chat_block').first();
         block.attr('data-chat-kind', node.kind);
-        block.find('.select_chat_kind_icon, .select_chat_orphan_parent, .select_chat_branch_footer').remove();
+        block.find('.select_chat_kind_icon, .select_chat_orphan_parent, .select_chat_lineage_link, .select_chat_branch_footer').remove();
 
         const filenameEl = block.find('.select_chat_block_filename').first();
         if (node.kind === 'branch' || node.kind === 'checkpoint') {
@@ -9976,17 +9977,23 @@ async function displayChats(searchQuery, currentChat, displayName, avatarImg, se
                 .attr('title', isCheckpoint ? t`Checkpoint` : t`Branch`);
             icon.insertBefore(filenameEl);
 
-            if (!node.attachedParentName && node.parentName) {
+            const renameBtn = block.find('.renameChatButton').first();
+            const anchorEl = renameBtn.length ? renameBtn : filenameEl;
+
+            if (node.isSubBranch && node.parentName) {
+                const shortLabel = formatShortParentLabel(node.parentName, node.attachedParentName);
+                const lineageLink = $('<button type="button" class="select_chat_lineage_link"></button>')
+                    .attr('data-target-file', node.parentName)
+                    .attr('title', `${t`Branched from:`} ${node.parentName} (${t`click to locate`})`)
+                    .append('<i class="fa-solid fa-turn-up fa-rotate-90 fa-xs"></i>')
+                    .append($('<span></span>').text(shortLabel));
+                lineageLink.insertAfter(anchorEl);
+            } else if (!node.attachedParentName && node.parentName) {
                 const parentHint = $('<small class="select_chat_orphan_parent"></small>')
                     .attr('title', `${t`Parent chat:`} ${node.parentName}`)
                     .append('<i class="fa-solid fa-turn-up fa-rotate-90 fa-xs"></i>')
                     .append($('<span></span>').text(node.parentName));
-                const renameBtn = block.find('.renameChatButton').first();
-                if (renameBtn.length) {
-                    parentHint.insertAfter(renameBtn);
-                } else {
-                    parentHint.insertAfter(filenameEl);
-                }
+                parentHint.insertAfter(anchorEl);
             }
         }
 

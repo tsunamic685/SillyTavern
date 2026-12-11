@@ -5441,6 +5441,36 @@ h5 {
     margin-left: 6px;
 }
 
+.select_chat_lineage_link {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    margin-left: 6px;
+    padding: 0 3px;
+    background: none;
+    border: none;
+    color: inherit;
+    opacity: 0.5;
+    font-size: smaller;
+    max-width: 180px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    cursor: pointer;
+}
+
+.select_chat_lineage_link span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.select_chat_lineage_link:hover,
+.select_chat_lineage_link:focus-visible {
+    opacity: 1;
+    text-decoration: underline;
+}
+
 .select_chat_quick_children_hint {
     opacity: 0.5;
     flex-shrink: 0;
