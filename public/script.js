@@ -74,6 +74,16 @@ import {
 } from './scripts/chat-tags.js';
 
 import {
+    BRANCH_CHILDREN_PAGE_SIZE,
+    CHAT_HISTORY_RECENT_COLLAPSED_KEY,
+    MAX_VISUAL_TREE_DEPTH,
+    buildChatHistoryTree,
+    formatChildrenSummary,
+    getAncestorFileNames,
+    getPinnedChatSections,
+} from './scripts/chat-history-tree.js';
+
+import {
     groups,
     selected_group,
     saveGroupChat,
@@ -8750,7 +8760,7 @@ function getChatHistoryLimit() {
  */
 export async function displayPastChats(hightlightNames = [], { onFirstRender = null } = {}) {
     const chatListContainer = $('#select_chat_div');
-    chatListContainer.empty().removeClass('bulk-select-mode');
+    chatListContainer.empty().scrollTop(0).removeClass('bulk-select-mode');
     $('#select_chat_search').val('').off('input');
 
     const syntaxHelpPanel = $('#select_chat_search_syntax_help');
@@ -8775,6 +8785,26 @@ export async function displayPastChats(hightlightNames = [], { onFirstRender = n
     const selectedFiles = new Set();
     /** @type {string|null} Anchor filename for Shift+Click range selection */
     let lastCheckedFile = null;
+    /** Session state and lazy-population hooks for the enhanced collapsible branch tree */
+    const enhancedTreeState = {
+        /** @type {Set<string>} */
+        expandedParents: new Set(),
+        /** @type {Set<string>} */
+        collapsedParents: new Set(),
+        /** @type {Map<string, number>} */
+        childLimits: new Map(),
+        /** @type {((nodeEl: JQuery<HTMLElement>, expanded: boolean, options?: { ensureChild?: string }) => void)|null} */
+        setNodeExpanded: null,
+        /** @type {((nodeEl: JQuery<HTMLElement>, showAll?: boolean) => void)|null} */
+        showMoreChildren: null,
+        /** @type {((fileName: string) => JQuery<HTMLElement>|null)|null} */
+        revealNode: null,
+        /** @type {(() => void)|null} */
+        expandAll: null,
+        /** @type {(() => void)|null} */
+        collapseAll: null,
+    };
+    let recentSectionCollapsed = accountStorage.getItem(CHAT_HISTORY_RECENT_COLLAPSED_KEY) === 'true';
 
     const getActiveSavedFilters = () => getSavedChatFiltersForScope(scopeKey).filter(f => f.enabled);
     const getEffectiveQuery = (rawUserQuery) => composeEffectiveChatSearchQuery(rawUserQuery, getActiveSavedFilters());
@@ -8871,6 +8901,8 @@ export async function displayPastChats(hightlightNames = [], { onFirstRender = n
             onRowCreated: (row, chat) => {
                 row.find('.select_chat_bulk_checkbox').prop('checked', selectedFiles.has(chat.file_name));
             },
+            enhancedTreeState,
+            getRecentCollapsed: () => recentSectionCollapsed,
             onLoadMore: async () => {
                 const nextLimit = limit + pageSize;
                 const loaded = await render(userSearchQuery, [], { renderLimit: nextLimit, keepScroll: true });
@@ -9113,7 +9145,7 @@ export async function displayPastChats(hightlightNames = [], { onFirstRender = n
                     }
                 }
             }
-            chatListContainer.children('.select_chat_block_wrapper').each(function () {
+            chatListContainer.find('.select_chat_block_wrapper').each(function () {
                 const row = $(this);
                 const fileName = String(row.find('.select_chat_block').attr('file_name') ?? '');
                 if (updatedMap.has(fileName)) {
@@ -9208,7 +9240,7 @@ export async function displayPastChats(hightlightNames = [], { onFirstRender = n
         })
         .on('change.chatBulk', '#select_chat_bulk_action', syncBulkControlsVisibility)
         .on('click.chatBulk', '#select_chat_bulk_select_all', function () {
-            chatListContainer.find('.select_chat_bulk_checkbox').each(function () {
+            chatListContainer.find('.select_chat_bulk_checkbox:visible').each(function () {
                 const fileName = String($(this).closest('.select_chat_block').attr('file_name') ?? '');
                 if (fileName) {
                     selectedFiles.add(fileName);
@@ -9224,7 +9256,7 @@ export async function displayPastChats(hightlightNames = [], { onFirstRender = n
             updateBulkSelectionCount();
         })
         .on('click.chatBulk', '#select_chat_bulk_select_invert', function () {
-            chatListContainer.find('.select_chat_bulk_checkbox').each(function () {
+            chatListContainer.find('.select_chat_bulk_checkbox:visible').each(function () {
                 const fileName = String($(this).closest('.select_chat_block').attr('file_name') ?? '');
                 if (!fileName) {
                     return;
@@ -9525,7 +9557,7 @@ export async function displayPastChats(hightlightNames = [], { onFirstRender = n
         }
         const isChecked = Boolean(checkbox.prop('checked'));
         if (e.shiftKey && lastCheckedFile) {
-            const allCheckboxes = chatListContainer.find('.select_chat_bulk_checkbox').toArray();
+            const allCheckboxes = chatListContainer.find('.select_chat_bulk_checkbox:visible').toArray();
             const startIdx = allCheckboxes.findIndex(el => $(el).closest('.select_chat_block').attr('file_name') === lastCheckedFile);
             const endIdx = allCheckboxes.indexOf(this);
             if (startIdx !== -1 && endIdx !== -1) {
@@ -9622,6 +9654,65 @@ export async function displayPastChats(hightlightNames = [], { onFirstRender = n
         await addTagToRow(row, tag);
     });
 
+    chatListContainer.off('.chatHistoryTree')
+        .on('click.chatHistoryTree', '.select_chat_branch_toggle', function (e) {
+            e.stopPropagation();
+            e.preventDefault();
+            const nodeEl = $(this).closest('.select_chat_tree_node');
+            const isExpanded = $(this).attr('aria-expanded') === 'true';
+            enhancedTreeState.setNodeExpanded?.(nodeEl, !isExpanded);
+        })
+        .on('click.chatHistoryTree', '.select_chat_branch_show_more', function (e) {
+            e.stopPropagation();
+            e.preventDefault();
+            const nodeEl = $(this).closest('.select_chat_tree_node');
+            const showAll = $(this).attr('data-show-all') === 'true';
+            enhancedTreeState.showMoreChildren?.(nodeEl, showAll);
+        })
+        .on('click.chatHistoryTree', '.select_chat_tree_expand_all', function (e) {
+            e.stopPropagation();
+            enhancedTreeState.expandAll?.();
+        })
+        .on('click.chatHistoryTree', '.select_chat_tree_collapse_all', function (e) {
+            e.stopPropagation();
+            enhancedTreeState.collapseAll?.();
+        })
+        .on('click.chatHistoryTree', '.select_chat_recent_toggle', function (e) {
+            e.stopPropagation();
+            recentSectionCollapsed = !recentSectionCollapsed;
+            accountStorage.setItem(CHAT_HISTORY_RECENT_COLLAPSED_KEY, String(recentSectionCollapsed));
+            const section = $(this).closest('.select_chat_recent_section');
+            section.find('.select_chat_recent_list').prop('hidden', recentSectionCollapsed);
+            $(this).attr('aria-expanded', String(!recentSectionCollapsed));
+            $(this).find('.select_chat_section_chevron')
+                .toggleClass('fa-chevron-down', !recentSectionCollapsed)
+                .toggleClass('fa-chevron-right', recentSectionCollapsed);
+        })
+        .on('click.chatHistoryTree', '.select_chat_quick_locate', function (e) {
+            e.stopPropagation();
+            e.preventDefault();
+            const targetFile = String($(this).attr('data-file-name') ?? '');
+            if (!targetFile) {
+                return;
+            }
+            const targetNode = enhancedTreeState.revealNode?.(targetFile);
+            if (!targetNode || !targetNode.length) {
+                return;
+            }
+            const targetRow = targetNode.children('.select_chat_block_wrapper').first();
+            if (targetRow.length) {
+                const offset = targetRow.offset().top - chatListContainer.offset().top + chatListContainer.scrollTop();
+                chatListContainer.scrollTop(Math.max(0, offset - 8));
+                flashHighlight(targetRow, debounce_timeout.extended);
+            }
+        });
+
+    $('#enhanced_chat_history').off('.chatHistoryMenu').on('input.chatHistoryMenu', () => {
+        if ($('#shadow_select_chat_popup').is(':visible')) {
+            render(String($('#select_chat_search').val() ?? ''), []);
+        }
+    });
+
     renderActiveFiltersStrip();
     refreshVisibleChatTagColors();
     addChatBackupsBrowser();
@@ -9653,13 +9744,14 @@ function getChatHistoryLimitFromValue(value) {
  * @param {boolean} [options.keepScroll=false] Keep the list's scroll position
  * @param {() => Promise<void>} [options.onLoadMore] Called when "Load more" is clicked
  */
-async function displayChats(searchQuery, currentChat, displayName, avatarImg, selected_group, highlightNames, { limit = 0, keepScroll = false, onLoadMore = null, onFirstRender = null, hasActiveFilters = false, onDisableFilters = null, onRowCreated = null } = {}) {
+async function displayChats(searchQuery, currentChat, displayName, avatarImg, selected_group, highlightNames, { limit = 0, keepScroll = false, onLoadMore = null, onFirstRender = null, hasActiveFilters = false, onDisableFilters = null, onRowCreated = null, enhancedTreeState = null, getRecentCollapsed = () => false } = {}) {
     chatHistoryAbortController?.abort();
     const abortController = new AbortController();
     chatHistoryAbortController = abortController;
 
     // The character may be changed while the chats are loading
     const avatarUrl = selected_group ? null : characters[this_chid]?.avatar;
+    const useEnhancedMenu = power_user.enhanced_chat_history !== false;
 
     /**
      * Fetches up to a number of chats, most recently modified first.
@@ -9694,6 +9786,8 @@ async function displayChats(searchQuery, currentChat, displayName, avatarImg, se
     };
 
     const chatListElement = $('#select_chat_div');
+    const wasEnhancedMenu = chatListElement.hasClass('enhanced-chat-history');
+    chatListElement.toggleClass('enhanced-chat-history', useEnhancedMenu);
 
     /**
      * Rows that are already in the list. They are kept in place (only rows of chats that are gone are removed), so that the list doesn't move while the user looks at it.
@@ -9701,9 +9795,12 @@ async function displayChats(searchQuery, currentChat, displayName, avatarImg, se
      */
     const rows = new Map();
 
-    if (keepScroll) {
-        chatListElement.children('.select_chat_block_wrapper').each(function () {
-            rows.set($(this).find('.select_chat_block').attr('file_name'), $(this));
+    if (keepScroll && wasEnhancedMenu === useEnhancedMenu) {
+        chatListElement.find('.select_chat_block_wrapper').each(function () {
+            const name = String($(this).find('.select_chat_block').attr('file_name') ?? '');
+            if (name) {
+                rows.set(name, $(this));
+            }
         });
     }
 
@@ -9740,7 +9837,590 @@ async function displayChats(searchQuery, currentChat, displayName, avatarImg, se
     };
 
     /**
-     * Adds the missing rows to the chat list.
+     * Appends the list footer (loading spinner, empty search notice, or "Load more" button).
+     * @param {JQuery<HTMLElement>} container Target container
+     * @param {object} state Footer state
+     * @param {boolean} state.isPartial Whether more chats are still loading
+     * @param {number} state.itemCount Number of rendered chats
+     * @param {boolean} state.hasMore Whether more chats can be loaded
+     */
+    const appendFooter = (container, { isPartial, itemCount, hasMore }) => {
+        if (isPartial) {
+            container.append('<div class="select_chat_loading"><i class="fa-solid fa-spinner fa-spin-pulse"></i></div>');
+        } else if (itemCount === 0 && searchQuery.trim().length > 0) {
+            const emptyEl = $('<div class="select_chat_empty"></div>').text(
+                hasActiveFilters ? t`No matching chats found (active filters applied).` : t`No matching chats found.`,
+            );
+            if (hasActiveFilters && typeof onDisableFilters === 'function') {
+                const resetBtn = $('<button type="button" class="menu_button select_chat_empty_reset_btn"></button>')
+                    .text(t`Disable filters`)
+                    .on('click', () => onDisableFilters());
+                emptyEl.append(resetBtn);
+            }
+            container.append(emptyEl);
+        } else if (hasMore && typeof onLoadMore === 'function') {
+            const loadMoreButton = $('<div class="menu_button menu_button_icon select_chat_load_more"></div>');
+            loadMoreButton.append('<i class="fa-solid fa-angles-down"></i>');
+            loadMoreButton.append($('<span></span>').text(t`Load more chats`));
+            loadMoreButton.on('click', async () => {
+                loadMoreButton.addClass('disabled');
+                await onLoadMore();
+                // Still there if loading failed
+                loadMoreButton.removeClass('disabled');
+            });
+            container.append(loadMoreButton);
+        }
+    };
+
+    /**
+     * Applies native-styled branch/checkpoint icons and collapsible branch toggle controls to a chat row.
+     * @param {JQuery<HTMLElement>} row Chat row wrapper
+     * @param {import('./scripts/chat-history-tree.js').ChatHistoryTreeNode} node Tree node metadata
+     * @param {object} options Decoration state
+     * @param {boolean} options.isExpanded Whether this node's children are currently expanded
+     * @param {boolean} options.containsCurrentChat Whether a descendant of this node is the active chat
+     */
+    const decorateTreeRow = (row, node, { isExpanded, containsCurrentChat }) => {
+        const block = row.find('.select_chat_block').first();
+        block.attr('data-chat-kind', node.kind);
+        block.find('.select_chat_kind_icon, .select_chat_orphan_parent, .select_chat_branch_footer').remove();
+
+        const filenameEl = block.find('.select_chat_block_filename').first();
+        if (node.kind === 'branch' || node.kind === 'checkpoint') {
+            const isCheckpoint = node.kind === 'checkpoint';
+            const icon = $('<i></i>')
+                .addClass(`fa-solid ${isCheckpoint ? 'fa-flag' : 'fa-code-branch'} fa-xs select_chat_kind_icon`)
+                .addClass(isCheckpoint ? 'select_chat_kind_checkpoint' : 'select_chat_kind_branch')
+                .attr('title', isCheckpoint ? t`Checkpoint` : t`Branch`);
+            icon.insertBefore(filenameEl);
+
+            if (!node.attachedParentName && node.parentName) {
+                const parentHint = $('<small class="select_chat_orphan_parent"></small>')
+                    .attr('title', `${t`Parent chat:`} ${node.parentName}`)
+                    .append('<i class="fa-solid fa-turn-up fa-rotate-90 fa-xs"></i>')
+                    .append($('<span></span>').text(node.parentName));
+                const renameBtn = block.find('.renameChatButton').first();
+                if (renameBtn.length) {
+                    parentHint.insertAfter(renameBtn);
+                } else {
+                    parentHint.insertAfter(filenameEl);
+                }
+            }
+        }
+
+        if (node.children.length > 0) {
+            const summaryText = formatChildrenSummary(node.branchCount, node.checkpointCount);
+            const summaryIcon = node.branchCount === 0 ? 'fa-flag' : 'fa-code-branch';
+            const footer = $('<div class="select_chat_branch_footer"></div>');
+            const toggleBtn = $('<button type="button" class="select_chat_branch_toggle"></button>')
+                .toggleClass('expanded', isExpanded)
+                .attr('aria-expanded', String(isExpanded))
+                .append(`<i class="fa-solid ${isExpanded ? 'fa-chevron-down' : 'fa-chevron-right'} fa-xs select_chat_branch_chevron"></i>`)
+                .append(`<i class="fa-solid ${summaryIcon} fa-xs select_chat_branch_icon"></i>`)
+                .append($('<span class="select_chat_branch_summary"></span>').text(summaryText));
+
+            if (containsCurrentChat) {
+                toggleBtn.append(
+                    $('<span class="select_chat_branch_active_dot"></span>')
+                        .prop('hidden', isExpanded)
+                        .text(`(${t`current`})`),
+                );
+            }
+
+            footer.append(toggleBtn);
+            block.append(footer);
+        }
+    };
+
+    /**
+     * Creates a compact, native-styled quick-access card for the Current Chat or Recent Messages section.
+     * @param {{ chat: any, date: import('moment').Moment, node: import('./scripts/chat-history-tree.js').ChatHistoryTreeNode|null }} item Enriched chat item
+     * @param {object} [options] Options
+     * @param {boolean} [options.isCurrent=false] Whether this card represents the currently active chat
+     * @returns {JQuery<HTMLElement>}
+     */
+    const createQuickCard = (item, { isCurrent = false } = {}) => {
+        const { chat, date, node } = item;
+        const card = $('<div class="select_chat_quick_item"></div>')
+            .toggleClass('is-current', isCurrent)
+            .attr('file_name', chat.file_name);
+
+        const topRow = $('<div class="select_chat_quick_header"></div>');
+        const titleGroup = $('<div class="select_chat_quick_title_group"></div>');
+
+        if (node && (node.kind === 'branch' || node.kind === 'checkpoint')) {
+            const isCheckpoint = node.kind === 'checkpoint';
+            titleGroup.append(
+                $('<i></i>')
+                    .addClass(`fa-solid ${isCheckpoint ? 'fa-flag' : 'fa-code-branch'} fa-xs select_chat_kind_icon`)
+                    .addClass(isCheckpoint ? 'select_chat_kind_checkpoint' : 'select_chat_kind_branch')
+                    .attr('title', isCheckpoint ? t`Checkpoint` : t`Branch`),
+            );
+        }
+
+        titleGroup.append(
+            $('<small class="select_chat_quick_filename"></small>')
+                .attr('title', chat.file_name)
+                .text(chat.file_name),
+        );
+
+        if (node?.parentName) {
+            titleGroup.append(
+                $('<small class="select_chat_quick_parent"></small>')
+                    .attr('title', `${t`Parent chat:`} ${node.parentName}`)
+                    .append('<i class="fa-solid fa-turn-up fa-rotate-90 fa-xs"></i>')
+                    .append($('<span></span>').text(node.parentName)),
+            );
+        }
+
+        if (isCurrent && node && node.descendantCount > 0) {
+            titleGroup.append(
+                $('<small class="select_chat_quick_children_hint"></small>')
+                    .text(`(${formatChildrenSummary(node.branchCount, node.checkpointCount)})`),
+            );
+        }
+
+        const metaGroup = $('<div class="select_chat_quick_meta_group"></div>');
+        metaGroup.append(
+            $('<small class="select_chat_quick_meta"></small>')
+                .text(`${date.format('lll')} (${chat.message_count} 💬)`),
+        );
+        metaGroup.append(
+            $('<button type="button" class="select_chat_quick_locate opacity50p hoverglow fa-solid fa-crosshairs"></button>')
+                .attr('data-file-name', chat.file_name)
+                .attr('title', t`Locate in All Chats`),
+        );
+
+        topRow.append(titleGroup, metaGroup);
+        card.append(topRow);
+
+        if (chat.preview_message) {
+            card.append($('<div class="select_chat_quick_preview"></div>').text(chat.preview_message));
+        }
+
+        return card;
+    };
+
+    /**
+     * Renders the enhanced Chat History view: Current Chat, collapsible Recent Messages,
+     * and a lazily-rendered collapsible branches/checkpoints tree that scales to thousands of branches.
+     * @param {any[]} chats Chats to show
+     * @param {object} options Options
+     * @param {boolean} options.hasMore Whether to show the "Load more" button
+     * @param {boolean} options.isPartial Whether more chats of this page are still being loaded
+     * @param {string[]} options.highlightNames Chat names to highlight
+     * @returns {Promise<JQuery<HTMLElement>|null>} The highlighted row that was added, if any
+     */
+    const renderEnhancedChats = async (chats, { hasMore, isPartial, highlightNames }) => {
+        const prevScrollTop = keepScroll ? chatListElement.scrollTop() : 0;
+        const expandedParents = enhancedTreeState?.expandedParents ?? new Set();
+        const collapsedParents = enhancedTreeState?.collapsedParents ?? new Set();
+        const childLimits = enhancedTreeState?.childLimits ?? new Map();
+
+        const items = chats.map(chat => {
+            const date = timestampToMoment(chat.last_mes);
+            return {
+                chat,
+                date,
+                timestampMs: date.isValid() ? date.valueOf() : 0,
+            };
+        });
+
+        const tree = buildChatHistoryTree(items);
+        const isSearching = searchQuery.trim().length > 0;
+        const nextNames = new Set(tree.nodeByName.keys());
+
+        for (const [fileName, existingRow] of rows) {
+            if (!nextNames.has(fileName)) {
+                existingRow.remove();
+                rows.delete(fileName);
+            }
+        }
+
+        // O(depth) precomputation of ancestors for active chat & highlighted imports
+        const activeAncestors = getAncestorFileNames(tree.nodeByName, currentChat);
+        const activeAncestorSet = new Set(activeAncestors);
+        const autoExpandSet = new Set();
+        /** @type {Map<string, Set<string>>} Required visible child names per parent (e.g. currentChat or highlighted chat) */
+        const requiredChildrenByParent = new Map();
+
+        const ensurePathChildren = (targetName, ancestors, respectManualCollapse) => {
+            const chain = [...ancestors, targetName];
+            for (let i = 0; i < ancestors.length; i++) {
+                const parentName = ancestors[i];
+                if (!respectManualCollapse || !collapsedParents.has(parentName)) {
+                    autoExpandSet.add(parentName);
+                    let required = requiredChildrenByParent.get(parentName);
+                    if (!required) {
+                        required = new Set();
+                        requiredChildrenByParent.set(parentName, required);
+                    }
+                    required.add(chain[i + 1]);
+                }
+            }
+        };
+
+        if (currentChat && tree.nodeByName.has(currentChat)) {
+            ensurePathChildren(currentChat, activeAncestors, true);
+        }
+        if (Array.isArray(highlightNames)) {
+            for (const name of highlightNames) {
+                if (tree.nodeByName.has(name)) {
+                    ensurePathChildren(name, getAncestorFileNames(tree.nodeByName, name), false);
+                }
+            }
+        }
+
+        /**
+         * Determines whether a parent node should start expanded.
+         * @param {import('./scripts/chat-history-tree.js').ChatHistoryTreeNode} node Tree node
+         * @returns {boolean}
+         */
+        const shouldNodeBeExpanded = (node) => node.children.length > 0 && (
+            expandedParents.has(node.fileName)
+            || autoExpandSet.has(node.fileName)
+            || (isSearching && !collapsedParents.has(node.fileName))
+        );
+
+        /**
+         * Computes the visible direct-child limit for a parent node, bumping it if a required child sits beyond the current page.
+         * @param {import('./scripts/chat-history-tree.js').ChatHistoryTreeNode} node Parent node
+         * @param {string} [extraEnsureChild] Optional child filename that must be visible
+         * @returns {number}
+         */
+        const getVisibleChildLimit = (node, extraEnsureChild = '') => {
+            let visibleLimit = childLimits.get(node.fileName) ?? BRANCH_CHILDREN_PAGE_SIZE;
+            const required = requiredChildrenByParent.get(node.fileName);
+            const ensureNames = extraEnsureChild
+                ? [...(required ?? []), extraEnsureChild]
+                : [...(required ?? [])];
+            for (const targetChild of ensureNames) {
+                const idx = node.children.findIndex(c => c.fileName === targetChild);
+                if (idx >= visibleLimit) {
+                    visibleLimit = Math.ceil((idx + 1) / BRANCH_CHILDREN_PAGE_SIZE) * BRANCH_CHILDREN_PAGE_SIZE;
+                    childLimits.set(node.fileName, visibleLimit);
+                }
+            }
+            return Math.min(visibleLimit, node.children.length);
+        };
+
+        // Collect only the nodes that will be rendered immediately (roots + visible children of expanded parents).
+        // Collapsed branches are NOT materialized until the user expands them, keeping 1,000+ branch histories instant.
+        /** @type {import('./scripts/chat-history-tree.js').ChatHistoryTreeNode[]} */
+        const initialNodesToCreate = [];
+        const collectInitialNodes = (node) => {
+            initialNodesToCreate.push(node);
+            if (shouldNodeBeExpanded(node)) {
+                const count = getVisibleChildLimit(node);
+                for (let i = 0; i < count; i++) {
+                    collectInitialNodes(node.children[i]);
+                }
+            }
+        };
+        for (const rootNode of tree.roots) {
+            collectInitialNodes(rootNode);
+        }
+
+        // Time-sliced creation of only initially visible rows before mutating DOM
+        let sliceStart = performance.now();
+        for (const node of initialNodesToCreate) {
+            if (!rows.has(node.fileName)) {
+                rows.set(node.fileName, createRow(node.chat, node.date));
+            }
+            if (performance.now() - sliceStart > CHAT_HISTORY_RENDER_BUDGET) {
+                await delay(0);
+                if (abortController.signal.aborted) {
+                    return null;
+                }
+                sliceStart = performance.now();
+            }
+        }
+
+        /**
+         * Gets or lazily creates the row element for a tree node.
+         * @param {import('./scripts/chat-history-tree.js').ChatHistoryTreeNode} node Tree node
+         * @returns {JQuery<HTMLElement>}
+         */
+        const getOrCreateNodeRow = (node) => {
+            let row = rows.get(node.fileName);
+            if (!row) {
+                row = createRow(node.chat, node.date);
+                rows.set(node.fileName, row);
+            }
+            return row;
+        };
+
+        // Detach reused rows before clearing container so jQuery data (like chatTags) stays intact
+        for (const row of rows.values()) {
+            row.detach();
+        }
+        chatListElement.empty();
+
+        const fragment = $(document.createDocumentFragment());
+
+        // Pinned Current Chat & Recent Messages sections (hidden while searching/filtering)
+        if (!isSearching && items.length > 0) {
+            const { currentItem, recentItems } = getPinnedChatSections(items, currentChat, { nodeByName: tree.nodeByName });
+
+            if (currentItem) {
+                const currentSection = $('<div class="select_chat_section select_chat_current_section"></div>');
+                const currentHeader = $('<div class="select_chat_section_header"></div>')
+                    .append(
+                        $('<small class="select_chat_section_title"></small>')
+                            .append('<i class="fa-solid fa-comment-dots fa-xs"></i>')
+                            .append($('<span></span>').text(t`Current Chat`)),
+                    );
+                currentSection.append(currentHeader, createQuickCard(currentItem, { isCurrent: true }));
+                fragment.append(currentSection);
+            }
+
+            if (recentItems.length > 0) {
+                const isRecentCollapsed = Boolean(getRecentCollapsed());
+                const recentSection = $('<div class="select_chat_section select_chat_recent_section"></div>');
+                const recentHeader = $('<div class="select_chat_section_header"></div>');
+                const recentToggle = $('<button type="button" class="select_chat_recent_toggle"></button>')
+                    .attr('aria-expanded', String(!isRecentCollapsed))
+                    .append(`<i class="fa-solid ${isRecentCollapsed ? 'fa-chevron-right' : 'fa-chevron-down'} fa-xs select_chat_section_chevron"></i>`)
+                    .append('<i class="fa-solid fa-clock-rotate-left fa-xs"></i>')
+                    .append($('<span></span>').text(`${t`Recent Messages`} (${recentItems.length})`));
+                recentHeader.append(recentToggle);
+
+                const recentList = $('<div class="select_chat_recent_list"></div>').prop('hidden', isRecentCollapsed);
+                for (const recentItem of recentItems) {
+                    recentList.append(createQuickCard(recentItem));
+                }
+
+                recentSection.append(recentHeader, recentList);
+                fragment.append(recentSection);
+            }
+        }
+
+        // All Chats / Search Results lazily-rendered collapsible tree
+        /** @type {JQuery<HTMLElement>|null} */
+        let highlightedRow = null;
+        /** @type {Map<string, JQuery<HTMLElement>>} Rendered tree node elements keyed by filename */
+        const renderedNodeEls = new Map();
+
+        /**
+         * Populates (or appends the next page of) direct children for an expanded parent node.
+         * @param {import('./scripts/chat-history-tree.js').ChatHistoryTreeNode} node Parent node
+         * @param {JQuery<HTMLElement>} nodeEl Parent DOM node
+         * @param {object} [options] Options
+         * @param {string} [options.ensureChild=''] Child filename that must be rendered
+         */
+        const populateChildren = (node, nodeEl, { ensureChild = '' } = {}) => {
+            if (!node.children.length) {
+                return;
+            }
+            const childrenContainer = nodeEl.children('.select_chat_branch_children').first();
+            const targetCount = getVisibleChildLimit(node, ensureChild);
+            const alreadyRendered = childrenContainer.children('.select_chat_tree_node').length;
+            childrenContainer.children('.select_chat_branch_more_bar').remove();
+
+            if (targetCount > alreadyRendered) {
+                const batchFrag = $(document.createDocumentFragment());
+                for (let i = alreadyRendered; i < targetCount; i++) {
+                    batchFrag.append(buildNodeElement(node.children[i]));
+                }
+                childrenContainer.append(batchFrag);
+            }
+
+            const remaining = node.children.length - targetCount;
+            if (remaining > 0) {
+                const nextStep = Math.min(BRANCH_CHILDREN_PAGE_SIZE, remaining);
+                const moreBar = $('<div class="select_chat_branch_more_bar"></div>');
+                const moreBtn = $('<button type="button" class="menu_button menu_button_icon select_chat_branch_show_more"></button>')
+                    .attr('data-show-all', 'false')
+                    .append('<i class="fa-solid fa-angles-down fa-xs"></i>')
+                    .append($('<span></span>').text(t`Show ${nextStep} more (${remaining} remaining)`));
+                moreBar.append(moreBtn);
+                if (remaining > BRANCH_CHILDREN_PAGE_SIZE) {
+                    const allBtn = $('<button type="button" class="menu_button select_chat_branch_show_more"></button>')
+                        .attr('data-show-all', 'true')
+                        .text(t`Show all`);
+                    moreBar.append(allBtn);
+                }
+                childrenContainer.append(moreBar);
+            }
+        };
+
+        /**
+         * Builds a tree node DOM element; its children container is populated only if expanded.
+         * @param {import('./scripts/chat-history-tree.js').ChatHistoryTreeNode} node Tree node
+         * @returns {JQuery<HTMLElement>}
+         */
+        const buildNodeElement = (node) => {
+            const visualDepth = Math.min(node.depth, MAX_VISUAL_TREE_DEPTH);
+            const hasChildren = node.children.length > 0;
+            const isExpanded = shouldNodeBeExpanded(node);
+            const containsCurrentChat = hasChildren && activeAncestorSet.has(node.fileName);
+
+            const nodeEl = $('<div class="select_chat_tree_node"></div>')
+                .toggleClass('has-children', hasChildren)
+                .toggleClass('is-child-node', node.depth > 0)
+                .attr('data-file-name', node.fileName)
+                .attr('data-depth', String(visualDepth));
+
+            const row = getOrCreateNodeRow(node);
+            decorateTreeRow(row, node, { isExpanded, containsCurrentChat });
+            nodeEl.append(row);
+
+            if (Array.isArray(highlightNames) && highlightNames.includes(node.fileName)) {
+                highlightedRow = row;
+                flashHighlight(row, debounce_timeout.extended);
+            }
+
+            if (hasChildren) {
+                const childrenContainer = $('<div class="select_chat_branch_children"></div>')
+                    .prop('hidden', !isExpanded);
+                nodeEl.append(childrenContainer);
+                if (isExpanded) {
+                    populateChildren(node, nodeEl);
+                }
+            }
+
+            renderedNodeEls.set(node.fileName, nodeEl);
+            return nodeEl;
+        };
+
+        /**
+         * Expands or collapses a rendered tree node, lazily populating its children when expanded.
+         * @param {JQuery<HTMLElement>} nodeEl Tree node DOM element
+         * @param {boolean} expanded Target expanded state
+         * @param {object} [options] Options
+         * @param {string} [options.ensureChild=''] Child filename that must be rendered when expanding
+         */
+        const setNodeExpanded = (nodeEl, expanded, { ensureChild = '' } = {}) => {
+            const parentName = String(nodeEl.attr('data-file-name') ?? '');
+            const node = tree.nodeByName.get(parentName);
+            if (!node || !node.children.length) {
+                return;
+            }
+            if (expanded) {
+                expandedParents.add(parentName);
+                collapsedParents.delete(parentName);
+                populateChildren(node, nodeEl, { ensureChild });
+            } else {
+                expandedParents.delete(parentName);
+                collapsedParents.add(parentName);
+            }
+            nodeEl.children('.select_chat_branch_children').prop('hidden', !expanded);
+            const toggleBtn = nodeEl.children('.select_chat_block_wrapper').find('.select_chat_branch_toggle').first();
+            toggleBtn.toggleClass('expanded', expanded).attr('aria-expanded', String(expanded));
+            toggleBtn.find('.select_chat_branch_chevron')
+                .toggleClass('fa-chevron-down', expanded)
+                .toggleClass('fa-chevron-right', !expanded);
+            toggleBtn.find('.select_chat_branch_active_dot').prop('hidden', expanded);
+        };
+
+        // Wire live lazy tree operations back to displayPastChats event handlers
+        if (enhancedTreeState) {
+            enhancedTreeState.setNodeExpanded = setNodeExpanded;
+            enhancedTreeState.showMoreChildren = (nodeEl, showAll = false) => {
+                const parentName = String(nodeEl.attr('data-file-name') ?? '');
+                const node = tree.nodeByName.get(parentName);
+                if (!node) {
+                    return;
+                }
+                const currentLimit = childLimits.get(parentName) ?? BRANCH_CHILDREN_PAGE_SIZE;
+                const nextLimit = showAll ? node.children.length : Math.min(node.children.length, currentLimit + BRANCH_CHILDREN_PAGE_SIZE);
+                childLimits.set(parentName, nextLimit);
+                populateChildren(node, nodeEl);
+            };
+            enhancedTreeState.revealNode = (targetFileName) => {
+                if (!tree.nodeByName.has(targetFileName)) {
+                    return null;
+                }
+                const ancestors = getAncestorFileNames(tree.nodeByName, targetFileName);
+                const chain = [...ancestors, targetFileName];
+                for (let i = 0; i < ancestors.length; i++) {
+                    const ancestorName = ancestors[i];
+                    const ancestorEl = renderedNodeEls.get(ancestorName);
+                    if (!ancestorEl) {
+                        return null;
+                    }
+                    setNodeExpanded(ancestorEl, true, { ensureChild: chain[i + 1] });
+                }
+                return renderedNodeEls.get(targetFileName) ?? null;
+            };
+            enhancedTreeState.expandAll = () => {
+                // Expand all currently visible parents (and any newly revealed nested parents on their first page)
+                const queue = [...tree.roots];
+                while (queue.length > 0) {
+                    const node = queue.shift();
+                    if (!node.children.length) {
+                        continue;
+                    }
+                    const nodeEl = renderedNodeEls.get(node.fileName);
+                    if (!nodeEl) {
+                        continue;
+                    }
+                    setNodeExpanded(nodeEl, true);
+                    const renderedCount = nodeEl.children('.select_chat_branch_children').children('.select_chat_tree_node').length;
+                    for (let i = 0; i < renderedCount; i++) {
+                        queue.push(node.children[i]);
+                    }
+                }
+            };
+            enhancedTreeState.collapseAll = () => {
+                expandedParents.clear();
+                for (const [fileName, nodeEl] of renderedNodeEls) {
+                    const node = tree.nodeByName.get(fileName);
+                    if (node?.children.length) {
+                        setNodeExpanded(nodeEl, false);
+                    }
+                }
+            };
+        }
+
+        if (tree.roots.length > 0) {
+            const treeSection = $('<div class="select_chat_section select_chat_tree_section"></div>');
+            const treeHeader = $('<div class="select_chat_section_header"></div>');
+            const treeTitleLabel = isSearching
+                ? `${t`Matching Chats`} (${tree.nodeByName.size})`
+                : `${t`All Chats`} (${tree.nodeByName.size})`;
+            treeHeader.append(
+                $('<small class="select_chat_section_title"></small>')
+                    .append('<i class="fa-solid fa-comments fa-xs"></i>')
+                    .append($('<span></span>').text(treeTitleLabel)),
+            );
+
+            if (tree.hasAnyBranches) {
+                const treeControls = $('<div class="select_chat_tree_controls"></div>')
+                    .append(
+                        $('<button type="button" class="select_chat_tree_action select_chat_tree_expand_all"></button>')
+                            .append('<i class="fa-solid fa-angles-down fa-xs"></i>')
+                            .append($('<span></span>').text(t`Expand all`)),
+                    )
+                    .append(
+                        $('<button type="button" class="select_chat_tree_action select_chat_tree_collapse_all"></button>')
+                            .append('<i class="fa-solid fa-angles-up fa-xs"></i>')
+                            .append($('<span></span>').text(t`Collapse all`)),
+                    );
+                treeHeader.append(treeControls);
+            }
+
+            const treeContainer = $('<div class="select_chat_tree"></div>');
+            for (const rootNode of tree.roots) {
+                treeContainer.append(buildNodeElement(rootNode));
+            }
+
+            treeSection.append(treeHeader, treeContainer);
+            fragment.append(treeSection);
+        }
+
+        appendFooter(fragment, { isPartial, itemCount: items.length, hasMore });
+        chatListElement.append(fragment);
+
+        if (keepScroll) {
+            chatListElement.scrollTop(prevScrollTop);
+        }
+
+        return highlightedRow;
+    };
+
+    /**
+     * Adds the missing rows to the chat list (classic flat view, or delegates to enhanced view).
      * @param {any[]} chats Chats to show
      * @param {object} options Options
      * @param {boolean} options.hasMore Whether to show the "Load more" button
@@ -9749,6 +10429,10 @@ async function displayChats(searchQuery, currentChat, displayName, avatarImg, se
      * @returns {Promise<JQuery<HTMLElement>|null>} The highlighted row that was added, if any
      */
     const renderChats = async (chats, { hasMore, isPartial, highlightNames }) => {
+        if (useEnhancedMenu) {
+            return renderEnhancedChats(chats, { hasMore, isPartial, highlightNames });
+        }
+
         if (rows.size === 0) {
             chatListElement.empty();
         }
@@ -9794,38 +10478,13 @@ async function displayChats(searchQuery, currentChat, displayName, avatarImg, se
         }
 
         chatListElement.children(':not(.select_chat_block_wrapper)').remove();
-
-        if (isPartial) {
-            chatListElement.append('<div class="select_chat_loading"><i class="fa-solid fa-spinner fa-spin-pulse"></i></div>');
-        } else if (items.length === 0 && searchQuery.trim().length > 0) {
-            const emptyEl = $('<div class="select_chat_empty"></div>').text(
-                hasActiveFilters ? t`No matching chats found (active filters applied).` : t`No matching chats found.`,
-            );
-            if (hasActiveFilters && typeof onDisableFilters === 'function') {
-                const resetBtn = $('<button type="button" class="menu_button select_chat_empty_reset_btn"></button>')
-                    .text(t`Disable filters`)
-                    .on('click', () => onDisableFilters());
-                emptyEl.append(resetBtn);
-            }
-            chatListElement.append(emptyEl);
-        } else if (hasMore && typeof onLoadMore === 'function') {
-            const loadMoreButton = $('<div class="menu_button menu_button_icon select_chat_load_more"></div>');
-            loadMoreButton.append('<i class="fa-solid fa-angles-down"></i>');
-            loadMoreButton.append($('<span></span>').text(t`Load more chats`));
-            loadMoreButton.on('click', async () => {
-                loadMoreButton.addClass('disabled');
-                await onLoadMore();
-                // Still there if loading failed
-                loadMoreButton.removeClass('disabled');
-            });
-            chatListElement.append(loadMoreButton);
-        }
+        appendFooter(chatListElement, { isPartial, itemCount: items.length, hasMore });
 
         return highlightedRow;
     };
 
     const scrollToHighlightedRow = (row) => {
-        if (!row) {
+        if (!row || !row.length || !row.offset() || !chatListElement.offset()) {
             return;
         }
         const templateOffset = row.offset().top - chatListElement.offset().top + chatListElement.scrollTop();

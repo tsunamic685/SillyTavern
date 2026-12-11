@@ -686,7 +686,7 @@ export function initBookmarks() {
     $('#option_back_to_main').on('click', backToMainChat);
     $('#option_convert_to_group').on('click', convertSoloToGroupChat);
 
-    $(document).on('click', '.select_chat_block, .mes_bookmark', async function (e) {
+    $(document).on('click', '.select_chat_block, .select_chat_quick_item, .mes_bookmark', async function (e) {
         // If shift is held down, we are not following the bookmark, but creating a new one
         const mes = $(this).closest('.mes');
         if (e.shiftKey && mes.length) {

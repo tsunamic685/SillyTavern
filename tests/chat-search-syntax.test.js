@@ -807,5 +807,18 @@ describe('Chat syntax search endpoint', () => {
         expect(await search('-is:branch dragon')).toEqual(['Main Story']);
         expect(await search('is:branch dragon')).toEqual(['Before Boss Fight', 'Main Story - Branch #1', 'Side Quest - Checkpoint #1']);
         expect(await search('is:bogus')).toEqual([]);
+
+        // Search results include main_chat parent metadata for tree grouping
+        const rawRes = await fetch(`http://127.0.0.1:${server.address().port}/chats/search`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ query: '', avatar_url: 'Test.png' }),
+        });
+        expect(rawRes.status).toBe(200);
+        const byName = new Map((await rawRes.json()).map(item => [item.file_name, item]));
+        expect(byName.get('Main Story')?.main_chat).toBe('');
+        expect(byName.get('Main Story - Branch #1')?.main_chat).toBe('Main Story');
+        expect(byName.get('Before Boss Fight')?.main_chat).toBe('Main Story');
+        expect(byName.get('Side Quest - Checkpoint #1')?.main_chat).toBe('Side Quest');
     });
 });
