@@ -4,6 +4,7 @@ import {
     classifyChildKind,
     flattenVisibleTree,
     formatChildrenSummary,
+    formatShortParentLabel,
     getAncestorFileNames,
     getPinnedChatSections,
     inferLegacyParentName,
@@ -50,7 +51,7 @@ describe('Enhanced Chat History tree helpers', () => {
         expect(classifyChildKind('Alternate Ending', true)).toBe('branch');
     });
 
-    test('groups multi-level branches and checkpoints under parents and sorts by latest activity', () => {
+    test('flattens branches-of-branches under their root chat with newest branches first and preserves direct parent lineage', () => {
         const items = [
             makeItem('Main A', 1000),
             makeItem('Main A - Branch #1', 5000, { main_chat: 'Main A' }),
@@ -70,18 +71,28 @@ describe('Enhanced Chat History tree helpers', () => {
         expect(mainA.branchCount).toBe(1);
         expect(mainA.checkpointCount).toBe(2);
         expect(mainA.subtreeLatestMs).toBe(6000);
-        expect(mainA.children.map(c => c.fileName)).toEqual(['Main A - Branch #1', 'Main A - Checkpoint #1']);
+        // All descendants sit cleanly at depth 1 under Main A, sorted newest first!
+        expect(mainA.children.map(c => c.fileName)).toEqual([
+            'Main A - Branch #1 - Checkpoint #1',
+            'Main A - Branch #1',
+            'Main A - Checkpoint #1',
+        ]);
 
         const branch1 = tree.nodeByName.get('Main A - Branch #1');
         expect(branch1.depth).toBe(1);
-        expect(branch1.children.map(c => c.fileName)).toEqual(['Main A - Branch #1 - Checkpoint #1']);
+        expect(branch1.isSubBranch).toBe(false);
+        expect(branch1.children).toEqual([]);
 
         const nestedCheckpoint = tree.nodeByName.get('Main A - Branch #1 - Checkpoint #1');
-        expect(nestedCheckpoint.depth).toBe(2);
+        expect(nestedCheckpoint.depth).toBe(1);
         expect(nestedCheckpoint.kind).toBe('checkpoint');
+        expect(nestedCheckpoint.isSubBranch).toBe(true);
+        expect(nestedCheckpoint.parentName).toBe('Main A - Branch #1');
+        expect(nestedCheckpoint.attachedParentName).toBe('Main A');
+        expect(formatShortParentLabel(nestedCheckpoint.parentName, nestedCheckpoint.attachedParentName)).toBe('Branch #1');
+        expect(formatShortParentLabel('Custom Parent', 'Main A')).toBe('Custom Parent');
 
-        expect(getAncestorFileNames(tree.nodeByName, 'Main A - Branch #1 - Checkpoint #1'))
-            .toEqual(['Main A', 'Main A - Branch #1']);
+        expect(getAncestorFileNames(tree.nodeByName, 'Main A - Branch #1 - Checkpoint #1')).toEqual(['Main A']);
         expect(subtreeContainsChat(mainA, 'Main A - Branch #1 - Checkpoint #1')).toBe(true);
         expect(subtreeContainsChat(mainA, 'Main A')).toBe(false);
         expect(subtreeContainsChat(mainA, 'Main B')).toBe(false);
@@ -218,6 +229,31 @@ describe('Enhanced Chat History tree helpers', () => {
         expect(pinned.currentItem?.chat.file_name).toBe('Story 0 - Branch #2');
         expect(pinned.recentItems).toHaveLength(5);
         expect(pinned.recentItems[0].chat.file_name).toBe('Story 29 - Branch #200');
+        expect(elapsedMs).toBeLessThan(500);
+    });
+
+    test('handles a 5,000-deep branch-of-branch chain in O(N) with newest branch first', () => {
+        const items = [makeItem('Epic', 1_000)];
+        for (let i = 1; i <= 5000; i++) {
+            const prev = i === 1 ? 'Epic' : `Epic - Branch #${i - 1}`;
+            items.push(makeItem(`Epic - Branch #${i}`, 1_000 + i, { main_chat: prev }));
+        }
+
+        const start = performance.now();
+        const tree = buildChatHistoryTree(items, { sortOrder: 'newest' });
+        const entriesNewest = flattenVisibleTree(tree.roots, { expandAllActive: true, defaultChildPageSize: 50 });
+        sortChatHistoryTree(tree.roots, 'oldest');
+        const entriesOldest = flattenVisibleTree(tree.roots, { expandAllActive: true, defaultChildPageSize: 50 });
+        const elapsedMs = performance.now() - start;
+
+        expect(tree.roots).toHaveLength(1);
+        expect(tree.roots[0].children).toHaveLength(5000);
+        // Newest branch (#5000) is IMMEDIATELY first under Epic, not buried 5,000 levels down
+        expect(entriesNewest[1].type === 'node' && entriesNewest[1].node.fileName).toBe('Epic - Branch #5000');
+        expect(entriesNewest[1].type === 'node' && entriesNewest[1].node.isSubBranch).toBe(true);
+        expect(entriesNewest[1].type === 'node' && entriesNewest[1].node.parentName).toBe('Epic - Branch #4999');
+        // Reversing puts oldest (#1) first
+        expect(entriesOldest[1].type === 'node' && entriesOldest[1].node.fileName).toBe('Epic - Branch #1');
         expect(elapsedMs).toBeLessThan(500);
     });
 });

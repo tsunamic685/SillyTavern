@@ -1,10 +1,11 @@
 /**
  * Pure tree-building, sorting, flattening, and section-selection helpers for the enhanced Chat History menu.
- * Designed for worst-case chat histories with thousands of branches and checkpoints.
+ * Groups all branches and checkpoints (including deep branches-of-branches chains) cleanly under their
+ * top-most root chat so newest branches always appear first without unusable multi-level nesting.
  */
 
 export const RECENT_CHATS_DEFAULT_LIMIT = 5;
-export const MAX_VISUAL_TREE_DEPTH = 4;
+export const MAX_VISUAL_TREE_DEPTH = 1;
 export const BRANCH_CHILDREN_PAGE_SIZE = 50;
 export const INITIAL_VISIBLE_TREE_ROWS = 150;
 export const VISIBLE_TREE_CHUNK_SIZE = 60;
@@ -41,18 +42,19 @@ const naturalCollator = new Intl.Collator(undefined, { numeric: true, sensitivit
  * @property {number} timestampMs Epoch milliseconds for `chat.last_mes`
  * @property {number} mtimeMs File modification time in epoch milliseconds
  * @property {string} fileName Chat filename without extension
- * @property {string} parentName Declared or inferred parent chat filename (empty for root chats)
- * @property {string} attachedParentName Parent chat filename within the current tree (empty if root or orphaned)
+ * @property {string} parentName Direct parent chat filename from `main_chat` or legacy naming (empty for root chats)
+ * @property {string} attachedParentName Root chat filename this node is grouped under in the tree (empty if root)
+ * @property {boolean} isSubBranch Whether this node's direct parent is another branch/checkpoint rather than its root chat
  * @property {ChatNodeKind} kind Classification of the chat node
- * @property {ChatHistoryTreeNode[]} children Direct child nodes
- * @property {number} descendantCount Total number of descendants (direct and nested)
- * @property {number} branchCount Total number of branch descendants
- * @property {number} checkpointCount Total number of checkpoint descendants
+ * @property {ChatHistoryTreeNode[]} children Grouped descendant branch/checkpoint nodes (for root nodes)
+ * @property {number} descendantCount Total number of grouped branches and checkpoints
+ * @property {number} branchCount Total number of grouped branch descendants
+ * @property {number} checkpointCount Total number of grouped checkpoint descendants
  * @property {number} subtreeLatestMs Most recent message timestamp across this node and all descendants
  * @property {number} subtreeLatestMtimeMs Most recent file mtime across this node and all descendants
  * @property {number} subtreeEarliestMs Earliest non-zero message timestamp across this node and all descendants
  * @property {number} subtreeEarliestMtimeMs Earliest non-zero file mtime across this node and all descendants
- * @property {number} depth Nesting depth (0 for top-level roots)
+ * @property {number} depth Nesting depth (0 for roots, 1 for grouped branches/checkpoints)
  */
 
 /**
@@ -113,6 +115,24 @@ export function classifyChildKind(fileName, hasParent) {
 }
 
 /**
+ * Shortens a direct parent chat name for display under its root chat by stripping a shared `"<root> - "` prefix.
+ * @param {string} parentName Direct parent chat filename
+ * @param {string} rootName Root chat filename
+ * @returns {string}
+ */
+export function formatShortParentLabel(parentName, rootName) {
+    const parent = String(parentName ?? '').trim();
+    const root = String(rootName ?? '').trim();
+    if (!parent) {
+        return '';
+    }
+    if (root && parent.startsWith(`${root} - `) && parent.length > root.length + 3) {
+        return parent.slice(root.length + 3);
+    }
+    return parent;
+}
+
+/**
  * Compares two tree nodes in newest-first order (descending by subtree activity, own timestamp,
  * file modification time, and natural-numeric filename).
  * @param {ChatHistoryTreeNode} a First node
@@ -159,7 +179,7 @@ function compareTreeNodesOldest(a, b) {
 }
 
 /**
- * Sorts a tree's roots and every node's children in place according to `sortOrder`.
+ * Sorts a tree's roots and every root's grouped branches/checkpoints in place according to `sortOrder`.
  * @param {ChatHistoryTreeNode[]} roots Root nodes
  * @param {ChatHistorySortOrder} [sortOrder='newest'] Sort order (`'newest'` or `'oldest'`)
  */
@@ -167,23 +187,18 @@ export function sortChatHistoryTree(roots, sortOrder = 'newest') {
     const comparator = sortOrder === 'oldest' ? compareTreeNodesOldest : compareTreeNodesNewest;
     roots.sort(comparator);
 
-    // Iterative stack traversal avoids recursion limits on very deep branch chains
-    const stack = [...roots];
-    while (stack.length > 0) {
-        const node = stack.pop();
-        if (node.children.length > 1) {
-            node.children.sort(comparator);
-        }
-        for (let i = 0; i < node.children.length; i++) {
-            if (node.children[i].children.length > 0) {
-                stack.push(node.children[i]);
-            }
+    for (let i = 0; i < roots.length; i++) {
+        if (roots[i].children.length > 1) {
+            roots[i].children.sort(comparator);
         }
     }
 }
 
 /**
- * Builds a cycle-safe collapsible tree of chats, branches, and checkpoints.
+ * Builds a cycle-safe, O(N) root-grouped collapsible tree of chats, branches, and checkpoints.
+ * Deep branches-of-branches chains (e.g. `Root -> Branch #1 -> ... -> Branch #500`) are flattened
+ * directly under their top-most existing root chat while preserving each node's direct `parentName`
+ * (`isSubBranch: true`) so newest branches always appear first and lineage stays inspectable.
  * @param {ChatHistoryItem[]} items Chat items to organize
  * @param {object} [options] Options
  * @param {ChatHistorySortOrder} [options.sortOrder='newest'] Initial sort order (`'newest'` or `'oldest'`)
@@ -213,6 +228,7 @@ export function buildChatHistoryTree(items, { sortOrder = 'newest' } = {}) {
             fileName,
             parentName: explicitParent === fileName ? '' : explicitParent,
             attachedParentName: '',
+            isSubBranch: false,
             kind: 'root',
             children: [],
             descendantCount: 0,
@@ -237,94 +253,107 @@ export function buildChatHistoryTree(items, { sortOrder = 'newest' } = {}) {
         node.kind = classifyChildKind(node.fileName, Boolean(node.parentName));
     }
 
+    // Memoized O(N) resolution of each node's top-most existing root ancestor (handles arbitrary chain depth & cycles)
+    /** @type {Map<string, string>} Maps fileName -> its root ancestor's fileName (or self if root) */
+    const rootOf = new Map();
+
+    for (const node of nodeByName.values()) {
+        if (rootOf.has(node.fileName)) {
+            continue;
+        }
+
+        /** @type {string[]} */
+        const path = [];
+        /** @type {Map<string, number>} */
+        const indexInPath = new Map();
+        let cursor = node.fileName;
+        let resolvedRoot = '';
+
+        while (cursor) {
+            if (rootOf.has(cursor)) {
+                resolvedRoot = rootOf.get(cursor);
+                break;
+            }
+            if (indexInPath.has(cursor)) {
+                // Cycle detected among path[cycleStart..]: pick a deterministic root inside the cycle
+                const cycleStart = indexInPath.get(cursor);
+                resolvedRoot = path[cycleStart];
+                break;
+            }
+            indexInPath.set(cursor, path.length);
+            path.push(cursor);
+
+            const current = nodeByName.get(cursor);
+            const parent = current?.parentName || '';
+            if (!parent || !nodeByName.has(parent)) {
+                resolvedRoot = cursor;
+                break;
+            }
+            cursor = parent;
+        }
+
+        for (let i = 0; i < path.length; i++) {
+            rootOf.set(path[i], resolvedRoot);
+        }
+    }
+
     /** @type {ChatHistoryTreeNode[]} */
     const roots = [];
 
-    // Attach children to parents while preventing cycles
     for (const node of nodeByName.values()) {
-        const parentName = node.parentName;
-        if (!parentName || !nodeByName.has(parentName)) {
+        const rootName = rootOf.get(node.fileName) || node.fileName;
+        if (rootName === node.fileName) {
+            node.depth = 0;
+            node.attachedParentName = '';
+            node.isSubBranch = false;
             roots.push(node);
-            continue;
-        }
-
-        // Walk upward along currently attached parents to ensure attaching doesn't create a cycle
-        let createsCycle = false;
-        let cursor = parentName;
-        const visited = new Set([node.fileName]);
-        while (cursor) {
-            if (visited.has(cursor)) {
-                createsCycle = true;
-                break;
-            }
-            visited.add(cursor);
-            const cursorNode = nodeByName.get(cursor);
-            cursor = cursorNode?.attachedParentName || '';
-        }
-
-        if (createsCycle) {
-            roots.push(node);
-            continue;
-        }
-
-        const parentNode = nodeByName.get(parentName);
-        parentNode.children.push(node);
-        node.attachedParentName = parentName;
-    }
-
-    // Compute depths top-down and aggregate descendant counts + min/max timestamps bottom-up iteratively
-    /** @type {ChatHistoryTreeNode[]} */
-    const postOrder = [];
-    /** @type {{ node: ChatHistoryTreeNode, depth: number }[]} */
-    const depthStack = [];
-    for (let i = roots.length - 1; i >= 0; i--) {
-        depthStack.push({ node: roots[i], depth: 0 });
-    }
-    while (depthStack.length > 0) {
-        const { node, depth } = depthStack.pop();
-        node.depth = depth;
-        postOrder.push(node);
-        for (let i = node.children.length - 1; i >= 0; i--) {
-            depthStack.push({ node: node.children[i], depth: depth + 1 });
+        } else {
+            const rootNode = nodeByName.get(rootName);
+            node.depth = 1;
+            node.attachedParentName = rootName;
+            node.isSubBranch = Boolean(node.parentName && node.parentName !== rootName);
+            rootNode.children.push(node);
         }
     }
 
-    for (let i = postOrder.length - 1; i >= 0; i--) {
-        const node = postOrder[i];
-        let descendantCount = 0;
+    // Aggregate descendant counts and subtree timestamps onto each root
+    for (let i = 0; i < roots.length; i++) {
+        const root = roots[i];
         let branchCount = 0;
         let checkpointCount = 0;
-        let subtreeLatestMs = node.timestampMs;
-        let subtreeLatestMtimeMs = node.mtimeMs;
-        let subtreeEarliestMs = node.timestampMs;
-        let subtreeEarliestMtimeMs = node.mtimeMs;
+        let subtreeLatestMs = root.timestampMs;
+        let subtreeLatestMtimeMs = root.mtimeMs;
+        let subtreeEarliestMs = root.timestampMs;
+        let subtreeEarliestMtimeMs = root.mtimeMs;
 
-        for (let c = 0; c < node.children.length; c++) {
-            const child = node.children[c];
-            descendantCount += 1 + child.descendantCount;
-            branchCount += (child.kind === 'branch' ? 1 : 0) + child.branchCount;
-            checkpointCount += (child.kind === 'checkpoint' ? 1 : 0) + child.checkpointCount;
-            if (child.subtreeLatestMs > subtreeLatestMs) {
-                subtreeLatestMs = child.subtreeLatestMs;
+        for (let c = 0; c < root.children.length; c++) {
+            const child = root.children[c];
+            if (child.kind === 'checkpoint') {
+                checkpointCount++;
+            } else {
+                branchCount++;
             }
-            if (child.subtreeLatestMtimeMs > subtreeLatestMtimeMs) {
-                subtreeLatestMtimeMs = child.subtreeLatestMtimeMs;
+            if (child.timestampMs > subtreeLatestMs) {
+                subtreeLatestMs = child.timestampMs;
             }
-            if (child.subtreeEarliestMs > 0 && (subtreeEarliestMs === 0 || child.subtreeEarliestMs < subtreeEarliestMs)) {
-                subtreeEarliestMs = child.subtreeEarliestMs;
+            if (child.mtimeMs > subtreeLatestMtimeMs) {
+                subtreeLatestMtimeMs = child.mtimeMs;
             }
-            if (child.subtreeEarliestMtimeMs > 0 && (subtreeEarliestMtimeMs === 0 || child.subtreeEarliestMtimeMs < subtreeEarliestMtimeMs)) {
-                subtreeEarliestMtimeMs = child.subtreeEarliestMtimeMs;
+            if (child.timestampMs > 0 && (subtreeEarliestMs === 0 || child.timestampMs < subtreeEarliestMs)) {
+                subtreeEarliestMs = child.timestampMs;
+            }
+            if (child.mtimeMs > 0 && (subtreeEarliestMtimeMs === 0 || child.mtimeMs < subtreeEarliestMtimeMs)) {
+                subtreeEarliestMtimeMs = child.mtimeMs;
             }
         }
 
-        node.descendantCount = descendantCount;
-        node.branchCount = branchCount;
-        node.checkpointCount = checkpointCount;
-        node.subtreeLatestMs = subtreeLatestMs;
-        node.subtreeLatestMtimeMs = subtreeLatestMtimeMs;
-        node.subtreeEarliestMs = subtreeEarliestMs;
-        node.subtreeEarliestMtimeMs = subtreeEarliestMtimeMs;
+        root.descendantCount = root.children.length;
+        root.branchCount = branchCount;
+        root.checkpointCount = checkpointCount;
+        root.subtreeLatestMs = subtreeLatestMs;
+        root.subtreeLatestMtimeMs = subtreeLatestMtimeMs;
+        root.subtreeEarliestMs = subtreeEarliestMs;
+        root.subtreeEarliestMtimeMs = subtreeEarliestMtimeMs;
     }
 
     sortChatHistoryTree(roots, sortOrder);
@@ -361,59 +390,49 @@ export function flattenVisibleTree(roots, {
 } = {}) {
     /** @type {VisibleTreeEntry[]} */
     const entries = [];
-    /** @type {({ kind: 'node', node: ChatHistoryTreeNode } | { kind: 'show_more', entry: VisibleTreeShowMoreEntry })[]} */
-    const stack = [];
 
-    for (let i = roots.length - 1; i >= 0; i--) {
-        stack.push({ kind: 'node', node: roots[i] });
-    }
-
-    while (stack.length > 0) {
-        const task = stack.pop();
-        if (task.kind === 'show_more') {
-            entries.push(task.entry);
-            continue;
-        }
-
-        const node = task.node;
-        const hasChildren = node.children.length > 0;
-        const isExpanded = hasChildren && !collapsedParents.has(node.fileName) && (
+    for (let r = 0; r < roots.length; r++) {
+        const root = roots[r];
+        const hasChildren = root.children.length > 0;
+        const isExpanded = hasChildren && !collapsedParents.has(root.fileName) && (
             expandAllActive
-            || expandedParents.has(node.fileName)
-            || autoExpandSet.has(node.fileName)
+            || expandedParents.has(root.fileName)
+            || autoExpandSet.has(root.fileName)
             || isSearching
         );
-        const containsCurrentChat = hasChildren && activeAncestorSet.has(node.fileName);
+        const containsCurrentChat = hasChildren && activeAncestorSet.has(root.fileName);
 
         entries.push({
             type: 'node',
-            node,
-            visualDepth: Math.min(node.depth, MAX_VISUAL_TREE_DEPTH),
+            node: root,
+            visualDepth: 0,
             isExpanded,
             containsCurrentChat,
         });
 
         if (isExpanded) {
-            const rawLimit = childLimits.get(node.fileName) ?? defaultChildPageSize;
-            const visibleCount = Math.min(rawLimit, node.children.length);
-            const remaining = node.children.length - visibleCount;
-
-            if (remaining > 0) {
-                stack.push({
-                    kind: 'show_more',
-                    entry: {
-                        type: 'show_more',
-                        parentNode: node,
-                        visualDepth: Math.min(node.depth + 1, MAX_VISUAL_TREE_DEPTH),
-                        shownCount: visibleCount,
-                        remainingCount: remaining,
-                        nextStep: Math.min(defaultChildPageSize, remaining),
-                    },
+            const rawLimit = childLimits.get(root.fileName) ?? defaultChildPageSize;
+            const visibleCount = Math.min(rawLimit, root.children.length);
+            for (let c = 0; c < visibleCount; c++) {
+                entries.push({
+                    type: 'node',
+                    node: root.children[c],
+                    visualDepth: 1,
+                    isExpanded: false,
+                    containsCurrentChat: false,
                 });
             }
 
-            for (let i = visibleCount - 1; i >= 0; i--) {
-                stack.push({ kind: 'node', node: node.children[i] });
+            const remaining = root.children.length - visibleCount;
+            if (remaining > 0) {
+                entries.push({
+                    type: 'show_more',
+                    parentNode: root,
+                    visualDepth: 1,
+                    shownCount: visibleCount,
+                    remainingCount: remaining,
+                    nextStep: Math.min(defaultChildPageSize, remaining),
+                });
             }
         }
     }
@@ -422,7 +441,7 @@ export function flattenVisibleTree(roots, {
 }
 
 /**
- * Returns the ancestor filenames of a chat in the tree, ordered from top-most root down to direct parent.
+ * Returns the ancestor filenames of a chat in the tree (empty for roots, `[rootName]` for grouped branches/checkpoints).
  * @param {Map<string, ChatHistoryTreeNode>} nodeByName Tree node lookup map
  * @param {string} fileName Target chat filename
  * @returns {string[]}
@@ -447,7 +466,7 @@ export function getAncestorFileNames(nodeByName, fileName) {
 }
 
 /**
- * Checks whether any descendant of `node` (excluding `node` itself) matches `targetFileName`.
+ * Checks whether any grouped branch/checkpoint under `node` matches `targetFileName`.
  * @param {ChatHistoryTreeNode} node Parent node to inspect
  * @param {string} targetFileName Target chat filename
  * @returns {boolean}
@@ -456,14 +475,9 @@ export function subtreeContainsChat(node, targetFileName) {
     if (!targetFileName || !node?.children?.length) {
         return false;
     }
-    const stack = [...node.children];
-    while (stack.length > 0) {
-        const current = stack.pop();
-        if (current.fileName === targetFileName) {
+    for (let i = 0; i < node.children.length; i++) {
+        if (node.children[i].fileName === targetFileName) {
             return true;
-        }
-        for (let i = 0; i < current.children.length; i++) {
-            stack.push(current.children[i]);
         }
     }
     return false;

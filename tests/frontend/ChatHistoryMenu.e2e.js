@@ -68,6 +68,15 @@ test.describe('Chat history', () => {
                 tags: [],
             },
             {
+                file_name: 'Main Story - Branch #1 - Checkpoint #1',
+                file_size: '15 KB',
+                message_count: 25,
+                last_mes: '2026-01-16T09:00:00.000Z',
+                preview_message: 'Checkpoint created from branch 1',
+                main_chat: 'Main Story - Branch #1',
+                tags: [],
+            },
+            {
                 file_name: 'Main Story - Branch #1',
                 file_size: '14 KB',
                 message_count: 24,
@@ -142,25 +151,31 @@ test.describe('Chat history', () => {
         await expect(currentSection.locator('.select_chat_quick_filename')).toHaveText('Side Quest - Branch #1');
         await expect(currentSection.locator('.select_chat_quick_parent')).toContainText('Side Quest');
 
-        // Recent Messages section shows the chat with the newest message first (Main Story - Branch #1) and excludes current chat
+        // Recent Messages section shows the chat with the newest message first (branch-of-branch checkpoint) and excludes current chat
         const recentItems = page.locator('#select_chat_div .select_chat_recent_section .select_chat_quick_item');
-        await expect(recentItems).toHaveCount(4);
-        await expect(recentItems.first().locator('.select_chat_quick_filename')).toHaveText('Main Story - Branch #1');
+        await expect(recentItems).toHaveCount(5);
+        await expect(recentItems.first().locator('.select_chat_quick_filename')).toHaveText('Main Story - Branch #1 - Checkpoint #1');
 
-        // Main Story has 1 branch and 1 checkpoint, collapsed by default
+        // Main Story groups all branches & checkpoints (including branch-of-branch) cleanly at depth 1, collapsed by default
         const mainStoryNode = page.locator('#select_chat_div .select_chat_tree_node[data-file-name="Main Story"]');
         const mainStoryToggle = mainStoryNode.locator('.select_chat_branch_toggle');
         const mainStoryChildren = page.locator('#select_chat_div .select_chat_tree_node[data-parent="Main Story"]');
-        await expect(mainStoryToggle).toContainText('1 branch, 1 checkpoint');
+        await expect(mainStoryToggle).toContainText('1 branch, 2 checkpoints');
         await expect(mainStoryChildren).toHaveCount(0);
 
-        // Clicking the toggle expands Main Story's branch & checkpoint
+        // Clicking the toggle once reveals all 3 descendants with newest first and a clickable lineage link on the sub-branch
         await mainStoryToggle.click();
-        await expect(mainStoryChildren).toHaveCount(2);
+        await expect(mainStoryChildren).toHaveCount(3);
         await expect(mainStoryChildren.locator('.select_chat_block_filename')).toHaveText([
+            'Main Story - Branch #1 - Checkpoint #1',
             'Main Story - Branch #1',
             'Main Story - Checkpoint #1',
         ]);
+        const lineageLink = mainStoryChildren.first().locator('.select_chat_lineage_link');
+        await expect(lineageLink).toBeVisible();
+        await expect(lineageLink).toContainText('Branch #1');
+        await lineageLink.click();
+        await expect(page.locator('#shadow_select_chat_popup')).toBeVisible();
 
         // Reversible sort button switches between Newest first and Oldest first
         const sortBtn = page.locator('#select_chat_div .select_chat_tree_sort_toggle');
@@ -170,6 +185,7 @@ test.describe('Chat history', () => {
         await expect(mainStoryChildren.locator('.select_chat_block_filename')).toHaveText([
             'Main Story - Checkpoint #1',
             'Main Story - Branch #1',
+            'Main Story - Branch #1 - Checkpoint #1',
         ]);
         await sortBtn.click();
         await expect(sortBtn).toHaveAttribute('data-sort-order', 'newest');
@@ -185,7 +201,7 @@ test.describe('Chat history', () => {
 
         await recentItems.first().locator('.select_chat_quick_locate').click();
         await expect(page.locator('#shadow_select_chat_popup')).toBeVisible();
-        await expect(mainStoryChildren).toHaveCount(2);
+        await expect(mainStoryChildren).toHaveCount(3);
 
         // Recent Messages section itself can be collapsed and expanded
         const recentList = page.locator('#select_chat_div .select_chat_recent_list');
@@ -195,14 +211,14 @@ test.describe('Chat history', () => {
         await expect(recentList).toBeVisible();
 
         await page.locator('#select_chat_div .select_chat_tree_expand_all').click();
-        await expect(mainStoryChildren).toHaveCount(2);
+        await expect(mainStoryChildren).toHaveCount(3);
         await expect(sideQuestChildren).toHaveCount(1);
 
         // Searching hides Current Chat / Recent Messages and shows matching chats
         await page.locator('#select_chat_search').fill('Checkpoint');
         await expect(page.locator('#select_chat_div .select_chat_current_section')).toHaveCount(0);
         await expect(page.locator('#select_chat_div .select_chat_recent_section')).toHaveCount(0);
-        await expect(page.locator('#select_chat_div .select_chat_block')).toHaveCount(1);
+        await expect(page.locator('#select_chat_div .select_chat_block')).toHaveCount(2);
         await page.locator('#select_chat_search').fill('');
         await expect(currentSection).toBeVisible();
 
@@ -259,6 +275,8 @@ test.describe('Chat history', () => {
             });
             for (let b = 0; b < BRANCHES_PER_ROOT; b++) {
                 const branchMs = Date.UTC(2026, 1, 1, r, b);
+                // Chain branches-of-branches (Branch #1 -> Branch #2 -> ... -> Branch #100), matching real ST branching
+                const parentName = b === 0 ? rootName : `${rootName} - Branch #${b}`;
                 mockChats.push({
                     file_name: `${rootName} - Branch #${b + 1}`,
                     file_size: '10 KB',
@@ -267,7 +285,7 @@ test.describe('Chat history', () => {
                     last_mes_ms: branchMs,
                     mtime_ms: branchMs,
                     preview_message: `${rootName} branch ${b + 1}`,
-                    main_chat: rootName,
+                    main_chat: parentName,
                     tags: [],
                 });
             }
