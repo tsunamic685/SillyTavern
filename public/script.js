@@ -8655,6 +8655,29 @@ function getChatHistoryLimit() {
 export async function displayPastChats(hightlightNames = [], { onFirstRender = null } = {}) {
     $('#select_chat_div').empty();
     $('#select_chat_search').val('').off('input');
+    const syntaxHelpPanel = $('#select_chat_search_syntax_help');
+    const syntaxHelpToggle = $('#select_chat_search_help');
+    syntaxHelpPanel.prop('hidden', true);
+    syntaxHelpToggle.removeClass('active').attr('aria-expanded', 'false');
+
+    syntaxHelpToggle.off('click').on('click', function () {
+        const isHidden = syntaxHelpPanel.prop('hidden');
+        syntaxHelpPanel.prop('hidden', !isHidden);
+        syntaxHelpToggle.toggleClass('active', isHidden).attr('aria-expanded', String(isHidden));
+    });
+
+    syntaxHelpPanel.off('click', '.select_chat_syntax_chip').on('click', '.select_chat_syntax_chip', function () {
+        const token = String($(this).data('syntax') ?? '');
+        const searchInput = /** @type {HTMLInputElement|null} */ (document.getElementById('select_chat_search'));
+        if (!token || !searchInput) {
+            return;
+        }
+        const currentValue = searchInput.value;
+        const prefix = currentValue.length > 0 && !/\s$/.test(currentValue) ? `${currentValue} ` : currentValue;
+        searchInput.value = `${prefix}${token}`;
+        searchInput.focus();
+        searchInput.setSelectionRange(searchInput.value.length, searchInput.value.length);
+    });
 
     const chatDetails = getCurrentChatDetails();
     const currentChat = chatDetails.sessionName;
@@ -8768,6 +8791,7 @@ async function displayChats(searchQuery, currentChat, displayName, avatarImg, se
                 query: searchQuery,
                 avatar_url: avatarUrl,
                 group_id: selected_group || null,
+                tz_offset: new Date().getTimezoneOffset(),
                 // Ask for one extra chat to know whether there are more to load
                 limit: count > 0 ? count + 1 : undefined,
                 current_chat: count > 0 ? currentChat : undefined,
@@ -8881,6 +8905,8 @@ async function displayChats(searchQuery, currentChat, displayName, avatarImg, se
 
         if (isPartial) {
             chatListElement.append('<div class="select_chat_loading"><i class="fa-solid fa-spinner fa-spin-pulse"></i></div>');
+        } else if (items.length === 0 && searchQuery.trim().length > 0) {
+            chatListElement.append($('<div class="select_chat_empty"></div>').text(t`No matching chats found.`));
         } else if (hasMore && typeof onLoadMore === 'function') {
             const loadMoreButton = $('<div class="menu_button menu_button_icon select_chat_load_more"></div>');
             loadMoreButton.append('<i class="fa-solid fa-angles-down"></i>');
