@@ -375,6 +375,8 @@ async function checkChatIntegrity(filePath, integritySlug) {
  * @property {number} [chat_items] - The number of chat items in the file
  * @property {string} [mes] - The last message in the chat
  * @property {number|string} [last_mes] - The timestamp of the last message
+ * @property {number} [updated_ms] - Parsed epoch ms of the last message
+ * @property {number} [mtime_ms] - File modification time in epoch ms
  * @property {object} [chat_metadata] - Additional chat metadata
  * @property {string} [main_chat] - Parent chat name if this chat is a branch or checkpoint
  * @property {boolean} [match] - Whether the chat matches the search criteria
@@ -1912,6 +1914,8 @@ export async function getChatInfo(pathToFile, additionalData = {}, withMetadata 
         chat_items: 0,
         mes: '[The chat is empty]',
         last_mes: stats.mtimeMs,
+        updated_ms: stats.mtimeMs,
+        mtime_ms: stats.mtimeMs,
         tags: [],
         main_chat: '',
         ...additionalData,
@@ -1946,6 +1950,8 @@ export async function getChatInfo(pathToFile, additionalData = {}, withMetadata 
             chatData.chat_items = summary.chat_items;
             chatData.mes = summary.mes;
             chatData.last_mes = summary.last_mes;
+            chatData.updated_ms = summary.updatedMs;
+            chatData.mtime_ms = summary.mtimeMs;
             chatData.tags = summary.tags;
             chatData.main_chat = summary.mainChat || '';
             chatData.match = hasMatcher ? matchRank > 0 : true;
@@ -2864,6 +2870,8 @@ router.post('/search', validateAvatarUrlMiddleware, async function (request, res
          * @property {string} [file_size] - The size of the chat file in a human-readable format
          * @property {number} [message_count] - The number of messages in the chat
          * @property {number|string} [last_mes] - The timestamp of the last message
+         * @property {number} [last_mes_ms] - Parsed epoch ms of the last message
+         * @property {number} [mtime_ms] - File modification time in epoch ms
          * @property {string} [preview_message] - A preview of the last message
          * @property {string[]} [tags] - Chat tags
          * @property {string} [main_chat] - Parent chat name if this chat is a branch or checkpoint
@@ -3010,6 +3018,8 @@ router.post('/search', validateAvatarUrlMiddleware, async function (request, res
                     file_size: chatInfo.file_size,
                     message_count: chatInfo.chat_items,
                     last_mes: chatInfo.last_mes,
+                    last_mes_ms: chatInfo.updated_ms ?? 0,
+                    mtime_ms: chatInfo.mtime_ms ?? 0,
                     preview_message: getPreviewMessage(chatInfo.mes),
                     tags: chatInfo.tags ?? [],
                     main_chat: chatInfo.main_chat ?? '',
