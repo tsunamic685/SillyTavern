@@ -376,6 +376,7 @@ async function checkChatIntegrity(filePath, integritySlug) {
  * @property {string} [mes] - The last message in the chat
  * @property {number|string} [last_mes] - The timestamp of the last message
  * @property {object} [chat_metadata] - Additional chat metadata
+ * @property {string} [main_chat] - Parent chat name if this chat is a branch or checkpoint
  * @property {boolean} [match] - Whether the chat matches the search criteria
  * @property {number} [match_rank] - With a text query, the rank of the chat's best message (see {@link ChatTextQuery})
  */
@@ -1912,6 +1913,7 @@ export async function getChatInfo(pathToFile, additionalData = {}, withMetadata 
         mes: '[The chat is empty]',
         last_mes: stats.mtimeMs,
         tags: [],
+        main_chat: '',
         ...additionalData,
     };
 
@@ -1945,6 +1947,7 @@ export async function getChatInfo(pathToFile, additionalData = {}, withMetadata 
             chatData.mes = summary.mes;
             chatData.last_mes = summary.last_mes;
             chatData.tags = summary.tags;
+            chatData.main_chat = summary.mainChat || '';
             chatData.match = hasMatcher ? matchRank > 0 : true;
             if (textQuery || syntaxQuery) {
                 chatData.match_rank = matchRank;
@@ -2862,6 +2865,8 @@ router.post('/search', validateAvatarUrlMiddleware, async function (request, res
          * @property {number} [message_count] - The number of messages in the chat
          * @property {number|string} [last_mes] - The timestamp of the last message
          * @property {string} [preview_message] - A preview of the last message
+         * @property {string[]} [tags] - Chat tags
+         * @property {string} [main_chat] - Parent chat name if this chat is a branch or checkpoint
          */
 
         // Parse optional chat search syntax (char:, persona:, from:, after:, before:, created:, updated:, name:, messages:, -exclusions)
@@ -3007,6 +3012,7 @@ router.post('/search', validateAvatarUrlMiddleware, async function (request, res
                     last_mes: chatInfo.last_mes,
                     preview_message: getPreviewMessage(chatInfo.mes),
                     tags: chatInfo.tags ?? [],
+                    main_chat: chatInfo.main_chat ?? '',
                 };
                 for (let r = minRank; r <= rank; r++) {
                     if (!hasLimit || resultsByRank[r].length < limit) {
