@@ -22,6 +22,7 @@ const interactableSelectors = [
     '.avatar_load_preview', // Char display avatar selection
     '.bg_tabs_list .bg_tab_button', // Background tabs
     '.select_chat_block', // The blocks to select a past chat in the past chats menu
+    '.select_chat_block .manageChatTagsButton', // Manage chat tags button in the past chats menu
     '.select_chat_block .exportRawChatButton', // Export raw chat button in the past chats menu
     '.select_chat_block .exportChatButton', // Export chat button in the past chats menu
     '.select_chat_block .PastChat_cross', // Delete chat button in the past chats menu

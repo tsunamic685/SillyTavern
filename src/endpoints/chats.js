@@ -22,7 +22,9 @@ import {
     loadPersonaRegistry,
     matchesParticipantFilters,
     matchesRangeFilter,
+    matchesTagFilters,
     messageMatchesSpeaker,
+    normalizeChatTags,
     parseChatSearchQuery,
     parseChatTimestampMs,
 } from '../chat-search-syntax.js';
@@ -865,12 +867,15 @@ function matchesFileNameSyntax(fileId, syntaxQuery) {
 }
 
 /**
- * Checks whether a chat's summary timestamps and message count satisfy `created`, `updated`, and `messages` filters.
- * @param {{ createdMs: number, updatedMs: number, chat_items: number }} summary Chat summary fields
+ * Checks whether a chat's summary timestamps, tags, and message count satisfy `created`, `updated`, `messages`, `tag`, and `has:tag` filters.
+ * @param {{ createdMs: number, updatedMs: number, chat_items: number, tags?: string[] }} summary Chat summary fields
  * @param {CompiledChatSearch} syntaxQuery Compiled syntax search
  * @returns {boolean}
  */
 function matchesSummarySyntax(summary, syntaxQuery) {
+    if (!matchesTagFilters(summary.tags, syntaxQuery.parsed)) {
+        return false;
+    }
     for (const filter of syntaxQuery.parsed.created) {
         if (!matchesRangeFilter(summary.createdMs, filter)) {
             return false;
@@ -910,6 +915,7 @@ function getFallbackCreatedMs(stats) {
  * @property {number|string} last_mes - The timestamp of the last message
  * @property {number} createdMs - Creation timestamp in epoch ms
  * @property {number} updatedMs - Last message / modification timestamp in epoch ms
+ * @property {string[]} tags - Normalized chat tags from `chat_metadata.tags`
  * @property {boolean} hasLastLine - Whether the file ended with a non-empty line
  */
 
@@ -1188,6 +1194,7 @@ function createChatSummary(pathToFile, stats, lineCount, lastLine, firstLine = u
         last_mes: stats.mtimeMs,
         createdMs,
         updatedMs: stats.mtimeMs,
+        tags: normalizeChatTags(headerData?.chat_metadata?.tags),
         hasLastLine: !!lastLine,
     };
 
@@ -1898,12 +1905,13 @@ export async function getChatInfo(pathToFile, additionalData = {}, withMetadata 
         chat_items: 0,
         mes: '[The chat is empty]',
         last_mes: stats.mtimeMs,
+        tags: [],
         ...additionalData,
     };
 
     if (stats.size === 0) {
         if (syntaxQuery) {
-            const emptySummary = { createdMs: getFallbackCreatedMs(stats), updatedMs: stats.mtimeMs, chat_items: 0 };
+            const emptySummary = { createdMs: getFallbackCreatedMs(stats), updatedMs: stats.mtimeMs, chat_items: 0, tags: [] };
             const emptyParticipants = finalizeParticipants(createParticipantAccumulator());
             const filtersMatched = matchesSummarySyntax(emptySummary, syntaxQuery)
                 && matchesParticipantFilters(emptyParticipants, syntaxQuery.parsed, syntaxQuery.personaRegistry);
@@ -1930,6 +1938,7 @@ export async function getChatInfo(pathToFile, additionalData = {}, withMetadata 
             chatData.chat_items = summary.chat_items;
             chatData.mes = summary.mes;
             chatData.last_mes = summary.last_mes;
+            chatData.tags = summary.tags;
             chatData.match = hasMatcher ? matchRank > 0 : true;
             if (textQuery || syntaxQuery) {
                 chatData.match_rank = matchRank;
@@ -2991,6 +3000,7 @@ router.post('/search', validateAvatarUrlMiddleware, async function (request, res
                     message_count: chatInfo.chat_items,
                     last_mes: chatInfo.last_mes,
                     preview_message: getPreviewMessage(chatInfo.mes),
+                    tags: chatInfo.tags ?? [],
                 };
                 for (let r = minRank; r <= rank; r++) {
                     if (!hasLimit || resultsByRank[r].length < limit) {
@@ -3007,6 +3017,109 @@ router.post('/search', validateAvatarUrlMiddleware, async function (request, res
     } catch (error) {
         console.error('Chat search error:', error);
         return response.status(500).json({ error: 'Search failed' });
+    }
+});
+
+/**
+ * Updates `chat_metadata.tags` on line 0 of a chat JSONL file while preserving all message lines untouched.
+ * @param {string} chatFilePath Full path to the `.jsonl` chat file
+ * @param {string[]} tags Normalized tags to store
+ * @returns {boolean} True if updated, false if header could not be parsed as an object
+ */
+function updateChatFileTags(chatFilePath, tags) {
+    const raw = fs.readFileSync(chatFilePath, 'utf8');
+    if (raw.length === 0) {
+        const header = {
+            chat_metadata: tags.length > 0 ? { tags } : {},
+            user_name: 'unused',
+            character_name: 'unused',
+        };
+        writeFileAtomicSync(chatFilePath, JSON.stringify(header), 'utf8');
+        invalidateChatCache(chatFilePath);
+        return true;
+    }
+
+    const lfIndex = raw.indexOf('\n');
+    const crIndex = raw.indexOf('\r');
+    const firstBreak = lfIndex === -1 ? crIndex : (crIndex === -1 ? lfIndex : Math.min(lfIndex, crIndex));
+    const firstLine = firstBreak === -1 ? raw : raw.slice(0, firstBreak);
+    const rest = firstBreak === -1 ? '' : raw.slice(firstBreak);
+
+    const parsedHeader = tryParse(firstLine);
+    if (!parsedHeader || typeof parsedHeader !== 'object' || Array.isArray(parsedHeader)) {
+        return false;
+    }
+
+    const isHeaderObject = Object.hasOwn(parsedHeader, 'chat_metadata')
+        || Object.hasOwn(parsedHeader, 'user_name')
+        || Object.hasOwn(parsedHeader, 'character_name');
+
+    if (isHeaderObject) {
+        const metadata = (parsedHeader.chat_metadata && typeof parsedHeader.chat_metadata === 'object' && !Array.isArray(parsedHeader.chat_metadata))
+            ? { ...parsedHeader.chat_metadata }
+            : {};
+        if (tags.length > 0) {
+            metadata.tags = tags;
+        } else {
+            delete metadata.tags;
+        }
+        const updatedHeader = { ...parsedHeader, chat_metadata: metadata };
+        writeFileAtomicSync(chatFilePath, `${JSON.stringify(updatedHeader)}${rest}`, 'utf8');
+    } else {
+        // Legacy headerless chat: prepend a valid header line
+        const newHeader = {
+            chat_metadata: tags.length > 0 ? { tags } : {},
+            user_name: 'unused',
+            character_name: 'unused',
+        };
+        writeFileAtomicSync(chatFilePath, `${JSON.stringify(newHeader)}\n${raw}`, 'utf8');
+    }
+
+    invalidateChatCache(chatFilePath);
+    return true;
+}
+
+router.post('/tags', validateAvatarUrlMiddleware, function (request, response) {
+    try {
+        const { avatar_url, group_id, is_group, file_name, tags } = request.body || {};
+        const isGroup = Boolean(is_group || group_id);
+
+        if (typeof file_name !== 'string' || !file_name.trim() || !Array.isArray(tags)) {
+            return response.status(400).json({ error: 'Invalid file_name or tags' });
+        }
+
+        if (!isGroup && (typeof avatar_url !== 'string' || !avatar_url.trim())) {
+            return response.status(400).json({ error: 'Missing avatar_url' });
+        }
+
+        const chatFileName = file_name.endsWith('.jsonl') ? file_name : `${file_name}.jsonl`;
+        const baseDir = isGroup
+            ? request.user.directories.groupChats
+            : path.join(request.user.directories.chats, String(avatar_url).replace('.png', ''));
+
+        if (!isGroup && !isPathUnderParent(request.user.directories.chats, baseDir)) {
+            return response.sendStatus(400);
+        }
+
+        const chatFilePath = path.join(baseDir, sanitize(chatFileName));
+        const parentBoundary = isGroup ? request.user.directories.groupChats : request.user.directories.chats;
+        if (!isPathUnderParent(parentBoundary, chatFilePath)) {
+            return response.sendStatus(400);
+        }
+
+        if (!fs.existsSync(chatFilePath)) {
+            return response.status(404).json({ error: 'Chat file not found' });
+        }
+
+        const normalizedTags = normalizeChatTags(tags);
+        if (!updateChatFileTags(chatFilePath, normalizedTags)) {
+            return response.status(400).json({ error: 'Invalid chat header' });
+        }
+
+        return response.json({ ok: true, tags: normalizedTags });
+    } catch (error) {
+        console.error('Error updating chat tags:', error);
+        return response.status(500).json({ error: 'Failed to update chat tags' });
     }
 });
 

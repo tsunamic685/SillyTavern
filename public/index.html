@@ -6815,7 +6815,7 @@
                         <option value="500">500</option>
                         <option value="0" data-i18n="All">All</option>
                     </select>
-                    <input type="search" id="select_chat_search" class="text_pole flex1" data-i18n="[placeholder]Search...;[title]Search messages, chat names, or filter with char:, persona:, from:, after:, before:, created:, updated:, name:, messages:, -exclude" placeholder="Search..." title="Search messages, chat names, or filter with char:, persona:, from:, after:, before:, created:, updated:, name:, messages:, -exclude" autocomplete="off">
+                    <input type="search" id="select_chat_search" class="text_pole flex1" data-i18n="[placeholder]Search...;[title]Search messages, chat names, or filter with tag:, has:tag, char:, persona:, from:, after:, before:, created:, updated:, name:, messages:, -exclude" placeholder="Search..." title="Search messages, chat names, or filter with tag:, has:tag, char:, persona:, from:, after:, before:, created:, updated:, name:, messages:, -exclude" autocomplete="off">
                     <button type="button" id="select_chat_search_help" class="menu_button menu_button_icon" aria-expanded="false" aria-controls="select_chat_search_syntax_help" title="Search syntax filters" data-i18n="[title]Search syntax filters">
                         <i class="fa-solid fa-sliders"></i>
                     </button>
@@ -6823,6 +6823,14 @@
                 </div>
                 <div id="select_chat_search_syntax_help" class="select_chat_search_syntax_help" hidden>
                     <div class="select_chat_syntax_grid">
+                        <button type="button" class="select_chat_syntax_chip" data-syntax="tag:">
+                            <code>tag:name</code>
+                            <span data-i18n="Chat tag">Chat tag</span>
+                        </button>
+                        <button type="button" class="select_chat_syntax_chip" data-syntax="has:tag">
+                            <code>has:tag</code>
+                            <span data-i18n="Has any tag">Has any tag</span>
+                        </button>
                         <button type="button" class="select_chat_syntax_chip" data-syntax="char:">
                             <code>char:name</code>
                             <span data-i18n="Character in chat">Character in chat</span>
@@ -6962,11 +6970,20 @@
                                 <small class="chat_messages_num select_chat_block_filename_item"></small>
                             </div>
                             <div class="select_chat_actions flex-container gap10px">
+                                <div title="Manage chat tags" class="manageChatTagsButton opacity50p hoverglow fa-solid fa-tags" data-i18n="[title]Manage chat tags"></div>
                                 <div title="Export JSONL chat file" data-format="jsonl" class="exportRawChatButton opacity50p hoverglow fa-solid fa-file-export" data-i18n="[title]Export JSONL chat file"></div>
                                 <div title="Download chat as plain text document" data-format="txt" class="exportChatButton opacity50p hoverglow fa-solid fa-file-lines" data-i18n="[title]Download chat as plain text document"></div>
                                 <div title="Delete chat file" file_name="" class="PastChat_cross opacity50p hoverglow fa-solid fa-skull" data-i18n="[title]Delete chat file"></div>
                             </div>
                         </div>
+                    </div>
+                    <div class="select_chat_tags" hidden></div>
+                    <div class="select_chat_tag_editor" hidden>
+                        <div class="select_chat_tag_editor_controls flex-container alignitemscenter">
+                            <input type="text" class="text_pole select_chat_tag_input flex1" maxlength="64" data-i18n="[placeholder]Create or add tag..." placeholder="Create or add tag..." autocomplete="off">
+                            <button type="button" class="menu_button select_chat_tag_add_btn" data-i18n="Add">Add</button>
+                        </div>
+                        <div class="select_chat_tag_suggestions"></div>
                     </div>
                     <div class="select_chat_block_mes"></div>
                 </div>

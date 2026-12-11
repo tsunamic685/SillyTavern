@@ -25,9 +25,15 @@ const FILTER_ALIASES = Object.freeze({
     'updated-before': 'updated-before',
     name: 'name',
     title: 'name',
+    tag: 'tag',
+    tags: 'tag',
+    has: 'has',
     messages: 'messages',
     msgs: 'messages',
 });
+
+export const MAX_CHAT_TAG_LENGTH = 64;
+export const MAX_CHAT_TAGS_PER_CHAT = 100;
 
 const MONTH_NAMES = Object.freeze({
     jan: 1, january: 1,
@@ -47,10 +53,11 @@ const MONTH_NAMES = Object.freeze({
 const AVATAR_EXT_REGEX = /\.(png|jpe?g|webp|gif|avif)$/i;
 
 /**
- * A string filter term (e.g. `char:Alice`, `-persona:"Sir Arthur"`).
+ * A string filter term (e.g. `char:Alice`, `-persona:"Sir Arthur"`, `tag:="Act 1"`).
  * @typedef {object} StringFilter
  * @property {string} value Lowercase filter value
  * @property {boolean} negated Whether the filter is negated with `-`
+ * @property {boolean} [exact] Whether the filter requires an exact match instead of substring match
  */
 
 /**
@@ -73,6 +80,8 @@ const AVATAR_EXT_REGEX = /\.(png|jpe?g|webp|gif|avif)$/i;
  * @property {StringFilter[]} personas `persona:` filters
  * @property {StringFilter[]} speakers `from:` / `speaker:` filters
  * @property {StringFilter[]} names `name:` / `title:` filters
+ * @property {StringFilter[]} tags `tag:` / `tags:` filters
+ * @property {StringFilter[]} has `has:` filters (e.g. `has:tag`, `-has:tag`)
  * @property {RangeFilter[]} created Creation date filters (`after:`, `before:`, `since:`, `on:`, `during:`, `created:`)
  * @property {RangeFilter[]} updated Last-message/updated date filters (`updated:`, `modified:`, `updated-after:`, `updated-before:`)
  * @property {RangeFilter[]} messages Message count filters (`messages:`, `msgs:`)
@@ -542,6 +551,8 @@ export function parseChatSearchQuery(rawQuery, { now = Date.now(), tzOffsetMinut
         personas: [],
         speakers: [],
         names: [],
+        tags: [],
+        has: [],
         created: [],
         updated: [],
         messages: [],
@@ -574,6 +585,12 @@ export function parseChatSearchQuery(rawQuery, { now = Date.now(), tzOffsetMinut
                 result.hasSyntax = true;
                 i += filterHeader[0].length;
 
+                let exact = false;
+                if (canonical === 'tag' && i < input.length && input[i] === '=') {
+                    exact = true;
+                    i++;
+                }
+
                 let rawValue = '';
                 if (i < input.length && (input[i] === '"' || input[i] === '\'')) {
                     const quoted = readQuotedString(input, i);
@@ -601,6 +618,15 @@ export function parseChatSearchQuery(rawQuery, { now = Date.now(), tzOffsetMinut
                     result.speakers.push({ value: trimmedValue.toLowerCase(), negated });
                 } else if (canonical === 'name') {
                     result.names.push({ value: trimmedValue.toLowerCase(), negated });
+                } else if (canonical === 'tag') {
+                    result.tags.push({ value: trimmedValue.toLowerCase(), negated, exact });
+                } else if (canonical === 'has') {
+                    const hasValue = trimmedValue.toLowerCase();
+                    if (hasValue === 'tag' || hasValue === 'tags') {
+                        result.has.push({ value: 'tag', negated });
+                    } else {
+                        result.invalid = true;
+                    }
                 } else if (canonical === 'messages') {
                     const parsed = parseNumberFilter(trimmedValue, negated);
                     if (parsed) {
@@ -1097,3 +1123,75 @@ export async function loadPersonaRegistry(userRootDir) {
     }
     return registry;
 }
+
+/**
+ * Normalizes a list of chat tag names: trims whitespace, strips control characters,
+ * enforces length and count limits, and deduplicates case-insensitively while preserving casing.
+ * @param {any} rawTags Raw tags value from chat metadata or API input
+ * @returns {string[]}
+ */
+export function normalizeChatTags(rawTags) {
+    if (!Array.isArray(rawTags)) {
+        return [];
+    }
+    /** @type {string[]} */
+    const normalized = [];
+    const seen = new Set();
+
+    for (const item of rawTags) {
+        if (typeof item !== 'string') {
+            continue;
+        }
+        const cleaned = item.replace(/[\r\n\0]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, MAX_CHAT_TAG_LENGTH);
+        if (!cleaned) {
+            continue;
+        }
+        const key = cleaned.toLowerCase();
+        if (seen.has(key)) {
+            continue;
+        }
+        seen.add(key);
+        normalized.push(cleaned);
+        if (normalized.length >= MAX_CHAT_TAGS_PER_CHAT) {
+            break;
+        }
+    }
+
+    return normalized;
+}
+
+/**
+ * Checks whether a chat's tags satisfy all `tag:` and `has:tag` filters in a parsed search query.
+ * @param {string[]|null|undefined} chatTags Chat tags
+ * @param {ParsedChatSearchQuery} parsed Parsed search query
+ * @returns {boolean}
+ */
+export function matchesTagFilters(chatTags, parsed) {
+    const tags = Array.isArray(chatTags) ? chatTags : [];
+
+    for (const filter of parsed.has) {
+        if (filter.value === 'tag') {
+            const hasAny = tags.length > 0;
+            if (filter.negated ? hasAny : !hasAny) {
+                return false;
+            }
+        }
+    }
+
+    if (parsed.tags.length === 0) {
+        return true;
+    }
+
+    const lowerTags = tags.map(tag => tag.toLowerCase());
+    for (const filter of parsed.tags) {
+        const found = filter.exact
+            ? lowerTags.some(tag => tag === filter.value)
+            : lowerTags.some(tag => tag.includes(filter.value));
+        if (filter.negated ? found : !found) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
