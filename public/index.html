@@ -6815,7 +6815,7 @@
                         <option value="500">500</option>
                         <option value="0" data-i18n="All">All</option>
                     </select>
-                    <input type="search" id="select_chat_search" class="text_pole flex1" data-i18n="[placeholder]Search...;[title]Search messages, chat names, or filter with tag:, has:tag, char:, persona:, from:, after:, before:, created:, updated:, name:, messages:, -exclude" placeholder="Search..." title="Search messages, chat names, or filter with tag:, has:tag, char:, persona:, from:, after:, before:, created:, updated:, name:, messages:, -exclude" autocomplete="off">
+                    <input type="search" id="select_chat_search" class="text_pole flex1" data-i18n="[placeholder]Search...;[title]Search messages, chat names, or filter with tag:, has:tag, is:branch, branch:, char:, persona:, from:, after:, before:, created:, updated:, name:, messages:, -exclude" placeholder="Search..." title="Search messages, chat names, or filter with tag:, has:tag, is:branch, branch:, char:, persona:, from:, after:, before:, created:, updated:, name:, messages:, -exclude" autocomplete="off">
                     <button type="button" id="select_chat_search_help" class="menu_button menu_button_icon" aria-expanded="false" aria-controls="select_chat_search_syntax_help" title="Search syntax filters" data-i18n="[title]Search syntax filters">
                         <i class="fa-solid fa-sliders"></i>
                     </button>
@@ -6837,6 +6837,18 @@
                         <button type="button" class="select_chat_syntax_chip" data-syntax="has:tag">
                             <code>has:tag</code>
                             <span data-i18n="Has any tag">Has any tag</span>
+                        </button>
+                        <button type="button" class="select_chat_syntax_chip" data-syntax="is:branch">
+                            <code>is:branch</code>
+                            <span data-i18n="Branch or checkpoint">Branch or checkpoint</span>
+                        </button>
+                        <button type="button" class="select_chat_syntax_chip" data-syntax="-is:branch">
+                            <code>-is:branch</code>
+                            <span data-i18n="Main chats only">Main chats only</span>
+                        </button>
+                        <button type="button" class="select_chat_syntax_chip" data-syntax="branch:">
+                            <code>branch:chat</code>
+                            <span data-i18n="Branch of parent chat">Branch of parent chat</span>
                         </button>
                         <button type="button" class="select_chat_syntax_chip" data-syntax="char:">
                             <code>char:name</code>
@@ -6898,6 +6910,8 @@
                             <option value="after" data-i18n="Created after">Created after</option>
                             <option value="before" data-i18n="Created before">Created before</option>
                             <option value="untagged" data-i18n="Untagged chats">Untagged chats</option>
+                            <option value="main-only" data-i18n="Hide branches &amp; checkpoints">Hide branches &amp; checkpoints</option>
+                            <option value="branches-only" data-i18n="Branches &amp; checkpoints only">Branches &amp; checkpoints only</option>
                             <option value="custom" data-i18n="Custom query">Custom query</option>
                         </select>
                         <input type="text" id="select_chat_filter_value" class="text_pole flex1 margin0" list="select_chat_tag_datalist" data-i18n="[placeholder]Value (e.g. SFW, Sir Arthur)..." placeholder="Value (e.g. SFW, Sir Arthur)..." autocomplete="off">
@@ -6952,6 +6966,8 @@
                                 <button type="button" class="select_chat_rule_preset" data-rule="before:" data-i18n="Created before (before:)">Created before (before:)</button>
                                 <button type="button" class="select_chat_rule_preset" data-rule="after:" data-i18n="Created after (after:)">Created after (after:)</button>
                                 <button type="button" class="select_chat_rule_preset" data-rule="-has:tag" data-i18n="Untagged (-has:tag)">Untagged (-has:tag)</button>
+                                <button type="button" class="select_chat_rule_preset" data-rule="is:branch" data-i18n="Branches (is:branch)">Branches (is:branch)</button>
+                                <button type="button" class="select_chat_rule_preset" data-rule="-is:branch" data-i18n="Main chats (-is:branch)">Main chats (-is:branch)</button>
                                 <button type="button" class="select_chat_rule_preset" data-rule="" data-i18n="All chats">All chats</button>
                             </div>
                         </div>

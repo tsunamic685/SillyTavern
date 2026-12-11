@@ -8969,8 +8969,9 @@ export async function displayPastChats(hightlightNames = [], { onFirstRender = n
         .on('change.chatFilters', '#select_chat_filter_type', function () {
             const type = String($(this).val() ?? 'tag');
             const valInput = $('#select_chat_filter_value');
-            valInput.prop('disabled', type === 'untagged');
-            if (type === 'untagged') {
+            const isValueLess = type === 'untagged' || type === 'main-only' || type === 'branches-only';
+            valInput.prop('disabled', isValueLess);
+            if (isValueLess) {
                 valInput.val('');
             }
         })
@@ -8982,7 +8983,14 @@ export async function displayPastChats(hightlightNames = [], { onFirstRender = n
                 toastr.warning(t`Enter a filter value first.`);
                 return;
             }
-            const label = String($('#select_chat_filter_label').val() ?? '').trim() || (type === 'untagged' ? t`Untagged` : rawValue.trim() || query);
+            const defaultLabel = type === 'untagged'
+                ? t`Untagged`
+                : type === 'main-only'
+                    ? t`Main chats`
+                    : type === 'branches-only'
+                        ? t`Branches & checkpoints`
+                        : rawValue.trim() || query;
+            const label = String($('#select_chat_filter_label').val() ?? '').trim() || defaultLabel;
             const isGlobal = Boolean($('#select_chat_filter_global').prop('checked'));
             createSavedChatFilter({ label, query, enabled: true, scope: isGlobal ? 'global' : scopeKey });
             $('#select_chat_filter_value').val('');

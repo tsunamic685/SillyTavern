@@ -120,7 +120,7 @@ export function parseCommaSeparatedTags(rawInput) {
 
 /**
  * Builds a search syntax filter string from the quick filter builder controls.
- * @param {string} type Filter builder type (`tag`, `exclude-tag`, `persona`, `character`, `after`, `before`, `untagged`, `custom`)
+ * @param {string} type Filter builder type (`tag`, `exclude-tag`, `persona`, `character`, `after`, `before`, `untagged`, `main-only`, `branches-only`, `custom`)
  * @param {string} rawValue User input value
  * @returns {string}
  */
@@ -128,6 +128,12 @@ export function buildFilterQueryFromBuilder(type, rawValue) {
     const value = String(rawValue ?? '').trim();
     if (type === 'untagged') {
         return '-has:tag';
+    }
+    if (type === 'main-only') {
+        return '-is:branch';
+    }
+    if (type === 'branches-only') {
+        return 'is:branch';
     }
     if (!value) {
         return '';
