@@ -156,7 +156,7 @@ async function openSwipePicker(messageId) {
                 'data-swipe-id': index,
             });
 
-            template.find('.renameChatButton, .exportChatButton, .manageChatTagsButton, .select_chat_tags, .select_chat_tag_editor').remove();
+            template.find('.renameChatButton, .exportChatButton, .manageChatTagsButton, .select_chat_tags, .select_chat_tag_editor, .select_chat_bulk_checkbox').remove();
             branchButton
                 .removeAttr('data-format')
                 .attr({

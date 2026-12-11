@@ -3137,6 +3137,260 @@ router.post('/tags', validateAvatarUrlMiddleware, function (request, response) {
     }
 });
 
+/**
+ * Lists all `.jsonl` chat file paths for a character or group.
+ * @param {import('express').Request} request Express request
+ * @param {{ avatar_url?: string|null, group_id?: string|null }} scope Character or group scope
+ * @returns {string[]|null} Array of chat file paths, or null if scope is invalid
+ */
+function listScopedChatFiles(request, { avatar_url, group_id }) {
+    if (group_id) {
+        const groupDir = path.join(request.user.directories.groups);
+        if (!fs.existsSync(groupDir)) {
+            return [];
+        }
+        const groupFiles = fs.readdirSync(groupDir)
+            .filter(file => path.extname(file) === '.json');
+
+        let targetGroup;
+        for (const groupFile of groupFiles) {
+            try {
+                const groupData = JSON.parse(fs.readFileSync(path.join(groupDir, groupFile), 'utf8'));
+                if (groupData.id === group_id) {
+                    targetGroup = groupData;
+                    break;
+                }
+            } catch (error) {
+                console.warn(groupFile, 'group file is corrupted:', error);
+            }
+        }
+
+        if (!Array.isArray(targetGroup?.chats)) {
+            return [];
+        }
+
+        const groupChatsDir = path.join(request.user.directories.groupChats);
+        return targetGroup.chats
+            .map(chatId => path.join(groupChatsDir, sanitize(`${chatId}.jsonl`)))
+            .filter(filePath => isPathUnderParent(groupChatsDir, filePath) && fs.existsSync(filePath));
+    }
+
+    if (typeof avatar_url !== 'string' || !avatar_url.trim()) {
+        return null;
+    }
+
+    const characterName = avatar_url.replace('.png', '');
+    const directoryPath = path.join(request.user.directories.chats, characterName);
+    if (!isPathUnderParent(request.user.directories.chats, directoryPath)) {
+        return null;
+    }
+    if (!fs.existsSync(directoryPath)) {
+        return [];
+    }
+
+    return fs.readdirSync(directoryPath)
+        .filter(file => path.extname(file) === '.jsonl')
+        .map(fileName => path.join(directoryPath, fileName));
+}
+
+/**
+ * Computes the next tag list for a single chat under a bulk tag operation.
+ * Returns null if the chat's tags would not change.
+ * @param {string[]} currentTags Current normalized tags on the chat
+ * @param {{ action: 'add'|'remove'|'rename'|'clear', tags: string[], fromTag: string, toTag: string }} op Bulk operation
+ * @returns {string[]|null}
+ */
+function computeNextTagsForBulk(currentTags, op) {
+    const normalizedCurrent = normalizeChatTags(currentTags);
+
+    if (op.action === 'clear') {
+        return normalizedCurrent.length > 0 ? [] : null;
+    }
+
+    if (op.action === 'add') {
+        const merged = normalizeChatTags([...normalizedCurrent, ...op.tags]);
+        return merged.length !== normalizedCurrent.length ? merged : null;
+    }
+
+    if (op.action === 'remove') {
+        const removeSet = new Set(op.tags.map(tag => tag.toLowerCase()));
+        const remaining = normalizedCurrent.filter(tag => !removeSet.has(tag.toLowerCase()));
+        return remaining.length !== normalizedCurrent.length ? remaining : null;
+    }
+
+    if (op.action === 'rename') {
+        const fromLower = op.fromTag.toLowerCase();
+        if (!normalizedCurrent.some(tag => tag.toLowerCase() === fromLower)) {
+            return null;
+        }
+        const renamed = normalizeChatTags(
+            normalizedCurrent.map(tag => (tag.toLowerCase() === fromLower ? op.toTag : tag)),
+        );
+        const changed = renamed.length !== normalizedCurrent.length
+            || renamed.some((tag, index) => tag !== normalizedCurrent[index]);
+        return changed ? renamed : null;
+    }
+
+    return null;
+}
+
+router.post('/tags/bulk', validateAvatarUrlMiddleware, async function (request, response) {
+    try {
+        const {
+            avatar_url,
+            group_id,
+            is_group,
+            action,
+            tags,
+            from_tag,
+            to_tag,
+            file_names,
+            query,
+            tz_offset,
+            dry_run = false,
+        } = request.body || {};
+
+        const isGroup = Boolean(is_group || group_id);
+        const validActions = new Set(['add', 'remove', 'rename', 'clear']);
+        if (typeof action !== 'string' || !validActions.has(action)) {
+            return response.status(400).json({ error: 'Invalid bulk tag action' });
+        }
+
+        const normalizedInputTags = Array.isArray(tags) ? normalizeChatTags(tags) : [];
+        const fromTag = typeof from_tag === 'string' ? normalizeChatTags([from_tag])[0] ?? '' : '';
+        const toTag = typeof to_tag === 'string' ? normalizeChatTags([to_tag])[0] ?? '' : '';
+
+        if ((action === 'add' || action === 'remove') && normalizedInputTags.length === 0) {
+            return response.status(400).json({ error: 'At least one valid tag is required' });
+        }
+        if (action === 'rename' && (!fromTag || !toTag)) {
+            return response.status(400).json({ error: 'Both from_tag and to_tag are required' });
+        }
+
+        const allScopedFiles = listScopedChatFiles(request, {
+            avatar_url: isGroup ? null : avatar_url,
+            group_id: isGroup ? group_id : null,
+        });
+        if (allScopedFiles === null) {
+            return response.status(400).json({ error: 'Invalid character or group scope' });
+        }
+
+        /** @type {string[]} */
+        let targetFiles = [];
+
+        if (Array.isArray(file_names)) {
+            const scopedByName = new Map(allScopedFiles.map(filePath => [path.parse(filePath).name, filePath]));
+            const seenPaths = new Set();
+            for (const rawName of file_names) {
+                if (typeof rawName !== 'string' || !rawName.trim()) {
+                    continue;
+                }
+                const cleanId = path.parse(sanitize(rawName.endsWith('.jsonl') ? rawName : `${rawName}.jsonl`)).name;
+                const matchedPath = scopedByName.get(cleanId);
+                if (matchedPath && !seenPaths.has(matchedPath)) {
+                    seenPaths.add(matchedPath);
+                    targetFiles.push(matchedPath);
+                }
+            }
+        } else {
+            // Match all scoped chats against optional search/syntax query (no page limit)
+            const tzOffsetMinutes = Number.isFinite(Number(tz_offset)) ? Number(tz_offset) : 0;
+            const queryString = typeof query === 'string' ? query : '';
+            const compiled = queryString ? createChatSearchMatcher(queryString, { tzOffsetMinutes }) : null;
+            if (compiled?.invalid) {
+                return response.json({ ok: true, matched: 0, updated: 0, dry_run: Boolean(dry_run), updated_files: [] });
+            }
+            if (compiled?.hasSyntax && (compiled.parsed.personas.length > 0 || compiled.parsed.speakers.length > 0)) {
+                compiled.personaRegistry = await loadPersonaRegistry(request.user?.directories?.root);
+            }
+
+            const syntaxQuery = compiled?.hasSyntax ? compiled : null;
+            const textQuery = compiled ? compiled.textQuery : null;
+            const matcher = syntaxQuery ?? textQuery;
+            const maxRank = textQuery ? textQuery.maxRank : 1;
+
+            let candidates = allScopedFiles;
+            if (syntaxQuery && (syntaxQuery.parsed.names.length > 0 || syntaxQuery.excludeQueries.length > 0)) {
+                candidates = candidates.filter(file => matchesFileNameSyntax(path.parse(file).name, syntaxQuery));
+            }
+
+            const searchedFiles = new Set(candidates);
+            const infos = await mapConcurrently(candidates, SEARCH_CONCURRENCY, async (filePath) => {
+                const info = await getChatInfo(filePath, {}, false, matcher, { searchedFiles });
+                return { filePath, info };
+            });
+
+            const rankName = (name) => {
+                if (syntaxQuery?.hasPositiveSpeakers) {
+                    return 0;
+                }
+                return textQuery ? rankText(textQuery, name.toLowerCase()) : maxRank;
+            };
+
+            let bestMessageRank = maxRank === 1 ? 1 : 0;
+            /** @type {{ filePath: string, rank: number }[]} */
+            const ranked = [];
+            for (const { filePath, info } of infos) {
+                if (!info.file_name) {
+                    continue;
+                }
+                if (syntaxQuery && !info.filters_matched) {
+                    continue;
+                }
+                const messageRank = textQuery ? info.match_rank ?? 0 : maxRank;
+                const rank = Math.max(messageRank, rankName(info.file_id ?? ''));
+                if (rank === 0) {
+                    continue;
+                }
+                if (messageRank > bestMessageRank) {
+                    bestMessageRank = messageRank;
+                }
+                ranked.push({ filePath, rank });
+            }
+
+            const minRank = Math.max(1, bestMessageRank);
+            targetFiles = ranked.filter(item => item.rank >= minRank).map(item => item.filePath);
+        }
+
+        const isDryRun = Boolean(dry_run);
+        const op = { action: /** @type {'add'|'remove'|'rename'|'clear'} */ (action), tags: normalizedInputTags, fromTag, toTag };
+        /** @type {{ file_name: string, tags: string[] }[]} */
+        const updatedFiles = [];
+
+        const targetInfos = await mapConcurrently(targetFiles, SEARCH_CONCURRENCY, async (filePath) => {
+            const info = await getChatInfo(filePath);
+            return { filePath, info };
+        });
+
+        for (const { filePath, info } of targetInfos) {
+            if (!info.file_name) {
+                continue;
+            }
+            const nextTags = computeNextTagsForBulk(info.tags ?? [], op);
+            if (nextTags === null) {
+                continue;
+            }
+            if (!isDryRun) {
+                if (!updateChatFileTags(filePath, nextTags)) {
+                    continue;
+                }
+            }
+            updatedFiles.push({ file_name: info.file_id, tags: nextTags });
+        }
+
+        return response.json({
+            ok: true,
+            matched: targetFiles.length,
+            updated: updatedFiles.length,
+            dry_run: isDryRun,
+            updated_files: updatedFiles,
+        });
+    } catch (error) {
+        console.error('Error bulk updating chat tags:', error);
+        return response.status(500).json({ error: 'Failed to bulk update chat tags' });
+    }
+});
+
 router.post('/recent', async function (request, response) {
     try {
         /** @typedef {{pngFile?: string, groupId?: string, filePath: string}} ChatFilePath */
