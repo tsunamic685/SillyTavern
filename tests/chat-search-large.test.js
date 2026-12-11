@@ -74,17 +74,29 @@ describe('Ranks of large and compressed chats', () => {
         // A message with all words comes first
         const { size, ranks, matches } = await readRanks('after', ['Walked, she did.', ...fillers, 'Then she walked away.']);
         expect(size).toBeGreaterThan(512 * 1024);
-        expect(ranks).toEqual([2, 2, 2, 2, 2]);
+        expect(ranks).toEqual([5, 5, 5, 5, 5]);
         expect(matches).toEqual([true, true, true, true, true]);
     });
 
     test('the sentence at the start', async () => {
         const { ranks } = await readRanks('start', ['Then she walked away.', ...fillers]);
-        expect(ranks).toEqual([2, 2, 2, 2, 2]);
+        expect(ranks).toEqual([5, 5, 5, 5, 5]);
     });
 
-    test('only all words', async () => {
+    test('whole-word sentence after a prefix-end sentence', async () => {
+        const { ranks, matches } = await readRanks('prefix-then-whole', ['She walkedout early.', ...fillers, 'Then she walked away.']);
+        expect(ranks).toEqual([5, 5, 5, 5, 5]);
+        expect(matches).toEqual([true, true, true, true, true]);
+    });
+
+    test('only all whole words', async () => {
         const { ranks, matches } = await readRanks('words', ['Walked, she did.', ...fillers, 'Walked, she did again.']);
+        expect(ranks).toEqual([3, 3, 3, 3, 3]);
+        expect(matches).toEqual([true, true, true, true, true]);
+    });
+
+    test('only substrings', async () => {
+        const { ranks, matches } = await readRanks('substrings', ['Ashes sleepwalked.', ...fillers]);
         expect(ranks).toEqual([1, 1, 1, 1, 1]);
         expect(matches).toEqual([true, true, true, true, true]);
     });
