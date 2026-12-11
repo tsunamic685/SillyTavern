@@ -27,7 +27,6 @@ import {
     saveGroupBookmarkChat,
     selected_group,
 } from './group-chats.js';
-import { loader } from './action-loader.js';
 import { getLastMessageId } from './macros.js';
 import { Popup } from './popup.js';
 import { SlashCommand } from './slash-commands/SlashCommand.js';
@@ -710,27 +709,10 @@ export function initBookmarks() {
             $('#shadow_select_chat_popup').css('display', 'none');
         }
 
-        // Only show the blocking loader overlay if opening the chat takes longer than 150ms,
-        // so fast local chat switches appear instantaneously without a blur/fade stall.
-        let loaderHandle = null;
-        const loaderTimer = setTimeout(() => {
-            loaderHandle = loader.show({
-                slug: 'chat-load',
-                title: t`Chat History`,
-                message: t`Loading chat…`,
-                toastMode: loader.ToastMode.STATIC,
-            });
-        }, 150);
-
-        try {
-            if (selected_group) {
-                await openGroupChat(selected_group, fileName);
-            } else {
-                await openCharacterChat(fileName);
-            }
-        } finally {
-            clearTimeout(loaderTimer);
-            await loaderHandle?.hide();
+        if (selected_group) {
+            await openGroupChat(selected_group, fileName);
+        } else {
+            await openCharacterChat(fileName);
         }
 
         $('#shadow_select_chat_popup').css('display', 'none');
