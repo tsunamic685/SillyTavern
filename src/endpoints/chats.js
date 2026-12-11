@@ -7,7 +7,7 @@ import process from 'node:process';
 
 import express from 'express';
 import sanitize from 'sanitize-filename';
-import { sync as writeFileAtomicSync } from 'write-file-atomic';
+import writeFileAtomic, { sync as writeFileAtomicSync } from 'write-file-atomic';
 import _ from 'lodash';
 import bytes from 'bytes';
 
@@ -118,6 +118,7 @@ process.on('exit', () => {
     for (const func of backupFunctions.values()) {
         func.flush();
     }
+    flushChatInfoDiskCacheSync();
 });
 
 /**
@@ -931,6 +932,259 @@ function getFallbackCreatedMs(stats) {
 const chatInfoCache = new Map();
 const CHAT_INFO_CACHE_MAX_ENTRIES = 10_000;
 const CHAT_INFO_CACHE_MAX_MESSAGE_LENGTH = 32 * 1024;
+const CHAT_INFO_DISK_CACHE_VERSION = 1;
+const CHAT_INFO_DISK_FLUSH_DELAY_MS = 5_000;
+
+/** @type {boolean|null} */
+let chatInfoDiskCacheEnabled = null;
+let chatInfoDiskCacheLoaded = false;
+/** @type {Promise<void>|null} */
+let chatInfoDiskLoadPromise = null;
+let chatInfoDiskDirty = false;
+/** @type {ReturnType<typeof setTimeout>|null} */
+let chatInfoDiskFlushTimer = null;
+/** @type {Promise<void>|null} */
+let chatInfoDiskFlushPromise = null;
+/** @type {Set<string>} Paths invalidated before initial disk hydration finished */
+const chatInfoInvalidatedBeforeLoad = new Set();
+
+/**
+ * Checks whether disk caching is enabled in config (read lazily so tests can configure before use).
+ * @returns {boolean}
+ */
+function isChatInfoDiskCacheEnabled() {
+    chatInfoDiskCacheEnabled ??= !!getConfigValue('performance.useDiskCache', true, 'boolean');
+    return chatInfoDiskCacheEnabled;
+}
+
+/**
+ * Returns the path to the persistent chat summary cache file, or null if DATA_ROOT is unset.
+ * @returns {string|null}
+ */
+function getChatInfoCacheFilePath() {
+    if (!globalThis.DATA_ROOT) {
+        return null;
+    }
+    return path.join(globalThis.DATA_ROOT, '_cache', 'chats', 'chat-info-cache.json');
+}
+
+/**
+ * Validates the shape of a persisted {@link ChatInfoCacheEntry} loaded from disk.
+ * @param {any} entry Candidate entry
+ * @returns {entry is ChatInfoCacheEntry}
+ */
+function isValidPersistedChatInfoEntry(entry) {
+    return Boolean(
+        entry
+        && typeof entry === 'object'
+        && !Array.isArray(entry)
+        && Number.isFinite(entry.size)
+        && Number.isFinite(entry.ino)
+        && Number.isFinite(entry.mtimeMs)
+        && Number.isFinite(entry.ctimeMs)
+        && Number.isInteger(entry.chat_items)
+        && entry.chat_items >= 0
+        && typeof entry.mes === 'string'
+        && entry.mes.length <= CHAT_INFO_CACHE_MAX_MESSAGE_LENGTH
+        && (typeof entry.last_mes === 'string' || Number.isFinite(entry.last_mes))
+        && Number.isFinite(entry.createdMs)
+        && Number.isFinite(entry.updatedMs)
+        && Array.isArray(entry.tags)
+        && entry.tags.every(tag => typeof tag === 'string')
+        && typeof entry.mainChat === 'string'
+        && typeof entry.hasLastLine === 'boolean',
+    );
+}
+
+/**
+ * Marks the persistent chat summary cache as needing a debounced write to disk.
+ */
+function markChatInfoDiskCacheDirty() {
+    if (!getChatInfoCacheFilePath() || !isChatInfoDiskCacheEnabled()) {
+        return;
+    }
+    chatInfoDiskDirty = true;
+    if (chatInfoDiskFlushTimer === null) {
+        chatInfoDiskFlushTimer = setTimeout(() => {
+            chatInfoDiskFlushTimer = null;
+            void flushChatInfoDiskCache();
+        }, CHAT_INFO_DISK_FLUSH_DELAY_MS);
+        chatInfoDiskFlushTimer.unref?.();
+    }
+}
+
+/**
+ * Hydrates `chatInfoCache` from disk once per server run. Concurrent callers share one read.
+ * @returns {Promise<void>}
+ */
+async function ensureChatInfoDiskCacheLoaded() {
+    if (chatInfoDiskCacheLoaded) {
+        return;
+    }
+    const cacheFilePath = getChatInfoCacheFilePath();
+    if (!cacheFilePath || !isChatInfoDiskCacheEnabled()) {
+        chatInfoDiskCacheLoaded = true;
+        chatInfoInvalidatedBeforeLoad.clear();
+        return;
+    }
+    if (chatInfoDiskLoadPromise) {
+        return chatInfoDiskLoadPromise;
+    }
+
+    chatInfoDiskLoadPromise = (async () => {
+        try {
+            const raw = await fs.promises.readFile(cacheFilePath, 'utf8');
+            const parsed = JSON.parse(raw);
+            if (parsed?.version !== CHAT_INFO_DISK_CACHE_VERSION || !Array.isArray(parsed.entries)) {
+                return;
+            }
+            const startIndex = Math.max(0, parsed.entries.length - CHAT_INFO_CACHE_MAX_ENTRIES);
+            for (let i = startIndex; i < parsed.entries.length; i++) {
+                const pair = parsed.entries[i];
+                if (!Array.isArray(pair) || pair.length !== 2) {
+                    continue;
+                }
+                const [filePath, entry] = pair;
+                if (typeof filePath !== 'string' || !filePath) {
+                    continue;
+                }
+                if (chatInfoCache.has(filePath) || chatInfoInvalidatedBeforeLoad.has(filePath)) {
+                    continue;
+                }
+                if (!isValidPersistedChatInfoEntry(entry)) {
+                    continue;
+                }
+                chatInfoCache.set(filePath, entry);
+            }
+            while (chatInfoCache.size > CHAT_INFO_CACHE_MAX_ENTRIES) {
+                chatInfoCache.delete(chatInfoCache.keys().next().value);
+            }
+        } catch (error) {
+            if (error?.code !== 'ENOENT') {
+                console.warn('Could not load chat info disk cache, starting fresh:', error?.message ?? error);
+            }
+        } finally {
+            chatInfoDiskCacheLoaded = true;
+            chatInfoDiskLoadPromise = null;
+            chatInfoInvalidatedBeforeLoad.clear();
+        }
+    })();
+
+    return chatInfoDiskLoadPromise;
+}
+
+/**
+ * Eagerly initializes the persistent chat summary cache on server startup.
+ * @returns {Promise<void>}
+ */
+export async function initChatInfoDiskCache() {
+    await ensureChatInfoDiskCacheLoaded();
+}
+
+/**
+ * Flushes pending chat summary cache updates atomically to disk.
+ * @returns {Promise<void>}
+ */
+export async function flushChatInfoDiskCache() {
+    if (chatInfoDiskFlushTimer !== null) {
+        clearTimeout(chatInfoDiskFlushTimer);
+        chatInfoDiskFlushTimer = null;
+    }
+    const cacheFilePath = getChatInfoCacheFilePath();
+    if (!chatInfoDiskDirty || !cacheFilePath || !isChatInfoDiskCacheEnabled()) {
+        if (!cacheFilePath) {
+            chatInfoDiskDirty = false;
+        }
+        return;
+    }
+    if (chatInfoDiskFlushPromise) {
+        await chatInfoDiskFlushPromise;
+        if (!chatInfoDiskDirty) {
+            return;
+        }
+    }
+
+    const doFlush = async () => {
+        while (chatInfoDiskDirty) {
+            chatInfoDiskDirty = false;
+            const payload = JSON.stringify({
+                version: CHAT_INFO_DISK_CACHE_VERSION,
+                entries: [...chatInfoCache.entries()],
+            });
+            try {
+                await fs.promises.mkdir(path.dirname(cacheFilePath), { recursive: true });
+                await writeFileAtomic(cacheFilePath, payload, 'utf8');
+            } catch (error) {
+                console.warn('Could not write chat info disk cache:', error?.message ?? error);
+                break;
+            }
+        }
+    };
+
+    chatInfoDiskFlushPromise = doFlush().finally(() => {
+        chatInfoDiskFlushPromise = null;
+    });
+    return chatInfoDiskFlushPromise;
+}
+
+/**
+ * Synchronously flushes pending chat summary cache updates on process exit.
+ */
+function flushChatInfoDiskCacheSync() {
+    if (chatInfoDiskFlushTimer !== null) {
+        clearTimeout(chatInfoDiskFlushTimer);
+        chatInfoDiskFlushTimer = null;
+    }
+    const cacheFilePath = getChatInfoCacheFilePath();
+    if (!chatInfoDiskDirty || !cacheFilePath || !isChatInfoDiskCacheEnabled()) {
+        if (!cacheFilePath) {
+            chatInfoDiskDirty = false;
+        }
+        return;
+    }
+    chatInfoDiskDirty = false;
+    try {
+        const payload = JSON.stringify({
+            version: CHAT_INFO_DISK_CACHE_VERSION,
+            entries: [...chatInfoCache.entries()],
+        });
+        fs.mkdirSync(path.dirname(cacheFilePath), { recursive: true });
+        writeFileAtomicSync(cacheFilePath, payload, 'utf8');
+    } catch (error) {
+        console.warn('Could not write chat info disk cache on exit:', error?.message ?? error);
+    }
+}
+
+/**
+ * Flushes and cleans up the chat summary disk cache during graceful server shutdown.
+ * @returns {Promise<void>}
+ */
+export async function disposeChatInfoDiskCache() {
+    await flushChatInfoDiskCache();
+}
+
+/**
+ * Resets in-memory and disk-loader cache state for unit tests.
+ * @param {object} [options] Options
+ * @param {boolean} [options.clearMemory=true] Whether to clear `chatInfoCache`
+ * @param {boolean} [options.resetDiskState=true] Whether to reset disk hydration & config flags
+ */
+export function resetChatInfoCacheForTesting({ clearMemory = true, resetDiskState = true } = {}) {
+    if (chatInfoDiskFlushTimer !== null) {
+        clearTimeout(chatInfoDiskFlushTimer);
+        chatInfoDiskFlushTimer = null;
+    }
+    if (clearMemory) {
+        chatInfoCache.clear();
+    }
+    if (resetDiskState) {
+        chatInfoDiskCacheEnabled = null;
+        chatInfoDiskCacheLoaded = false;
+        chatInfoDiskLoadPromise = null;
+        chatInfoDiskDirty = false;
+        chatInfoInvalidatedBeforeLoad.clear();
+    }
+}
 
 /**
  * Cached participants extracted from a chat file, valid while size/inode/mtime/ctime are unchanged.
@@ -999,6 +1253,7 @@ function getCachedChatInfo(pathToFile, stats) {
     }
     if (entry.size !== stats.size || entry.ino !== stats.ino || entry.mtimeMs !== stats.mtimeMs || entry.ctimeMs !== stats.ctimeMs) {
         chatInfoCache.delete(pathToFile);
+        markChatInfoDiskCacheDirty();
         return null;
     }
     // Refresh the entry's position for least-recently-used eviction
@@ -1013,14 +1268,18 @@ function getCachedChatInfo(pathToFile, stats) {
  * @param {ChatInfoCacheEntry} entry Summary to store
  */
 function setCachedChatInfo(pathToFile, entry) {
-    chatInfoCache.delete(pathToFile);
+    const hadPrevious = chatInfoCache.delete(pathToFile);
     if (typeof entry.mes === 'string' && entry.mes.length > CHAT_INFO_CACHE_MAX_MESSAGE_LENGTH) {
+        if (hadPrevious) {
+            markChatInfoDiskCacheDirty();
+        }
         return;
     }
     chatInfoCache.set(pathToFile, entry);
     while (chatInfoCache.size > CHAT_INFO_CACHE_MAX_ENTRIES) {
         chatInfoCache.delete(chatInfoCache.keys().next().value);
     }
+    markChatInfoDiskCacheDirty();
 }
 
 /** Matches a "mes" key and the first character of its value in a raw JSON line */
@@ -1495,8 +1754,11 @@ function moveChatCache(oldPath, newPath, newStats) {
         return;
     }
 
+    if (!chatInfoDiskCacheLoaded) {
+        chatInfoInvalidatedBeforeLoad.add(oldPath);
+    }
     const infoEntry = chatInfoCache.get(oldPath);
-    chatInfoCache.delete(oldPath);
+    const removedOld = chatInfoCache.delete(oldPath);
     if (infoEntry) {
         setCachedChatInfo(newPath, {
             ...infoEntry,
@@ -1506,7 +1768,10 @@ function moveChatCache(oldPath, newPath, newStats) {
             ctimeMs: newStats.ctimeMs,
         });
     } else {
-        chatInfoCache.delete(newPath);
+        const removedNew = chatInfoCache.delete(newPath);
+        if (removedOld || removedNew) {
+            markChatInfoDiskCacheDirty();
+        }
     }
 
     const participantEntry = chatParticipantCache.get(oldPath);
@@ -1537,7 +1802,12 @@ function moveChatCache(oldPath, newPath, newStats) {
  * @param {string} pathToFile Path to the chat file
  */
 export function invalidateChatCache(pathToFile) {
-    chatInfoCache.delete(pathToFile);
+    if (!chatInfoDiskCacheLoaded) {
+        chatInfoInvalidatedBeforeLoad.add(pathToFile);
+    }
+    if (chatInfoCache.delete(pathToFile)) {
+        markChatInfoDiskCacheDirty();
+    }
     chatParticipantCache.delete(pathToFile);
     deleteSearchIndexEntry(pathToFile);
 }
@@ -2019,6 +2289,9 @@ export async function getChatInfo(pathToFile, additionalData = {}, withMetadata 
         return chatData;
     };
 
+    if (!chatInfoDiskCacheLoaded) {
+        await ensureChatInfoDiskCacheLoaded();
+    }
     let cached = getCachedChatInfo(pathToFile, stats);
     /** @type {Buffer|null} The whole file, if it was read at once */
     let contents = null;

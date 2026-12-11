@@ -13,9 +13,12 @@ let server;
 let baseUrl;
 let rootDir;
 let directories;
+/** @type {import('../src/endpoints/chats.js')} */
+let chatsModule;
 
 beforeAll(async () => {
-    const { router: chatsRouter } = await import('../src/endpoints/chats.js');
+    chatsModule = await import('../src/endpoints/chats.js');
+    const { router: chatsRouter } = chatsModule;
     const app = express();
     app.use(express.json());
     app.use((req, _res, next) => {
@@ -193,5 +196,118 @@ describe('chat loading backend optimizations', () => {
         expect(page2Res.headers.get('X-Chat-Total-Count')).toBe('6');
         const page2 = await page2Res.json();
         expect(page2.map(c => c.file_name)).toEqual(['Chat-2', 'Chat-1', 'Chat-0']);
+    });
+});
+
+describe('persistent chatInfoCache on disk', () => {
+    const originalDataRoot = globalThis.DATA_ROOT;
+    const originalEnvUseDiskCache = process.env.SILLYTAVERN_PERFORMANCE_USEDISKCACHE;
+
+    beforeEach(() => {
+        globalThis.DATA_ROOT = rootDir;
+        process.env.SILLYTAVERN_PERFORMANCE_USEDISKCACHE = 'true';
+        chatsModule.resetChatInfoCacheForTesting();
+    });
+
+    afterEach(() => {
+        chatsModule.resetChatInfoCacheForTesting();
+        globalThis.DATA_ROOT = originalDataRoot;
+        if (originalEnvUseDiskCache === undefined) {
+            delete process.env.SILLYTAVERN_PERFORMANCE_USEDISKCACHE;
+        } else {
+            process.env.SILLYTAVERN_PERFORMANCE_USEDISKCACHE = originalEnvUseDiskCache;
+        }
+    });
+
+    test('persists chat summaries across simulated server restarts without re-reading chat files', async () => {
+        const chatPath = path.join(directories.chats, 'Alice', 'Persisted.jsonl');
+        fs.mkdirSync(path.dirname(chatPath), { recursive: true });
+        fs.writeFileSync(chatPath, [
+            JSON.stringify({ user_name: 'User', character_name: 'Alice', chat_metadata: { tags: ['Arc1'], main_chat: 'RootChat' } }),
+            JSON.stringify({ name: 'Alice', is_user: false, mes: 'First line', send_date: '2026-01-01T00:00:00.000Z' }),
+            JSON.stringify({ name: 'User', is_user: true, mes: 'Persisted last message', send_date: '2026-01-02T00:00:00.000Z' }),
+        ].join('\n'), 'utf8');
+
+        // Cold read populates memory + marks disk cache dirty
+        const firstInfo = await chatsModule.getChatInfo(chatPath);
+        expect(firstInfo.chat_items).toBe(2);
+        expect(firstInfo.mes).toBe('Persisted last message');
+        expect(firstInfo.tags).toEqual(['Arc1']);
+        expect(firstInfo.main_chat).toBe('RootChat');
+
+        await chatsModule.flushChatInfoDiskCache();
+        const cacheFile = path.join(rootDir, '_cache', 'chats', 'chat-info-cache.json');
+        expect(fs.existsSync(cacheFile)).toBe(true);
+
+        // Simulate a cold server restart (empty memory, unloaded disk cache)
+        chatsModule.resetChatInfoCacheForTesting();
+        const openSpy = jest.spyOn(fs.promises, 'open');
+
+        const secondInfo = await chatsModule.getChatInfo(chatPath);
+        expect(secondInfo.chat_items).toBe(2);
+        expect(secondInfo.mes).toBe('Persisted last message');
+        expect(secondInfo.tags).toEqual(['Arc1']);
+        expect(secondInfo.main_chat).toBe('RootChat');
+        expect(openSpy).not.toHaveBeenCalled();
+    });
+
+    test('rejects stale persisted summaries if the chat file changed while the server was stopped', async () => {
+        const chatPath = path.join(directories.chats, 'Alice', 'EditedOffline.jsonl');
+        writeChatFile(chatPath, ['Original message']);
+
+        await chatsModule.getChatInfo(chatPath);
+        await chatsModule.flushChatInfoDiskCache();
+
+        // Simulate offline edit + server restart
+        writeChatFile(chatPath, ['Original message', 'Edited while offline']);
+        chatsModule.resetChatInfoCacheForTesting();
+
+        const refreshed = await chatsModule.getChatInfo(chatPath);
+        expect(refreshed.chat_items).toBe(2);
+        expect(refreshed.mes).toBe('Edited while offline');
+    });
+
+    test('does not let disk hydration resurrect a path invalidated before hydration completes', async () => {
+        const chatPath = path.join(directories.chats, 'Alice', 'InvalidatedEarly.jsonl');
+        writeChatFile(chatPath, ['Old text']);
+
+        await chatsModule.getChatInfo(chatPath);
+        await chatsModule.flushChatInfoDiskCache();
+
+        // Restart, invalidate before first getChatInfo, then verify it re-reads from disk
+        chatsModule.resetChatInfoCacheForTesting();
+        chatsModule.invalidateChatCache(chatPath);
+        const openSpy = jest.spyOn(fs.promises, 'open');
+
+        const info = await chatsModule.getChatInfo(chatPath);
+        expect(info.mes).toBe('Old text');
+        expect(openSpy).toHaveBeenCalled();
+    });
+
+    test('recovers cleanly from a corrupted or wrong-version disk cache file', async () => {
+        const cacheFile = path.join(rootDir, '_cache', 'chats', 'chat-info-cache.json');
+        fs.mkdirSync(path.dirname(cacheFile), { recursive: true });
+        fs.writeFileSync(cacheFile, '{broken json', 'utf8');
+        jest.spyOn(console, 'warn').mockImplementation(() => {});
+
+        const chatPath = path.join(directories.chats, 'Alice', 'Recover.jsonl');
+        writeChatFile(chatPath, ['Recovered fine']);
+
+        const info = await chatsModule.getChatInfo(chatPath);
+        expect(info.mes).toBe('Recovered fine');
+    });
+
+    test('does not write a disk cache file when performance.useDiskCache is false', async () => {
+        process.env.SILLYTAVERN_PERFORMANCE_USEDISKCACHE = 'false';
+        chatsModule.resetChatInfoCacheForTesting();
+
+        const chatPath = path.join(directories.chats, 'Alice', 'NoDiskCache.jsonl');
+        writeChatFile(chatPath, ['Memory only']);
+
+        await chatsModule.getChatInfo(chatPath);
+        await chatsModule.flushChatInfoDiskCache();
+
+        const cacheFile = path.join(rootDir, '_cache', 'chats', 'chat-info-cache.json');
+        expect(fs.existsSync(cacheFile)).toBe(false);
     });
 });
