@@ -1,5 +1,6 @@
 import { Handlebars, moment, seedrandom, droll } from '../lib.js';
-import { chat, chat_metadata, main_api, getMaxPromptTokens, getMaxContextTokens, getMaxResponseTokens, getCurrentChatId, substituteParams, eventSource, event_types, extension_prompts } from '../script.js';
+import { chat, chat_metadata, main_api, getMaxPromptTokens, getMaxContextTokens, getMaxResponseTokens, getCurrentChatId, substituteParams, eventSource, event_types, extension_prompts, system_message_types } from '../script.js';
+import { selected_group } from './group-chats.js';
 import { timestampToMoment, isDigitsOnly, getStringHash, escapeRegex, uuidv4 } from './utils.js';
 import { textgenerationwebui_banned_in_macros } from './textgen-settings.js';
 import { getInstructMacros } from './instruct-mode.js';
@@ -411,6 +412,22 @@ function getLastCharMessage() {
 }
 
 /**
+ * Returns the name of the last replying group member in a group chat
+ *
+ * @returns {string} The name of the last replying group member, or empty string
+ */
+function getLastGroupMember() {
+    if (!selected_group) {
+        return '';
+    }
+
+    const mid = getLastMessageId({
+        filter: m => m && !m.is_user && !m.is_system && m.extra?.type !== system_message_types.NARRATOR,
+    });
+    return typeof mid === 'number' ? (chat[mid]?.name ?? '') : '';
+}
+
+/**
  * Returns the 1-based ID (number) of the last swipe
  *
  * @returns {number|null} The 1-based ID of the last swipe
@@ -650,6 +667,7 @@ export function evaluateMacros(content, env, postProcessFn) {
         { regex: /{{lastMessageId}}/gi, replace: () => String(getLastMessageId() ?? '') },
         { regex: /{{lastUserMessage}}/gi, replace: () => getLastUserMessage() },
         { regex: /{{lastCharMessage}}/gi, replace: () => getLastCharMessage() },
+        { regex: /{{lastGroupMember}}/gi, replace: () => getLastGroupMember() },
         { regex: /{{firstIncludedMessageId}}/gi, replace: () => String(getFirstIncludedMessageId() ?? '') },
         { regex: /{{firstDisplayedMessageId}}/gi, replace: () => String(getFirstDisplayedMessageId() ?? '') },
         { regex: /{{lastSwipeId}}/gi, replace: () => String(getLastSwipeId() ?? '') },
