@@ -178,14 +178,132 @@ describe('merging chat backups', () => {
         expect(files()).toEqual(expect.arrayContaining(['chat_bob_20200101-000000.jsonl.gz', 'chat_bob_20200101-000001.jsonl.gz', mergedName]));
         expect((await backups.listChatBackups(directory)).filter(x => x.merged)).toHaveLength(7);
 
-        // A damaged merged file is not replaced
-        fs.writeFileSync(path.join(directory, mergedName), 'damaged');
+        // An unsupported newer format version is never quarantined or replaced
+        const futureVersion = zlib.gzipSync(JSON.stringify({ version: 99, backups: [] }) + '\n');
+        fs.writeFileSync(path.join(directory, mergedName), futureVersion);
         const more = createBackups(24);
-        const before = files();
+        const beforeFuture = files();
         expect(await backups.mergeAllOldChatBackups(directory)).toBe(0);
-        expect(files()).toEqual(before);
-        expect(fs.readFileSync(path.join(directory, mergedName), 'utf8')).toBe('damaged');
+        expect(files()).toEqual(beforeFuture);
+        expect(fs.readFileSync(path.join(directory, mergedName)).equals(futureVersion)).toBe(true);
         expect(created.size).toBeLessThan(more.size);
+
+        // A genuinely damaged merged file is quarantined with its exact bytes preserved, unblocking new merges
+        fs.writeFileSync(path.join(directory, mergedName), 'damaged');
+        expect(await backups.mergeAllOldChatBackups(directory)).toBe(19);
+        const quarantined = files().filter(x => x.startsWith('corrupt-merged-chat_bob_'));
+        expect(quarantined).toHaveLength(1);
+        expect(fs.readFileSync(path.join(directory, quarantined[0]), 'utf8')).toBe('damaged');
+        for (const [name, data] of more) {
+            expect((await backups.readChatBackupByName(directory, name)).equals(data)).toBe(true);
+        }
+    });
+
+    test('rescues intact entries from a truncated merged file on read and quarantine-salvages on merge', async () => {
+        const created = createBackups(30);
+        await backups.mergeAllOldChatBackups(directory);
+        const mergedPath = path.join(directory, mergedName);
+        const original = fs.readFileSync(mergedPath);
+        const truncated = original.subarray(0, Math.floor(original.length * 0.85));
+        fs.writeFileSync(mergedPath, truncated);
+
+        // Intact earliest entries can still be read directly via lenient Z_SYNC_FLUSH salvage
+        const names = [...created.keys()];
+        expect((await backups.readChatBackupByName(directory, names[0])).equals(created.get(names[0]))).toBe(true);
+        // Damaged tail entry inside the truncated archive still throws
+        await expect(backups.readChatBackupByName(directory, names[24])).rejects.toThrow();
+
+        // Adding a new merge batch quarantines the truncated file and preserves all salvaged + new entries
+        for (let i = 0; i < 6; i++) {
+            const name = `chat_bob_2027020${i + 1}-000000.jsonl.gz`;
+            const data = Buffer.from(`new backup ${i}`);
+            fs.writeFileSync(path.join(directory, name), zlib.gzipSync(data));
+            fs.utimesSync(path.join(directory, name), 1800000000 + i, 1800000000 + i);
+            created.set(name, data);
+        }
+        expect(await backups.mergeAllOldChatBackups(directory)).toBe(6);
+        const quarantined = files().filter(x => x.startsWith('corrupt-merged-chat_bob_'));
+        expect(quarantined).toHaveLength(1);
+        expect(fs.readFileSync(path.join(directory, quarantined[0])).equals(truncated)).toBe(true);
+        // Earliest salvaged backup and newly merged backups are all readable in the rebuilt merged file
+        expect((await backups.readChatBackupByName(directory, names[0])).equals(created.get(names[0]))).toBe(true);
+        expect((await backups.readChatBackupByName(directory, 'chat_bob_20270201-000000.jsonl.gz')).toString()).toBe('new backup 0');
+    });
+
+    test('deletes a whole merged file safely and invalidates cache', async () => {
+        createBackups(12);
+        await backups.mergeAllOldChatBackups(directory);
+        expect(await backups.listChatBackups(directory, { key: 'bob' })).toHaveLength(12);
+        expect(await backups.deleteMergedChatBackupFile(directory, mergedName)).toBe(true);
+        expect(await backups.deleteMergedChatBackupFile(directory, mergedName)).toBe(false);
+        expect(await backups.listChatBackups(directory, { key: 'bob' })).toHaveLength(5);
+    });
+
+    test('quarantine preserves original file even if post-rename directory sync fails, and handles long names and repeated corruptions', async () => {
+        // Post-rename sync failure must not delete the quarantined copy or leave stale indexCache
+        createBackups(12);
+        await backups.mergeAllOldChatBackups(directory);
+        const mergedPath = path.join(directory, mergedName);
+        fs.writeFileSync(mergedPath, 'corrupt-1');
+        // Second batch to merge
+        for (let i = 0; i < 6; i++) {
+            const name = `chat_bob_2027030${i + 1}-000000.jsonl.gz`;
+            fs.writeFileSync(path.join(directory, name), zlib.gzipSync(`b1 ${i}`));
+            fs.utimesSync(path.join(directory, name), 1810000000 + i, 1810000000 + i);
+        }
+        const origOpen = fs.promises.open;
+        const openSpy = jest.spyOn(fs.promises, 'open').mockImplementation(async (target, flags, ...rest) => {
+            if (path.resolve(String(target)) === path.resolve(directory) && flags === 'r') {
+                const err = new Error('EIO');
+                /** @type {any} */ (err).code = 'EIO';
+                throw err;
+            }
+            return origOpen(target, flags, ...rest);
+        });
+        try {
+            expect(await backups.mergeAllOldChatBackups(directory)).toBe(6);
+        } finally {
+            openSpy.mockRestore();
+        }
+        const firstQuarantined = files().filter(x => x.startsWith('corrupt-merged-chat_bob_'));
+        expect(firstQuarantined).toHaveLength(1);
+        expect(fs.readFileSync(path.join(directory, firstQuarantined[0]), 'utf8')).toBe('corrupt-1');
+        expect((await backups.readChatBackupByName(directory, 'chat_bob_20270301-000000.jsonl.gz')).toString()).toBe('b1 0');
+
+        // Same-second second corruption gets a distinct quarantine filename
+        fs.writeFileSync(mergedPath, 'corrupt-2');
+        for (let i = 0; i < 6; i++) {
+            const name = `chat_bob_2027040${i + 1}-000000.jsonl.gz`;
+            fs.writeFileSync(path.join(directory, name), zlib.gzipSync(`b2 ${i}`));
+            fs.utimesSync(path.join(directory, name), 1820000000 + i, 1820000000 + i);
+        }
+        expect(await backups.mergeAllOldChatBackups(directory)).toBe(6);
+        const allQuarantined = files().filter(x => x.startsWith('corrupt-merged-chat_bob_'));
+        expect(allQuarantined).toHaveLength(2);
+
+        // Long key near 255 bytes quarantines without ENAMETOOLONG
+        const longKey = 'z'.repeat(225);
+        createBackups(12, longKey);
+        await backups.mergeAllOldChatBackups(directory);
+        fs.writeFileSync(path.join(directory, `merged-chat_${longKey}.jsonl.gz`), 'corrupt-long');
+        for (let i = 0; i < 6; i++) {
+            const name = `chat_${longKey}_2027050${i + 1}-000000.jsonl.gz`;
+            fs.writeFileSync(path.join(directory, name), zlib.gzipSync(`long ${i}`));
+            fs.utimesSync(path.join(directory, name), 1830000000 + i, 1830000000 + i);
+        }
+        expect(await backups.mergeAllOldChatBackups(directory)).toBe(6);
+        const longQuarantined = files().filter(x => x.startsWith('corrupt-merged-chat_z'));
+        expect(longQuarantined).toHaveLength(1);
+        expect(longQuarantined[0].length).toBeLessThanOrEqual(255);
+        expect(fs.readFileSync(path.join(directory, longQuarantined[0]), 'utf8')).toBe('corrupt-long');
+    });
+
+    test('readChatBackupByName returns null if merged file vanishes mid-read', async () => {
+        const created = createBackups(12);
+        await backups.mergeAllOldChatBackups(directory);
+        const [firstName] = created.keys();
+        fs.unlinkSync(path.join(directory, mergedName));
+        expect(await backups.readChatBackupByName(directory, firstName)).toBeNull();
     });
 
     test('can be repeated after it was interrupted before the files were deleted', async () => {
@@ -282,13 +400,17 @@ describe('merging chat backups', () => {
         }
     });
 
-    test('deletes leftover temporary files from pre-overwrite backups', async () => {
+    test('deletes leftover temporary files from pre-overwrite and pre-truncate backups', async () => {
         const preOverwriteTmp = `chat_pre_overwrite_${'a'.repeat(40)}.1.tmp`;
-        const filePath = path.join(directory, preOverwriteTmp);
-        fs.writeFileSync(filePath, 'x');
-        fs.utimesSync(filePath, 1767225600, 1767225600);
+        const preTruncateTmp = `chat_pre_truncate_${'b'.repeat(40)}.1.tmp`;
+        for (const tmp of [preOverwriteTmp, preTruncateTmp]) {
+            const filePath = path.join(directory, tmp);
+            fs.writeFileSync(filePath, 'x');
+            fs.utimesSync(filePath, 1767225600, 1767225600);
+        }
         await backups.deleteLeftoverFiles(directory);
         expect(files()).not.toContain(preOverwriteTmp);
+        expect(files()).not.toContain(preTruncateTmp);
     });
 
     test('keeps merged backups listed if a duplicate standalone file vanishes before stat', async () => {
@@ -428,5 +550,47 @@ describe('extracting chat backups', () => {
         for (const name of extracted) {
             expect(fs.readFileSync(path.join(directory, name)).equals(created.get(`${name}.gz`))).toBe(true);
         }
+    });
+
+    test('--verify reports healthy and damaged backups without modifying files', async () => {
+        createBackups(12);
+        await backups.mergeAllOldChatBackups(directory);
+        const before = files();
+        const ok = run('--verify');
+        expect(ok.code).toBe(0);
+        expect(ok.output).toContain('Verified 12 chat backups');
+        expect(files()).toEqual(before);
+
+        // Quarantined corrupt file causes --verify to exit 1
+        const corruptFile = 'corrupt-merged-chat_bob_20260101-000000.jsonl.gz';
+        fs.writeFileSync(path.join(directory, corruptFile), 'damaged');
+        const withCorrupt = run('--verify');
+        expect(withCorrupt.code).toBe(1);
+        expect(withCorrupt.output).toContain('1 quarantined corrupt file(s)');
+        fs.unlinkSync(path.join(directory, corruptFile));
+
+        // Corrupt standalone gzip causes --verify to exit 1
+        fs.writeFileSync(path.join(directory, 'chat_bob_20260101-000000.jsonl.gz'), 'not gzip');
+        const bad = run('--verify');
+        expect(bad.code).toBe(1);
+        expect(bad.output).toContain('1 unreadable file(s)');
+        fs.unlinkSync(path.join(directory, 'chat_bob_20260101-000000.jsonl.gz'));
+
+        // Truncating only the last 4 bytes (gzip trailer) must still fail --verify
+        const mergedPath = path.join(directory, mergedName);
+        const fullMerged = fs.readFileSync(mergedPath);
+        fs.writeFileSync(mergedPath, fullMerged.subarray(0, fullMerged.length - 4));
+        const trailerTruncated = run('--verify');
+        expect(trailerTruncated.code).toBe(1);
+        expect(trailerTruncated.output).toContain('Gzip stream is truncated or has a damaged trailer');
+
+        // When only quarantined corrupt files exist (no other compressed backups), --verify still prints their paths and exits 1
+        for (const f of files()) {
+            fs.unlinkSync(path.join(directory, f));
+        }
+        fs.writeFileSync(path.join(directory, corruptFile), 'damaged');
+        const onlyCorrupt = run('--verify');
+        expect(onlyCorrupt.code).toBe(1);
+        expect(onlyCorrupt.output).toContain(corruptFile);
     });
 });

@@ -5,7 +5,8 @@ import express from 'express';
 import mime from 'mime-types';
 import { getSettingsBackupFilePrefix } from './settings.js';
 import { CHAT_BACKUPS_PREFIX } from './chats.js';
-import { parseMergedBackupsName } from '../merged-chat-backups.js';
+import { deleteChatBackup, deleteMergedChatBackupFile } from '../chat-backups.js';
+import { isCorruptMergedBackupsName, parseMergedBackupsName } from '../merged-chat-backups.js';
 import { isPathUnderParent, tryParse } from '../util.js';
 import { SETTINGS_FILE } from '../constants.js';
 
@@ -134,7 +135,7 @@ export class DataMaidService {
      * @returns {Promise<DataMaidSanitizedRecord>} A sanitized record with the file name, hash, parent directory name, size, and modification time.
      */
     async #sanitizeRecord(name, withParent) {
-        const stat = fs.existsSync(name) ? await fs.promises.stat(name) : null;
+        const stat = await fs.promises.stat(name).catch(() => null);
         return {
             name: path.basename(name),
             hash: sha256(name),
@@ -500,7 +501,8 @@ export class DataMaidService {
             const prefix = CHAT_BACKUPS_PREFIX;
             const backups = await fs.promises.readdir(this.directories.backups, { withFileTypes: true });
             for (const file of backups) {
-                if (file.isFile() && (file.name.startsWith(prefix) || parseMergedBackupsName(file.name, prefix) !== null)) {
+                const isStandaloneChatBackup = file.name.startsWith(prefix) && /\.jsonl(\.gz)?$/.test(file.name);
+                if (file.isFile() && (isStandaloneChatBackup || parseMergedBackupsName(file.name, prefix) !== null || isCorruptMergedBackupsName(file.name, prefix))) {
                     result.push(path.join(this.directories.backups, file.name));
                 }
             }
@@ -797,6 +799,8 @@ router.post('/delete', async (req, res) => {
             return res.sendStatus(403);
         }
 
+        const backupsDir = path.resolve(req.user.directories.backups);
+        const entriesToDelete = [];
         for (const hash of hashes) {
             const fileEntry = tokenEntry.paths.find(entry => entry.hash === hash);
             if (!fileEntry) {
@@ -807,15 +811,45 @@ router.post('/delete', async (req, res) => {
                 console.warn('[Data Maid] Attempted deletion of a file outside of the user directory:', fileEntry.path);
                 continue;
             }
+            entriesToDelete.push(fileEntry);
+        }
 
+        // Delete whole merged archives before standalone chat backups so a corrupt merged archive
+        // selected in the same batch doesn't block cleanup of standalone entries.
+        entriesToDelete.sort((a, b) => {
+            const aIsMerged = path.resolve(path.dirname(a.path)) === backupsDir && parseMergedBackupsName(path.basename(a.path), CHAT_BACKUPS_PREFIX) !== null ? 0 : 1;
+            const bIsMerged = path.resolve(path.dirname(b.path)) === backupsDir && parseMergedBackupsName(path.basename(b.path), CHAT_BACKUPS_PREFIX) !== null ? 0 : 1;
+            return aIsMerged - bIsMerged;
+        });
+
+        for (const fileEntry of entriesToDelete) {
             const pathToFile = fileEntry.path;
-            const fileExists = fs.existsSync(pathToFile);
+            const fileDir = path.resolve(path.dirname(pathToFile));
+            const baseName = path.basename(pathToFile);
 
-            if (!fileExists) {
+            if (fileDir === backupsDir && parseMergedBackupsName(baseName, CHAT_BACKUPS_PREFIX) !== null) {
+                await deleteMergedChatBackupFile(req.user.directories.backups, baseName);
+                continue;
+            }
+            if (fileDir === backupsDir && baseName.startsWith(CHAT_BACKUPS_PREFIX) && /\.jsonl(\.gz)?$/.test(baseName)) {
+                try {
+                    await deleteChatBackup(req.user.directories.backups, baseName);
+                } catch (error) {
+                    if (fs.existsSync(pathToFile)) {
+                        throw error;
+                    }
+                    console.warn('[Data Maid] Could not delete chat backup:', baseName, error.message);
+                }
                 continue;
             }
 
-            await fs.promises.unlink(pathToFile);
+            try {
+                await fs.promises.unlink(pathToFile);
+            } catch (error) {
+                if (error?.code !== 'ENOENT') {
+                    throw error;
+                }
+            }
         }
 
         return res.sendStatus(204);

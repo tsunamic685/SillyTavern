@@ -18,6 +18,7 @@ Usage: extract-chat-backups [options] [data directory]
 
 Options:
   --dry-run   Only show what would be done
+  --verify    Verify all compressed and merged chat backups without extracting or modifying files
   --keep      Keep the compressed files after extracting them. The original SillyTavern counts
               both files when it deletes old backups, so it would keep fewer of them.
   --yes       Don't ask before extracting
@@ -43,15 +44,16 @@ function findBackupsDirectories(dataRoot) {
 }
 
 /**
- * Finds the files that can be extracted.
+ * Finds the files that can be extracted or verified.
  * @param {string} directory Backups directory
- * @returns {{ single: string[], merged: string[] }}
+ * @returns {{ single: string[], merged: string[], corrupt: string[] }}
  */
 function findFiles(directory) {
     const files = fs.readdirSync(directory, { withFileTypes: true }).filter(x => x.isFile()).map(x => x.name).sort();
     return {
         single: files.filter(x => /^chat_.+\.jsonl\.gz$/.test(x)),
         merged: files.filter(x => /^merged-chat_.+\.jsonl\.gz$/.test(x)),
+        corrupt: files.filter(x => /^corrupt-merged-chat_.+\.jsonl\.gz$/.test(x)),
     };
 }
 
@@ -68,11 +70,14 @@ function readBackups(filePath, isMerged) {
     }
 
     let text;
+    /** @type {string[]} */
+    const errors = [];
     try {
         text = zlib.gunzipSync(compressed).toString('utf8');
     } catch {
         // Each backup is checked below, so those at the start of an incomplete file can still be extracted
         text = zlib.gunzipSync(compressed, { finishFlush: zlib.constants.Z_SYNC_FLUSH }).toString('utf8');
+        errors.push('Gzip stream is truncated or has a damaged trailer');
     }
 
     const lines = text.split('\n');
@@ -83,11 +88,9 @@ function readBackups(filePath, isMerged) {
 
     /** @type {Extracted[]} */
     const backups = [];
-    /** @type {string[]} */
-    const errors = [];
     for (const backup of index.backups) {
         const name = String(backup?.name).replace(/\.gz$/, '');
-        if (path.basename(name) !== name || !/^chat_.+\.jsonl$/.test(name)) {
+        if (name.includes('\0') || name.includes('/') || name.includes('\\') || path.basename(name) !== name || !/^chat_.+\.jsonl$/.test(name)) {
             errors.push(`Invalid file name: ${name}`);
             continue;
         }
@@ -160,7 +163,7 @@ function formatSize(bytes) {
  */
 async function main(args) {
     const options = new Set(args.filter(x => x.startsWith('-')));
-    const unknown = [...options].filter(x => !['--dry-run', '--keep', '--yes', '--help'].includes(x));
+    const unknown = [...options].filter(x => !['--dry-run', '--verify', '--keep', '--yes', '--help'].includes(x));
     const paths = args.filter(x => !x.startsWith('-'));
     if (options.has('--help') || unknown.length > 0 || paths.length > 1) {
         unknown.length > 0 && console.error(`Unknown option: ${unknown.join(', ')}\n`);
@@ -176,8 +179,18 @@ async function main(args) {
 
     const directories = findBackupsDirectories(dataRoot).map(directory => ({ directory, ...findFiles(directory) }));
     const fileCount = directories.reduce((sum, x) => sum + x.single.length + x.merged.length, 0);
+    const corruptCount = directories.reduce((sum, x) => sum + x.corrupt.length, 0);
     if (fileCount === 0) {
         console.log(`There are no compressed chat backups in ${dataRoot}`);
+        if (options.has('--verify') && corruptCount > 0) {
+            for (const { directory, corrupt } of directories) {
+                for (const name of corrupt) {
+                    console.error(`Quarantined corrupt merged backup: ${path.join(directory, name)}`);
+                }
+            }
+            console.error(`Found ${corruptCount} quarantined corrupt merged backup file(s).`);
+            return 1;
+        }
         return 0;
     }
 
@@ -186,7 +199,12 @@ async function main(args) {
     let totalSize = 0;
     let unreadable = 0;
     let damaged = 0;
-    for (const { directory, single, merged } of directories) {
+    for (const { directory, single, merged, corrupt } of directories) {
+        if (options.has('--verify')) {
+            for (const name of corrupt) {
+                console.error(`Quarantined corrupt merged backup: ${path.join(directory, name)}`);
+            }
+        }
         const seenNames = new Set();
         const files = [
             ...single.map(name => ({ name, isMerged: false })),
@@ -214,6 +232,15 @@ async function main(args) {
                 console.error(`Can't be extracted: ${path.join(directory, name)}: ${error.message}`);
             }
         }
+    }
+
+    if (options.has('--verify')) {
+        console.log(`Verified ${backupCount} chat backups across ${fileCount - unreadable} readable compressed files in ${dataRoot}.`);
+        if (unreadable > 0 || damaged > 0 || corruptCount > 0) {
+            console.error(`Issues found: ${unreadable} unreadable file(s), ${damaged} partially damaged merged file(s), ${corruptCount} quarantined corrupt file(s).`);
+            return 1;
+        }
+        return 0;
     }
 
     const freeSpace = fs.statfsSync(dataRoot);
