@@ -252,13 +252,207 @@ describe('total backup size limit', () => {
     test('chats with very long names are backed up', async () => {
         const backupsDir = path.join(workDir, 'backups-long');
         fs.mkdirSync(backupsDir);
-        // The longest name that fits without compression
+        // Existing lengths up to 228 stay backward-compatible; longer names hash-truncate safely
         for (const length of [214, 225, 226, 228]) {
             const name = 'a'.repeat(length);
             await backups.backupChat(backupsDir, name, `contents ${length}`);
             const [file] = await backups.listChatBackups(backupsDir, { key: name });
             expect(file.isCompressed).toBe(length <= 225);
             expect((await backups.readChatBackup(path.join(backupsDir, file.name))).toString()).toBe(`contents ${length}`);
+        }
+
+        for (const length of [260, 400]) {
+            const name = 'b'.repeat(length);
+            const expectedKey = backups.getBackupKey(name);
+            expect(expectedKey.length).toBeLessThanOrEqual(222);
+            await backups.backupChat(backupsDir, name, `contents ${length}`);
+            const [file] = await backups.listChatBackups(backupsDir, { key: expectedKey });
+            expect(file.isCompressed).toBe(true);
+            expect(file.name.length).toBeLessThanOrEqual(255);
+            expect((await backups.readChatBackup(path.join(backupsDir, file.name))).toString()).toBe(`contents ${length}`);
+
+            // Pre-overwrite snapshots also stay within 255 bytes
+            const preKey = backups.getBackupKey(name, backups.PRE_OVERWRITE_PREFIX);
+            await backups.backupChat(backupsDir, name, `overwrite ${length}`, backups.PRE_OVERWRITE_PREFIX);
+            const [preFile] = await backups.listChatBackups(backupsDir, { key: preKey, prefix: backups.PRE_OVERWRITE_PREFIX });
+            expect(preFile.name.length).toBeLessThanOrEqual(255);
+            expect((await backups.readChatBackup(path.join(backupsDir, preFile.name))).toString()).toBe(`overwrite ${length}`);
+        }
+    });
+
+    test('same-second distinct backups get collision suffixes and sort newest first', async () => {
+        const backupsDir = makeDir('same-second-backups');
+        process.env.SILLYTAVERN_BACKUPS_COMMON_NUMBEROFBACKUPS = '10';
+        process.env.SILLYTAVERN_BACKUPS_CHAT_MAXTOTALSIZE = '0';
+        backups.resetChatBackupsForTests();
+        try {
+            await backups.backupChat(backupsDir, 'Rapid', 'version 1');
+            await backups.backupChat(backupsDir, 'Rapid', 'version 2');
+            await backups.backupChat(backupsDir, 'Rapid', 'version 3');
+
+            const listed = await backups.listChatBackups(backupsDir, { key: 'rapid' });
+            expect(listed).toHaveLength(3);
+            const contents = await Promise.all(listed.map(async f => (await backups.readChatBackup(path.join(backupsDir, f.name))).toString('utf8')));
+            expect(contents.sort()).toEqual(['version 1', 'version 2', 'version 3']);
+
+            // Force equal mtimeMs to verify tie-break sorting puts _02 > _01 > base
+            const fixedSec = 1767225600;
+            for (const f of listed) {
+                fs.utimesSync(path.join(backupsDir, f.name), fixedSec, fixedSec);
+            }
+            const tied = await backups.listChatBackups(backupsDir, { key: 'rapid' });
+            const tiedContents = await Promise.all(tied.map(async f => (await backups.readChatBackup(path.join(backupsDir, f.name))).toString('utf8')));
+            expect(tiedContents).toEqual(['version 3', 'version 2', 'version 1']);
+        } finally {
+            process.env.SILLYTAVERN_BACKUPS_COMMON_NUMBEROFBACKUPS = '1';
+            backups.resetChatBackupsForTests();
+        }
+    });
+
+    test('sudden truncation of the same chat creates a protected pre-truncate snapshot, but switching chats does not', async () => {
+        const backupsDir = makeDir('truncation-guard');
+        process.env.SILLYTAVERN_BACKUPS_COMMON_NUMBEROFBACKUPS = '5';
+        process.env.SILLYTAVERN_BACKUPS_CHAT_MAXTOTALBACKUPS = '1';
+        process.env.SILLYTAVERN_BACKUPS_CHAT_MAXTOTALSIZE = '0';
+        backups.resetChatBackupsForTests();
+        try {
+            const makeLongChat = (integrity, count) => [
+                JSON.stringify({ user_name: 'U', character_name: 'C', chat_metadata: { integrity } }),
+                ...Array.from({ length: count }, (_, i) => JSON.stringify({ name: 'C', mes: `msg ${i}` })),
+            ].join('\n');
+
+            const fullChat = makeLongChat('chat-uuid-1', 20);
+            const differentShortChat = makeLongChat('chat-uuid-2', 2);
+            const truncatedChat = makeLongChat('chat-uuid-1', 3);
+
+            await backups.backupChat(backupsDir, 'Hero', fullChat);
+            // Different chat of the same character: must NOT trigger pre-truncate
+            await backups.backupChat(backupsDir, 'Hero', differentShortChat);
+            expect(fs.readdirSync(backupsDir).filter(f => f.startsWith(backups.PRE_TRUNCATE_PREFIX))).toEqual([]);
+
+            // Back to full chat, then suddenly truncated under the same integrity slug
+            await backups.backupChat(backupsDir, 'Hero', fullChat);
+            await backups.backupChat(backupsDir, 'Hero', truncatedChat);
+            const preTruncate = fs.readdirSync(backupsDir).filter(f => f.startsWith(backups.PRE_TRUNCATE_PREFIX));
+            expect(preTruncate).toHaveLength(1);
+            expect((await backups.readChatBackup(path.join(backupsDir, preTruncate[0]))).toString('utf8')).toBe(fullChat);
+
+            // Even with maxTotalBackups = 1, protected pre-truncate and pre-overwrite snapshots are not evicted
+            await backups.backupChat(backupsDir, 'Hero', fullChat, backups.PRE_OVERWRITE_PREFIX);
+            backups.resetChatBackupsForTests();
+            await backups.backupChat(backupsDir, 'Other', makeLongChat('other-uuid', 2));
+            const remaining = fs.readdirSync(backupsDir);
+            expect(remaining.some(f => f.startsWith(backups.PRE_TRUNCATE_PREFIX))).toBe(true);
+            expect(remaining.some(f => f.startsWith(backups.PRE_OVERWRITE_PREFIX))).toBe(true);
+
+            // UTF-8 BOM header and complete wipe (0 lines) also trigger pre-truncate protection
+            const bomDir = makeDir('truncation-guard-bom-wipe');
+            const bomFullChat = '\uFEFF' + makeLongChat('bom-uuid-1', 15);
+            const bomTruncated = '\uFEFF' + makeLongChat('bom-uuid-1', 2);
+            await backups.backupChat(bomDir, 'BomHero', bomFullChat);
+            await backups.backupChat(bomDir, 'BomHero', bomTruncated);
+            expect(fs.readdirSync(bomDir).filter(f => f.startsWith(backups.PRE_TRUNCATE_PREFIX))).toHaveLength(1);
+
+            const wipeDir = makeDir('truncation-guard-wipe');
+            await backups.backupChat(wipeDir, 'WipeHero', fullChat);
+            await backups.backupChat(wipeDir, 'WipeHero', '');
+            const wipeSnapshots = fs.readdirSync(wipeDir).filter(f => f.startsWith(backups.PRE_TRUNCATE_PREFIX));
+            expect(wipeSnapshots).toHaveLength(1);
+            expect((await backups.readChatBackup(path.join(wipeDir, wipeSnapshots[0]))).toString('utf8')).toBe(fullChat);
+        } finally {
+            process.env.SILLYTAVERN_BACKUPS_COMMON_NUMBEROFBACKUPS = '1';
+            process.env.SILLYTAVERN_BACKUPS_CHAT_MAXTOTALBACKUPS = '-1';
+            backups.resetChatBackupsForTests();
+        }
+    });
+
+    test('truncated protected-prefix keys do not collide or deadlock with chat_ keys', async () => {
+        const backupsDir = makeDir('prefix-collision-deadlock');
+        process.env.SILLYTAVERN_BACKUPS_COMMON_NUMBEROFBACKUPS = '5';
+        backups.resetChatBackupsForTests();
+        try {
+            const repeatedTruncate = 'pre_truncate_'.repeat(18);
+            const repeatedOverwrite = 'pre_overwrite_'.repeat(17);
+            expect(`${backups.CHAT_BACKUPS_PREFIX}${backups.getBackupKey(repeatedTruncate, backups.CHAT_BACKUPS_PREFIX)}`)
+                .not.toBe(`${backups.PRE_TRUNCATE_PREFIX}${backups.getBackupKey(repeatedTruncate, backups.PRE_TRUNCATE_PREFIX)}`);
+            expect(`${backups.CHAT_BACKUPS_PREFIX}${backups.getBackupKey(repeatedOverwrite, backups.CHAT_BACKUPS_PREFIX)}`)
+                .not.toBe(`${backups.PRE_OVERWRITE_PREFIX}${backups.getBackupKey(repeatedOverwrite, backups.PRE_OVERWRITE_PREFIX)}`);
+
+            const longChat = [
+                JSON.stringify({ user_name: 'U', character_name: 'C', chat_metadata: { integrity: 'deadlock-test' } }),
+                ...Array.from({ length: 15 }, (_, i) => JSON.stringify({ name: 'C', mes: `line ${i}` })),
+            ].join('\n');
+            const shortChat = [
+                JSON.stringify({ user_name: 'U', character_name: 'C', chat_metadata: { integrity: 'deadlock-test' } }),
+                JSON.stringify({ name: 'C', mes: 'only one' }),
+            ].join('\n');
+
+            await backups.backupChat(backupsDir, repeatedTruncate, longChat);
+            // Would self-deadlock if truncated lock IDs collided
+            await backups.backupChat(backupsDir, repeatedTruncate, shortChat);
+            await backups.waitForChatBackups();
+            expect(fs.readdirSync(backupsDir).some(f => f.startsWith(backups.PRE_TRUNCATE_PREFIX))).toBe(true);
+        } finally {
+            process.env.SILLYTAVERN_BACKUPS_COMMON_NUMBEROFBACKUPS = '1';
+            backups.resetChatBackupsForTests();
+        }
+    });
+
+    test('rejects path traversal in backup name helpers and deletion/read APIs', async () => {
+        const backupsDir = makeDir('traversal-backups');
+        const victimFile = path.join(workDir, 'victim.txt');
+        fs.writeFileSync(victimFile, 'keep me');
+
+        expect(backups.parseChatBackupName('chat_../../victim_20260101-000000.jsonl.gz')).toBeNull();
+        expect(backups.parseChatBackupName('chat_a\\..\\b_20260101-000000.jsonl.gz')).toBeNull();
+        expect(backups.parseChatBackupName('chat_a\0b_20260101-000000.jsonl.gz')).toBeNull();
+        expect(await backups.readChatBackupByName(backupsDir, '../victim.txt')).toBeNull();
+        expect(await backups.readChatBackupByName(backupsDir, 'chat_a\0b_20260101-000000.jsonl.gz')).toBeNull();
+        expect(await backups.deleteChatBackup(backupsDir, '../victim.txt')).toBe(false);
+        expect(await backups.deleteChatBackup(backupsDir, 'chat_../victim_20260101-000000.jsonl.gz')).toBe(false);
+        expect(await backups.deleteMergedChatBackupFile(backupsDir, 'merged-chat_../victim.jsonl.gz')).toBe(false);
+        expect(fs.readFileSync(victimFile, 'utf8')).toBe('keep me');
+    });
+
+    test('orders numeric collision suffixes numerically even above _99', async () => {
+        const backupsDir = makeDir('numeric-suffix-order');
+        const fixedSec = 1767225600;
+        for (const name of [
+            'chat_num_20260101-120000.jsonl.gz',
+            'chat_num_20260101-120000_01.jsonl.gz',
+            'chat_num_20260101-120000_99.jsonl.gz',
+            'chat_num_20260101-120000_100.jsonl.gz',
+        ]) {
+            const p = path.join(backupsDir, name);
+            fs.writeFileSync(p, 'x');
+            fs.utimesSync(p, fixedSec, fixedSec);
+        }
+        const listed = await backups.listChatBackups(backupsDir, { key: 'num' });
+        expect(listed.map(x => x.name)).toEqual([
+            'chat_num_20260101-120000_100.jsonl.gz',
+            'chat_num_20260101-120000_99.jsonl.gz',
+            'chat_num_20260101-120000_01.jsonl.gz',
+            'chat_num_20260101-120000.jsonl.gz',
+        ]);
+    });
+
+    test('sync exit backups write atomically and avoid same-second collisions', async () => {
+        const backupsDir = makeDir('sync-exit-backups');
+        process.env.SILLYTAVERN_BACKUPS_COMMON_NUMBEROFBACKUPS = '5';
+        process.env.SILLYTAVERN_BACKUPS_CHAT_MAXTOTALSIZE = '0';
+        backups.resetChatBackupsForTests();
+        try {
+            backups.setChatBackupsExiting();
+            backups.backupChat(backupsDir, 'SyncChat', 'exit v1');
+            backups.backupChat(backupsDir, 'SyncChat', 'exit v2');
+            const filesOnDisk = fs.readdirSync(backupsDir).filter(f => !f.endsWith('.tmp'));
+            expect(filesOnDisk).toHaveLength(2);
+            expect(fs.readdirSync(backupsDir).filter(f => f.endsWith('.tmp'))).toEqual([]);
+            const readAll = await Promise.all(filesOnDisk.map(async f => (await backups.readChatBackup(path.join(backupsDir, f))).toString('utf8')));
+            expect(readAll.sort()).toEqual(['exit v1', 'exit v2']);
+        } finally {
+            process.env.SILLYTAVERN_BACKUPS_COMMON_NUMBEROFBACKUPS = '1';
+            backups.resetChatBackupsForTests();
         }
     });
 });
