@@ -1938,7 +1938,8 @@ export function normalizeExpressionTextRank(rawRank, maxRank) {
  */
 function extractPositiveSpeakers(node) {
     if (node.type === 'filter' && node.kind === 'from') {
-        return [/** @type {StringFilter} */ (node.filter).value];
+        const filter = /** @type {StringFilter} */ (node.filter);
+        return [filter.value];
     }
     if (node.type === 'or' && node.children.length > 0) {
         /** @type {string[]} */
