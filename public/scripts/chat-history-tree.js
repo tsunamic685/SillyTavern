@@ -4,17 +4,18 @@
  * top-most root chat so newest branches always appear first without unusable multi-level nesting.
  */
 
-export const RECENT_CHATS_DEFAULT_LIMIT = 5;
+export const RECENT_CHATS_DEFAULT_LIMIT = 50;
 export const MAX_VISUAL_TREE_DEPTH = 1;
 export const BRANCH_CHILDREN_PAGE_SIZE = 50;
 export const INITIAL_VISIBLE_TREE_ROWS = 150;
 export const VISIBLE_TREE_CHUNK_SIZE = 60;
 export const CHAT_HISTORY_RECENT_COLLAPSED_KEY = 'ChatHistoryRecentCollapsed';
 export const CHAT_HISTORY_SORT_ORDER_KEY = 'ChatHistorySortOrder';
+export const CHAT_HISTORY_COMPACT_ROWS_KEY = 'ChatHistoryCompactRows';
 
 const LEGACY_SUFFIX_REGEX = /^(.+?)\s+-\s+(?:Checkpoint|Branch)\s+#\d+$/i;
 const LEGACY_PREFIX_REGEX = /^(?:Checkpoint|Branch)\s+#\d+\s+-\s+(.+)$/i;
-const CHECKPOINT_NAME_REGEX = /\bcheckpoint\b/i;
+const KIND_TOKEN_REGEX = /\b(branch|checkpoint)\b/gi;
 
 /** Cached collator for fast natural-numeric tie-breaking (e.g. Branch #100 vs Branch #2). */
 const naturalCollator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
@@ -103,6 +104,9 @@ export function inferLegacyParentName(fileName) {
 
 /**
  * Classifies a chat node as `'root'`, `'checkpoint'`, or `'branch'`.
+ * Uses the LAST `branch` / `checkpoint` token in the filename so chained names such as
+ * `Story - Checkpoint #1 - Branch #3` classify accurately as `'branch'`, and
+ * `Story - Branch #8 - Checkpoint #1` classify accurately as `'checkpoint'`.
  * @param {string} fileName Chat filename without extension
  * @param {boolean} hasParent Whether the chat has a parent (`main_chat` or inferred legacy parent)
  * @returns {ChatNodeKind}
@@ -111,7 +115,14 @@ export function classifyChildKind(fileName, hasParent) {
     if (!hasParent) {
         return 'root';
     }
-    return CHECKPOINT_NAME_REGEX.test(String(fileName ?? '')) ? 'checkpoint' : 'branch';
+    const name = String(fileName ?? '');
+    let lastToken = '';
+    KIND_TOKEN_REGEX.lastIndex = 0;
+    let match;
+    while ((match = KIND_TOKEN_REGEX.exec(name)) !== null) {
+        lastToken = match[1].toLowerCase();
+    }
+    return lastToken === 'checkpoint' ? 'checkpoint' : 'branch';
 }
 
 /**
@@ -130,6 +141,94 @@ export function formatShortParentLabel(parentName, rootName) {
         return parent.slice(root.length + 3);
     }
     return parent;
+}
+
+/**
+ * Formats a child branch/checkpoint display title under its root chat:
+ * strips the redundant `"<root> - "` prefix and keeps the trailing distinguishing segment(s)
+ * readable on a single line without duplicating the direct parent shown in the lineage badge.
+ * @param {string} fileName Full child chat filename
+ * @param {string} rootName Root chat filename
+ * @param {number} [maxSegments=1] Maximum trailing chain segments to show
+ * @returns {string}
+ */
+export function formatChildDisplayName(fileName, rootName, maxSegments = 1) {
+    const stripped = formatShortParentLabel(fileName, rootName);
+    if (!stripped || stripped === String(fileName ?? '').trim()) {
+        return stripped;
+    }
+    const segments = stripped.split(' - ').map(s => s.trim()).filter(Boolean);
+    if (segments.length <= 1) {
+        return stripped;
+    }
+    if (maxSegments <= 1) {
+        return segments[segments.length - 1];
+    }
+    if (segments.length <= maxSegments) {
+        return segments.join(' › ');
+    }
+    return `… › ${segments.slice(-maxSegments).join(' › ')}`;
+}
+
+/**
+ * Formats the direct parent lineage badge for a sub-branch, keeping the trailing segment
+ * (the actual direct parent) readable instead of truncating it away from the right.
+ * @param {string} parentName Direct parent chat filename
+ * @param {string} rootName Root chat filename
+ * @returns {string}
+ */
+export function formatDirectParentTail(parentName, rootName) {
+    const stripped = formatShortParentLabel(parentName, rootName);
+    if (!stripped) {
+        return '';
+    }
+    const segments = stripped.split(' - ').map(s => s.trim()).filter(Boolean);
+    if (segments.length <= 1) {
+        return stripped;
+    }
+    return segments[segments.length - 1];
+}
+
+/**
+ * Middle-truncates a long chat filename on clean segment/word boundaries so both the start
+ * (character/root name) and the distinguishing tail (e.g. `Checkpoint #1 - Branch #3`) stay readable.
+ * @param {string} fileName Full chat filename
+ * @param {number} [maxLength=56] Maximum character length before middle truncation
+ * @returns {string}
+ */
+export function formatMiddleTruncatedName(fileName, maxLength = 56) {
+    const text = String(fileName ?? '');
+    if (text.length <= maxLength || maxLength < 12) {
+        return text;
+    }
+    const ellipsis = ' … ';
+    const budget = maxLength - ellipsis.length;
+    const targetHead = Math.max(4, Math.floor(budget * 0.35));
+    const targetTail = budget - targetHead;
+
+    let head = text.slice(0, targetHead).trimEnd();
+    const headSep = head.lastIndexOf(' - ');
+    if (headSep >= 4) {
+        head = head.slice(0, headSep);
+    } else {
+        const headSpace = head.lastIndexOf(' ');
+        if (headSpace >= 4) {
+            head = head.slice(0, headSpace);
+        }
+    }
+
+    let tail = text.slice(text.length - targetTail).trimStart();
+    const tailSep = tail.indexOf(' - ');
+    if (tailSep >= 0 && tail.length - (tailSep + 3) >= 8) {
+        tail = tail.slice(tailSep + 3);
+    } else {
+        const tailSpace = tail.indexOf(' ');
+        if (tailSpace > 0 && tail.length - (tailSpace + 1) >= 8) {
+            tail = tail.slice(tailSpace + 1);
+        }
+    }
+
+    return `${head}${ellipsis}${tail}`;
 }
 
 /**
@@ -375,6 +474,7 @@ export function buildChatHistoryTree(items, { sortOrder = 'newest' } = {}) {
  * @param {Set<string>} [options.activeAncestorSet] Ancestor filenames containing the current chat
  * @param {Map<string, number>} [options.childLimits] Per-parent visible direct child limits
  * @param {number} [options.defaultChildPageSize=BRANCH_CHILDREN_PAGE_SIZE] Default direct children shown per expanded parent
+ * @param {'all'|'branch'|'checkpoint'} [options.childKindFilter='all'] Filter displayed children by kind
  * @param {boolean} [options.isSearching=false] Whether a search/filter query is active
  * @returns {VisibleTreeEntry[]}
  */
@@ -386,6 +486,7 @@ export function flattenVisibleTree(roots, {
     activeAncestorSet = new Set(),
     childLimits = new Map(),
     defaultChildPageSize = BRANCH_CHILDREN_PAGE_SIZE,
+    childKindFilter = 'all',
     isSearching = false,
 } = {}) {
     /** @type {VisibleTreeEntry[]} */
@@ -393,12 +494,16 @@ export function flattenVisibleTree(roots, {
 
     for (let r = 0; r < roots.length; r++) {
         const root = roots[r];
-        const hasChildren = root.children.length > 0;
+        const filteredChildren = childKindFilter === 'all'
+            ? root.children
+            : root.children.filter(child => child.kind === childKindFilter);
+        const hasChildren = filteredChildren.length > 0;
         const isExpanded = hasChildren && !collapsedParents.has(root.fileName) && (
             expandAllActive
             || expandedParents.has(root.fileName)
             || autoExpandSet.has(root.fileName)
             || isSearching
+            || childKindFilter !== 'all'
         );
         const containsCurrentChat = hasChildren && activeAncestorSet.has(root.fileName);
 
@@ -412,18 +517,18 @@ export function flattenVisibleTree(roots, {
 
         if (isExpanded) {
             const rawLimit = childLimits.get(root.fileName) ?? defaultChildPageSize;
-            const visibleCount = Math.min(rawLimit, root.children.length);
+            const visibleCount = Math.min(rawLimit, filteredChildren.length);
             for (let c = 0; c < visibleCount; c++) {
                 entries.push({
                     type: 'node',
-                    node: root.children[c],
+                    node: filteredChildren[c],
                     visualDepth: 1,
                     isExpanded: false,
                     containsCurrentChat: false,
                 });
             }
 
-            const remaining = root.children.length - visibleCount;
+            const remaining = filteredChildren.length - visibleCount;
             if (remaining > 0) {
                 entries.push({
                     type: 'show_more',
