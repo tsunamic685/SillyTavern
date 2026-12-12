@@ -821,4 +821,259 @@ describe('Chat syntax search endpoint', () => {
         expect(byName.get('Before Boss Fight')?.main_chat).toBe('Main Story');
         expect(byName.get('Side Quest - Checkpoint #1')?.main_chat).toBe('Side Quest');
     });
+
+    test('parses boolean expressions with precedence, grouping, NOR, XOR, and natural-language safety', () => {
+        // Lowercase English words and casual parentheticals stay verbatim plain text
+        for (const plain of [
+            'the king and queen',
+            'to be or not to be',
+            'neither here nor there',
+            'Alice (laughing)',
+            'hello :)',
+            '"char:Alice OR char:Bob"',
+            '"NOT dragon"',
+        ]) {
+            const parsed = syntax.parseChatSearchQuery(plain);
+            expect(parsed.hasSyntax).toBe(false);
+            expect(parsed.hasExpressions).toBe(false);
+            expect(parsed.invalid).toBe(false);
+            expect(parsed.text).toBe(plain);
+        }
+
+        // Valid boolean expressions
+        const complex = syntax.parseChatSearchQuery('(char:Alice OR char:Bob) AND NOT tag:Archive');
+        expect(complex.hasSyntax).toBe(true);
+        expect(complex.hasExpressions).toBe(true);
+        expect(complex.invalid).toBe(false);
+        expect(complex.expression).toMatchObject({
+            type: 'and',
+            children: [
+                {
+                    type: 'or',
+                    children: [
+                        { type: 'filter', kind: 'character', filter: { value: 'alice', negated: false } },
+                        { type: 'filter', kind: 'character', filter: { value: 'bob', negated: false } },
+                    ],
+                },
+                {
+                    type: 'not',
+                    child: { type: 'filter', kind: 'tag', filter: { value: 'archive', negated: false } },
+                },
+            ],
+        });
+
+        // Precedence: NOT > AND (implicit or explicit) > XOR > OR / NOR
+        const prec = syntax.parseChatSearchQuery('tag:A OR tag:B AND NOT tag:C');
+        expect(prec.invalid).toBe(false);
+        expect(prec.expression?.type).toBe('or');
+        expect(prec.expression?.children[1]?.type).toBe('and');
+        expect(prec.expression?.children[1]?.children[1]?.type).toBe('not');
+
+        // Function-style NOR(...) and infix NOR flatten N-ary children cleanly
+        const norFunc = syntax.parseChatSearchQuery('NOR(tag:Draft, tag:Archive, tag:NSFW)');
+        expect(norFunc.invalid).toBe(false);
+        expect(norFunc.expression).toMatchObject({
+            type: 'nor',
+            children: [
+                { type: 'filter', kind: 'tag', filter: { value: 'draft' } },
+                { type: 'filter', kind: 'tag', filter: { value: 'archive' } },
+                { type: 'filter', kind: 'tag', filter: { value: 'nsfw' } },
+            ],
+        });
+
+        const norInfix = syntax.parseChatSearchQuery('tag:Draft NOR tag:Archive NOR tag:NSFW');
+        expect(norInfix.invalid).toBe(false);
+        expect(norInfix.expression?.type).toBe('nor');
+        expect(norInfix.expression?.children).toHaveLength(3);
+
+        // Shorthand `-(...)` and implicit AND before `NOR(...)`
+        const negGroup = syntax.parseChatSearchQuery('persona:Arthur -(tag:Draft OR tag:Archive)');
+        expect(negGroup.invalid).toBe(false);
+        expect(negGroup.needsPersonaRegistry).toBe(true);
+        expect(negGroup.expression?.type).toBe('and');
+        expect(negGroup.expression?.children[1]?.type).toBe('not');
+
+        const implicitNor = syntax.parseChatSearchQuery('persona:Arthur NOR(tag:Draft, tag:Archive)');
+        expect(implicitNor.invalid).toBe(false);
+        expect(implicitNor.expression?.type).toBe('and');
+        expect(implicitNor.expression?.children[1]?.type).toBe('nor');
+
+        // Malformed boolean expressions mark `invalid: true` (safe 0 matches)
+        for (const bad of [
+            '(tag:SFW',
+            'tag:SFW)',
+            '((tag:SFW)',
+            'tag:SFW AND ()',
+            'OR tag:SFW',
+            'tag:SFW OR',
+            'AND tag:SFW',
+            'tag:SFW AND',
+            'NOT',
+            'tag:SFW NOT',
+            'NOR()',
+            'NOR(tag:SFW,)',
+            'NOR(, tag:SFW)',
+            'tag:SFW OR after:notadate',
+            '('.repeat(70) + 'tag:SFW' + ')'.repeat(70),
+        ]) {
+            const parsed = syntax.parseChatSearchQuery(bad);
+            expect(parsed.hasSyntax).toBe(true);
+            expect(parsed.invalid).toBe(true);
+        }
+    });
+
+    test('evaluates AND, OR, NOT, NOR, XOR, and grouped expressions across metadata, participants, and messages', async () => {
+        writeSettings(
+            {
+                'arthur.png': 'Sir Arthur',
+                'lyra.png': 'Lyra',
+            },
+            {
+                'arthur.png': { title: 'Paladin' },
+            },
+        );
+
+        writeGroup('party-expr', {
+            'alice-fav': {
+                header: { create_date: '2025-02-10T10:00:00Z', chat_metadata: { persona: 'arthur.png', tags: ['Favorite', 'SFW'] } },
+                messages: [
+                    { name: 'Alice', is_user: false, mes: 'The dragon slept in the mountains.', send_date: '2025-02-10T10:01:00Z' },
+                    { name: 'Sir Arthur', is_user: true, original_avatar: 'arthur.png', mes: 'We march to the castle at dawn.', send_date: '2025-02-10T10:05:00Z' },
+                ],
+            },
+            'bob-draft': {
+                header: { create_date: '2025-02-20T10:00:00Z', chat_metadata: { persona: 'arthur.png', tags: ['Draft'] } },
+                messages: [
+                    { name: 'Bob', is_user: false, mes: 'A wyvern circled overhead.', send_date: '2025-02-20T10:01:00Z' },
+                ],
+            },
+            'alice-bob-archive': {
+                header: { create_date: '2025-06-01T10:00:00Z', chat_metadata: { persona: 'lyra.png', tags: ['Archive'] } },
+                messages: [
+                    { name: 'Alice', is_user: false, mes: 'The king sat upon the throne.', send_date: '2025-06-01T10:01:00Z' },
+                    { name: 'Bob', is_user: false, mes: 'He ruled the forest.', send_date: '2025-06-01T10:02:00Z' },
+                ],
+            },
+            'charlie-kingdom': {
+                header: { create_date: '2025-07-01T10:00:00Z', chat_metadata: { persona: 'lyra.png', tags: ['SFW'] } },
+                messages: [
+                    { name: 'Charlie', is_user: false, mes: 'The kingdom looked peaceful while looking west.', send_date: '2025-07-01T10:01:00Z' },
+                ],
+            },
+            'prefix-dragons': {
+                header: { create_date: '2025-08-01T10:00:00Z', chat_metadata: { persona: 'arthur.png', tags: [] } },
+                messages: [
+                    { name: 'Charlie', is_user: false, mes: 'Many dragons flew overhead.', send_date: '2025-08-01T10:01:00Z' },
+                ],
+            },
+        });
+
+        const opts = { group_id: 'party-expr', avatar_url: null };
+
+        // Grouped OR + AND NOT
+        expect(await search('(char:Alice OR char:Bob) AND NOT tag:Archive', opts)).toEqual(['alice-fav', 'bob-draft']);
+
+        // Persona AND grouped text OR (exact "dragon" / "wyvern" outrank prefix "dragons")
+        expect(await search('persona:"Sir Arthur" AND (dragon OR wyvern)', opts)).toEqual(['alice-fav', 'bob-draft']);
+
+        // NOR(...) function, infix NOR, NOT (...), and -(...)
+        expect(await search('NOR(tag:Draft, tag:Archive)', opts)).toEqual(['alice-fav', 'charlie-kingdom', 'prefix-dragons']);
+        expect(await search('tag:Draft NOR tag:Archive', opts)).toEqual(['alice-fav', 'charlie-kingdom', 'prefix-dragons']);
+        expect(await search('NOT (tag:Draft OR tag:Archive)', opts)).toEqual(['alice-fav', 'charlie-kingdom', 'prefix-dragons']);
+        expect(await search('-(tag:Draft OR tag:Archive)', opts)).toEqual(['alice-fav', 'charlie-kingdom', 'prefix-dragons']);
+        expect(await search('NOR(tag:Draft, tag:Archive, tag:SFW)', opts)).toEqual(['prefix-dragons']);
+        expect(await search('tag:Draft NOR tag:Archive NOR tag:SFW', opts)).toEqual(['prefix-dragons']);
+
+        // Date range AND group OR metadata tag
+        expect(await search('(after:2025-02-01 before:2025-03-01) OR tag:Archive', opts)).toEqual(['alice-bob-archive', 'alice-fav', 'bob-draft']);
+
+        // XOR: Alice or Bob, but NOT both
+        expect(await search('char:Alice XOR char:Bob', opts)).toEqual(['alice-fav', 'bob-draft']);
+
+        // Explicit AND matches terms across different messages in the same chat
+        expect(await search('dragon AND castle', opts)).toEqual(['alice-fav']);
+        // Plain adjacency without AND still requires same message
+        expect(await search('dragon castle', opts)).toEqual([]);
+
+        // Negated text inside NOT / NOR uses strict whole-word matching (doesn't exclude "kingdom" or "looking")
+        expect(await search('NOT king', opts)).toEqual(['alice-fav', 'bob-draft', 'charlie-kingdom', 'prefix-dragons']);
+        expect(await search('NOR(king, wyvern)', opts)).toEqual(['alice-fav', 'charlie-kingdom', 'prefix-dragons']);
+
+        // Double negation restores positive matching
+        expect(await search('NOT NOT tag:Favorite', opts)).toEqual(['alice-fav']);
+
+        // Mixed metadata OR text keeps metadata matches at top tier alongside whole-word text matches
+        expect(await search('tag:Favorite OR wyvern', opts)).toEqual(['alice-fav', 'bob-draft']);
+        expect(await search('tag:Archive OR dragon', opts)).toEqual(['alice-bob-archive', 'alice-fav']);
+
+        // Speaker scoping (`from:`) inside boolean expressions
+        expect(await search('from:Alice AND (dragon OR king)', opts)).toEqual(['alice-bob-archive', 'alice-fav']);
+        expect(await search('(from:Alice dragon) OR (from:Bob wyvern)', opts)).toEqual(['alice-fav', 'bob-draft']);
+        expect(await search('(from:Alice OR from:Bob) AND forest', opts)).toEqual(['alice-bob-archive']);
+        expect(await search('(from:Alice OR from:Charlie) AND wyvern', opts)).toEqual([]);
+        // `from:` inside OR does NOT scope unrelated text siblings
+        expect(await search('from:Alice OR wyvern', opts)).toEqual(['alice-bob-archive', 'alice-fav', 'bob-draft']);
+
+        // Malformed expressions safely return empty results
+        expect(await search('(char:Alice OR', opts)).toEqual([]);
+        expect(await search('NOR()', opts)).toEqual([]);
+    });
+
+    test('evaluates boolean expressions consistently across large, compressed, metadata, limit, and bulk-tag paths', async () => {
+        const filler = 'x'.repeat(3000);
+        const bigMessages = Array.from({ length: 400 }, (_, i) => ({
+            name: i % 2 === 0 ? 'Alice' : 'User',
+            is_user: i % 2 === 1,
+            mes: i === 395 ? `Found a hidden wyvern ${filler}` : `Message ${i} ${filler}`,
+            send_date: '2025-04-01T10:00:00Z',
+        }));
+
+        const plainPath = writeCharChat('plain-fav', [
+            { name: 'Alice', is_user: false, mes: 'The dragon slept.', send_date: '2025-04-01T10:00:00Z' },
+        ], { chat_metadata: { tags: ['Favorite'] } });
+        const draftPath = writeCharChat('plain-draft', [
+            { name: 'Alice', is_user: false, mes: 'The dragon slept.', send_date: '2025-04-02T10:00:00Z' },
+        ], { chat_metadata: { tags: ['Draft'] } });
+        const largePath = writeCharChat('large-wyvern', bigMessages, { chat_metadata: { tags: ['SFW'] } });
+
+        const gzPath = path.join(root, 'chats', 'Test', 'compressed-wyvern.jsonl.gz');
+        fs.writeFileSync(gzPath, zlib.gzipSync(fs.readFileSync(largePath)));
+
+        // Streaming (large, compressed, and withMetadata) paths match identical boolean expressions
+        const exprMatcher = chats.createChatSearchMatcher('(tag:Favorite OR wyvern) AND NOT tag:Draft');
+        for (const [filePath, withMetadata, expected] of [
+            [plainPath, false, true],
+            [plainPath, true, true],
+            [draftPath, false, false],
+            [draftPath, true, false],
+            [largePath, false, true],
+            [largePath, true, true],
+            [gzPath, false, true],
+        ]) {
+            const info = await chats.getChatInfo(filePath, {}, withMetadata, exprMatcher);
+            expect(info.filters_matched).toBe(expected);
+            expect(info.match).toBe(expected);
+        }
+
+        // Limit pagination with pure-boolean expressions
+        expect(await search('NOR(tag:Draft, tag:Missing)', { limit: 1 })).toHaveLength(1);
+        expect(await search('NOR(tag:Draft, tag:Missing)')).toEqual(['large-wyvern', 'plain-fav']);
+
+        // Bulk tag editing accepts boolean expressions as query
+        const bulkResponse = await fetch(`http://127.0.0.1:${server.address().port}/chats/tags/bulk`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                avatar_url: 'Test.png',
+                action: 'add',
+                tags: ['Reviewed'],
+                query: '(tag:Favorite OR wyvern) AND NOT tag:Draft',
+            }),
+        });
+        expect(bulkResponse.status).toBe(200);
+        const bulkBody = await bulkResponse.json();
+        expect(bulkBody.matched).toBe(2);
+        expect(bulkBody.updated).toBe(2);
+        expect(await search('tag:=Reviewed')).toEqual(['large-wyvern', 'plain-fav']);
+    });
 });
