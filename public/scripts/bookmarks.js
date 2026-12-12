@@ -27,7 +27,6 @@ import {
     saveGroupBookmarkChat,
     selected_group,
 } from './group-chats.js';
-import { loader } from './action-loader.js';
 import { getLastMessageId } from './macros.js';
 import { Popup } from './popup.js';
 import { SlashCommand } from './slash-commands/SlashCommand.js';
@@ -686,7 +685,7 @@ export function initBookmarks() {
     $('#option_back_to_main').on('click', backToMainChat);
     $('#option_convert_to_group').on('click', convertSoloToGroupChat);
 
-    $(document).on('click', '.select_chat_block, .mes_bookmark', async function (e) {
+    $(document).on('click', '.select_chat_block, .select_chat_quick_item, .mes_bookmark', async function (e) {
         // If shift is held down, we are not following the bookmark, but creating a new one
         const mes = $(this).closest('.mes');
         if (e.shiftKey && mes.length) {
@@ -705,21 +704,15 @@ export function initBookmarks() {
 
         cancelChatHistoryLoading();
 
-        const loaderHandle = loader.show({
-            slug: 'chat-load',
-            title: t`Chat History`,
-            message: t`Loading chat…`,
-            toastMode: loader.ToastMode.STATIC,
-        });
+        const isFromHistoryMenu = $(this).hasClass('select_chat_block') || $(this).hasClass('select_chat_quick_item');
+        if (isFromHistoryMenu) {
+            $('#shadow_select_chat_popup').css('display', 'none');
+        }
 
-        try {
-            if (selected_group) {
-                await openGroupChat(selected_group, fileName);
-            } else {
-                await openCharacterChat(fileName);
-            }
-        } finally {
-            await loaderHandle.hide();
+        if (selected_group) {
+            await openGroupChat(selected_group, fileName);
+        } else {
+            await openCharacterChat(fileName);
         }
 
         $('#shadow_select_chat_popup').css('display', 'none');

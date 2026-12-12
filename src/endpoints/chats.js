@@ -7,7 +7,7 @@ import process from 'node:process';
 
 import express from 'express';
 import sanitize from 'sanitize-filename';
-import { sync as writeFileAtomicSync } from 'write-file-atomic';
+import writeFileAtomic, { sync as writeFileAtomicSync } from 'write-file-atomic';
 import _ from 'lodash';
 import bytes from 'bytes';
 
@@ -60,7 +60,7 @@ const RECENT_CHATS_CONCURRENCY = 16;
  * @param {(item: T) => Promise<R>} mapFunction Function to map an item
  * @returns {Promise<R[]>} Results in the order of the items
  */
-async function mapConcurrently(items, concurrency, mapFunction) {
+export async function mapConcurrently(items, concurrency, mapFunction) {
     /** @type {R[]} */
     const results = new Array(items.length);
     let nextIndex = 0;
@@ -118,6 +118,7 @@ process.on('exit', () => {
     for (const func of backupFunctions.values()) {
         func.flush();
     }
+    flushChatInfoDiskCacheSync();
 });
 
 /**
@@ -375,7 +376,10 @@ async function checkChatIntegrity(filePath, integritySlug) {
  * @property {number} [chat_items] - The number of chat items in the file
  * @property {string} [mes] - The last message in the chat
  * @property {number|string} [last_mes] - The timestamp of the last message
+ * @property {number} [updated_ms] - Parsed epoch ms of the last message
+ * @property {number} [mtime_ms] - File modification time in epoch ms
  * @property {object} [chat_metadata] - Additional chat metadata
+ * @property {string} [main_chat] - Parent chat name if this chat is a branch or checkpoint
  * @property {boolean} [match] - Whether the chat matches the search criteria
  * @property {number} [match_rank] - With a text query, the rank of the chat's best message (see {@link ChatTextQuery})
  */
@@ -928,6 +932,259 @@ function getFallbackCreatedMs(stats) {
 const chatInfoCache = new Map();
 const CHAT_INFO_CACHE_MAX_ENTRIES = 10_000;
 const CHAT_INFO_CACHE_MAX_MESSAGE_LENGTH = 32 * 1024;
+const CHAT_INFO_DISK_CACHE_VERSION = 1;
+const CHAT_INFO_DISK_FLUSH_DELAY_MS = 5_000;
+
+/** @type {boolean|null} */
+let chatInfoDiskCacheEnabled = null;
+let chatInfoDiskCacheLoaded = false;
+/** @type {Promise<void>|null} */
+let chatInfoDiskLoadPromise = null;
+let chatInfoDiskDirty = false;
+/** @type {ReturnType<typeof setTimeout>|null} */
+let chatInfoDiskFlushTimer = null;
+/** @type {Promise<void>|null} */
+let chatInfoDiskFlushPromise = null;
+/** @type {Set<string>} Paths invalidated before initial disk hydration finished */
+const chatInfoInvalidatedBeforeLoad = new Set();
+
+/**
+ * Checks whether disk caching is enabled in config (read lazily so tests can configure before use).
+ * @returns {boolean}
+ */
+function isChatInfoDiskCacheEnabled() {
+    chatInfoDiskCacheEnabled ??= !!getConfigValue('performance.useDiskCache', true, 'boolean');
+    return chatInfoDiskCacheEnabled;
+}
+
+/**
+ * Returns the path to the persistent chat summary cache file, or null if DATA_ROOT is unset.
+ * @returns {string|null}
+ */
+function getChatInfoCacheFilePath() {
+    if (!globalThis.DATA_ROOT) {
+        return null;
+    }
+    return path.join(globalThis.DATA_ROOT, '_cache', 'chats', 'chat-info-cache.json');
+}
+
+/**
+ * Validates the shape of a persisted {@link ChatInfoCacheEntry} loaded from disk.
+ * @param {any} entry Candidate entry
+ * @returns {entry is ChatInfoCacheEntry}
+ */
+function isValidPersistedChatInfoEntry(entry) {
+    return Boolean(
+        entry
+        && typeof entry === 'object'
+        && !Array.isArray(entry)
+        && Number.isFinite(entry.size)
+        && Number.isFinite(entry.ino)
+        && Number.isFinite(entry.mtimeMs)
+        && Number.isFinite(entry.ctimeMs)
+        && Number.isInteger(entry.chat_items)
+        && entry.chat_items >= 0
+        && typeof entry.mes === 'string'
+        && entry.mes.length <= CHAT_INFO_CACHE_MAX_MESSAGE_LENGTH
+        && (typeof entry.last_mes === 'string' || Number.isFinite(entry.last_mes))
+        && Number.isFinite(entry.createdMs)
+        && Number.isFinite(entry.updatedMs)
+        && Array.isArray(entry.tags)
+        && entry.tags.every(tag => typeof tag === 'string')
+        && typeof entry.mainChat === 'string'
+        && typeof entry.hasLastLine === 'boolean',
+    );
+}
+
+/**
+ * Marks the persistent chat summary cache as needing a debounced write to disk.
+ */
+function markChatInfoDiskCacheDirty() {
+    if (!getChatInfoCacheFilePath() || !isChatInfoDiskCacheEnabled()) {
+        return;
+    }
+    chatInfoDiskDirty = true;
+    if (chatInfoDiskFlushTimer === null) {
+        chatInfoDiskFlushTimer = setTimeout(() => {
+            chatInfoDiskFlushTimer = null;
+            void flushChatInfoDiskCache();
+        }, CHAT_INFO_DISK_FLUSH_DELAY_MS);
+        chatInfoDiskFlushTimer.unref?.();
+    }
+}
+
+/**
+ * Hydrates `chatInfoCache` from disk once per server run. Concurrent callers share one read.
+ * @returns {Promise<void>}
+ */
+async function ensureChatInfoDiskCacheLoaded() {
+    if (chatInfoDiskCacheLoaded) {
+        return;
+    }
+    const cacheFilePath = getChatInfoCacheFilePath();
+    if (!cacheFilePath || !isChatInfoDiskCacheEnabled()) {
+        chatInfoDiskCacheLoaded = true;
+        chatInfoInvalidatedBeforeLoad.clear();
+        return;
+    }
+    if (chatInfoDiskLoadPromise) {
+        return chatInfoDiskLoadPromise;
+    }
+
+    chatInfoDiskLoadPromise = (async () => {
+        try {
+            const raw = await fs.promises.readFile(cacheFilePath, 'utf8');
+            const parsed = JSON.parse(raw);
+            if (parsed?.version !== CHAT_INFO_DISK_CACHE_VERSION || !Array.isArray(parsed.entries)) {
+                return;
+            }
+            const startIndex = Math.max(0, parsed.entries.length - CHAT_INFO_CACHE_MAX_ENTRIES);
+            for (let i = startIndex; i < parsed.entries.length; i++) {
+                const pair = parsed.entries[i];
+                if (!Array.isArray(pair) || pair.length !== 2) {
+                    continue;
+                }
+                const [filePath, entry] = pair;
+                if (typeof filePath !== 'string' || !filePath) {
+                    continue;
+                }
+                if (chatInfoCache.has(filePath) || chatInfoInvalidatedBeforeLoad.has(filePath)) {
+                    continue;
+                }
+                if (!isValidPersistedChatInfoEntry(entry)) {
+                    continue;
+                }
+                chatInfoCache.set(filePath, entry);
+            }
+            while (chatInfoCache.size > CHAT_INFO_CACHE_MAX_ENTRIES) {
+                chatInfoCache.delete(chatInfoCache.keys().next().value);
+            }
+        } catch (error) {
+            if (error?.code !== 'ENOENT') {
+                console.warn('Could not load chat info disk cache, starting fresh:', error?.message ?? error);
+            }
+        } finally {
+            chatInfoDiskCacheLoaded = true;
+            chatInfoDiskLoadPromise = null;
+            chatInfoInvalidatedBeforeLoad.clear();
+        }
+    })();
+
+    return chatInfoDiskLoadPromise;
+}
+
+/**
+ * Eagerly initializes the persistent chat summary cache on server startup.
+ * @returns {Promise<void>}
+ */
+export async function initChatInfoDiskCache() {
+    await ensureChatInfoDiskCacheLoaded();
+}
+
+/**
+ * Flushes pending chat summary cache updates atomically to disk.
+ * @returns {Promise<void>}
+ */
+export async function flushChatInfoDiskCache() {
+    if (chatInfoDiskFlushTimer !== null) {
+        clearTimeout(chatInfoDiskFlushTimer);
+        chatInfoDiskFlushTimer = null;
+    }
+    const cacheFilePath = getChatInfoCacheFilePath();
+    if (!chatInfoDiskDirty || !cacheFilePath || !isChatInfoDiskCacheEnabled()) {
+        if (!cacheFilePath) {
+            chatInfoDiskDirty = false;
+        }
+        return;
+    }
+    if (chatInfoDiskFlushPromise) {
+        await chatInfoDiskFlushPromise;
+        if (!chatInfoDiskDirty) {
+            return;
+        }
+    }
+
+    const doFlush = async () => {
+        while (chatInfoDiskDirty) {
+            chatInfoDiskDirty = false;
+            const payload = JSON.stringify({
+                version: CHAT_INFO_DISK_CACHE_VERSION,
+                entries: [...chatInfoCache.entries()],
+            });
+            try {
+                await fs.promises.mkdir(path.dirname(cacheFilePath), { recursive: true });
+                await writeFileAtomic(cacheFilePath, payload, 'utf8');
+            } catch (error) {
+                console.warn('Could not write chat info disk cache:', error?.message ?? error);
+                break;
+            }
+        }
+    };
+
+    chatInfoDiskFlushPromise = doFlush().finally(() => {
+        chatInfoDiskFlushPromise = null;
+    });
+    return chatInfoDiskFlushPromise;
+}
+
+/**
+ * Synchronously flushes pending chat summary cache updates on process exit.
+ */
+function flushChatInfoDiskCacheSync() {
+    if (chatInfoDiskFlushTimer !== null) {
+        clearTimeout(chatInfoDiskFlushTimer);
+        chatInfoDiskFlushTimer = null;
+    }
+    const cacheFilePath = getChatInfoCacheFilePath();
+    if (!chatInfoDiskDirty || !cacheFilePath || !isChatInfoDiskCacheEnabled()) {
+        if (!cacheFilePath) {
+            chatInfoDiskDirty = false;
+        }
+        return;
+    }
+    chatInfoDiskDirty = false;
+    try {
+        const payload = JSON.stringify({
+            version: CHAT_INFO_DISK_CACHE_VERSION,
+            entries: [...chatInfoCache.entries()],
+        });
+        fs.mkdirSync(path.dirname(cacheFilePath), { recursive: true });
+        writeFileAtomicSync(cacheFilePath, payload, 'utf8');
+    } catch (error) {
+        console.warn('Could not write chat info disk cache on exit:', error?.message ?? error);
+    }
+}
+
+/**
+ * Flushes and cleans up the chat summary disk cache during graceful server shutdown.
+ * @returns {Promise<void>}
+ */
+export async function disposeChatInfoDiskCache() {
+    await flushChatInfoDiskCache();
+}
+
+/**
+ * Resets in-memory and disk-loader cache state for unit tests.
+ * @param {object} [options] Options
+ * @param {boolean} [options.clearMemory=true] Whether to clear `chatInfoCache`
+ * @param {boolean} [options.resetDiskState=true] Whether to reset disk hydration & config flags
+ */
+export function resetChatInfoCacheForTesting({ clearMemory = true, resetDiskState = true } = {}) {
+    if (chatInfoDiskFlushTimer !== null) {
+        clearTimeout(chatInfoDiskFlushTimer);
+        chatInfoDiskFlushTimer = null;
+    }
+    if (clearMemory) {
+        chatInfoCache.clear();
+    }
+    if (resetDiskState) {
+        chatInfoDiskCacheEnabled = null;
+        chatInfoDiskCacheLoaded = false;
+        chatInfoDiskLoadPromise = null;
+        chatInfoDiskDirty = false;
+        chatInfoInvalidatedBeforeLoad.clear();
+    }
+}
 
 /**
  * Cached participants extracted from a chat file, valid while size/inode/mtime/ctime are unchanged.
@@ -996,6 +1253,7 @@ function getCachedChatInfo(pathToFile, stats) {
     }
     if (entry.size !== stats.size || entry.ino !== stats.ino || entry.mtimeMs !== stats.mtimeMs || entry.ctimeMs !== stats.ctimeMs) {
         chatInfoCache.delete(pathToFile);
+        markChatInfoDiskCacheDirty();
         return null;
     }
     // Refresh the entry's position for least-recently-used eviction
@@ -1010,14 +1268,18 @@ function getCachedChatInfo(pathToFile, stats) {
  * @param {ChatInfoCacheEntry} entry Summary to store
  */
 function setCachedChatInfo(pathToFile, entry) {
-    chatInfoCache.delete(pathToFile);
+    const hadPrevious = chatInfoCache.delete(pathToFile);
     if (typeof entry.mes === 'string' && entry.mes.length > CHAT_INFO_CACHE_MAX_MESSAGE_LENGTH) {
+        if (hadPrevious) {
+            markChatInfoDiskCacheDirty();
+        }
         return;
     }
     chatInfoCache.set(pathToFile, entry);
     while (chatInfoCache.size > CHAT_INFO_CACHE_MAX_ENTRIES) {
         chatInfoCache.delete(chatInfoCache.keys().next().value);
     }
+    markChatInfoDiskCacheDirty();
 }
 
 /** Matches a "mes" key and the first character of its value in a raw JSON line */
@@ -1479,11 +1741,73 @@ function deleteSearchIndexEntry(pathToFile) {
 }
 
 /**
+ * Moves cached summary, participant, and search index entries for a renamed chat file
+ * so subsequent chat history opens and searches don't have to re-read the file from disk.
+ * @param {string} oldPath Previous file path
+ * @param {string} newPath New file path
+ * @param {fs.Stats|null} newStats Current stats of the renamed file
+ */
+function moveChatCache(oldPath, newPath, newStats) {
+    if (!newStats) {
+        invalidateChatCache(oldPath);
+        invalidateChatCache(newPath);
+        return;
+    }
+
+    if (!chatInfoDiskCacheLoaded) {
+        chatInfoInvalidatedBeforeLoad.add(oldPath);
+    }
+    const infoEntry = chatInfoCache.get(oldPath);
+    const removedOld = chatInfoCache.delete(oldPath);
+    if (infoEntry) {
+        setCachedChatInfo(newPath, {
+            ...infoEntry,
+            size: newStats.size,
+            ino: newStats.ino,
+            mtimeMs: newStats.mtimeMs,
+            ctimeMs: newStats.ctimeMs,
+        });
+    } else {
+        const removedNew = chatInfoCache.delete(newPath);
+        if (removedOld || removedNew) {
+            markChatInfoDiskCacheDirty();
+        }
+    }
+
+    const participantEntry = chatParticipantCache.get(oldPath);
+    chatParticipantCache.delete(oldPath);
+    if (participantEntry) {
+        setCachedParticipants(newPath, newStats, participantEntry.participants);
+    } else {
+        chatParticipantCache.delete(newPath);
+    }
+
+    const searchEntry = chatSearchIndex.get(oldPath);
+    if (searchEntry) {
+        chatSearchIndex.delete(oldPath);
+        deleteSearchIndexEntry(newPath);
+        searchEntry.size = newStats.size;
+        searchEntry.ino = newStats.ino;
+        searchEntry.mtimeMs = newStats.mtimeMs;
+        searchEntry.ctimeMs = newStats.ctimeMs;
+        searchEntry.lastUsed = Date.now();
+        chatSearchIndex.set(newPath, searchEntry);
+    } else {
+        deleteSearchIndexEntry(newPath);
+    }
+}
+
+/**
  * Removes a chat file from the summary cache, participant cache, and search index.
  * @param {string} pathToFile Path to the chat file
  */
 export function invalidateChatCache(pathToFile) {
-    chatInfoCache.delete(pathToFile);
+    if (!chatInfoDiskCacheLoaded) {
+        chatInfoInvalidatedBeforeLoad.add(pathToFile);
+    }
+    if (chatInfoCache.delete(pathToFile)) {
+        markChatInfoDiskCacheDirty();
+    }
     chatParticipantCache.delete(pathToFile);
     deleteSearchIndexEntry(pathToFile);
 }
@@ -1849,11 +2173,12 @@ function scanBufferForSyntax(contents, syntaxQuery, effectiveMinRank) {
  * @param {AbortSignal} [options.signal] - Aborts reading the file. The returned promise is then rejected.
  * @param {Set<string>} [options.searchedFiles] - All files of the current search, whose search index entries are kept
  * @param {number} [options.minRank=1] - Minimum rank of interest for text queries; lower-ranked chats report rank 0
+ * @param {fs.Stats|null} [options.stats=null] - Pre-fetched file stats to avoid redundant `stat()` syscalls
  * @returns {Promise<ChatInfo>}
  *
  * @typedef {(textArray: string[]) => boolean} ChatMatchFunction
  */
-export async function getChatInfo(pathToFile, additionalData = {}, withMetadata = false, matcher = null, { signal, searchedFiles = new Set(), minRank = 1 } = {}) {
+export async function getChatInfo(pathToFile, additionalData = {}, withMetadata = false, matcher = null, { signal, searchedFiles = new Set(), minRank = 1, stats: prefetchedStats = null } = {}) {
     signal?.throwIfAborted();
 
     const parsedPath = path.parse(pathToFile);
@@ -1889,14 +2214,16 @@ export async function getChatInfo(pathToFile, additionalData = {}, withMetadata 
         };
     }
 
-    let stats;
-    try {
-        stats = await fs.promises.stat(pathToFile);
-    } catch (error) {
-        if (error.code === 'ENOENT') {
-            return chatVanished();
+    let stats = prefetchedStats;
+    if (!stats) {
+        try {
+            stats = await fs.promises.stat(pathToFile);
+        } catch (error) {
+            if (error.code === 'ENOENT') {
+                return chatVanished();
+            }
+            throw error;
         }
-        throw error;
     }
 
     signal?.throwIfAborted();
@@ -1911,7 +2238,10 @@ export async function getChatInfo(pathToFile, additionalData = {}, withMetadata 
         chat_items: 0,
         mes: '[The chat is empty]',
         last_mes: stats.mtimeMs,
+        updated_ms: stats.mtimeMs,
+        mtime_ms: stats.mtimeMs,
         tags: [],
+        main_chat: '',
         ...additionalData,
     };
 
@@ -1944,7 +2274,10 @@ export async function getChatInfo(pathToFile, additionalData = {}, withMetadata 
             chatData.chat_items = summary.chat_items;
             chatData.mes = summary.mes;
             chatData.last_mes = summary.last_mes;
+            chatData.updated_ms = summary.updatedMs;
+            chatData.mtime_ms = summary.mtimeMs;
             chatData.tags = summary.tags;
+            chatData.main_chat = summary.mainChat || '';
             chatData.match = hasMatcher ? matchRank > 0 : true;
             if (textQuery || syntaxQuery) {
                 chatData.match_rank = matchRank;
@@ -1956,6 +2289,9 @@ export async function getChatInfo(pathToFile, additionalData = {}, withMetadata 
         return chatData;
     };
 
+    if (!chatInfoDiskCacheLoaded) {
+        await ensureChatInfoDiskCacheLoaded();
+    }
     let cached = getCachedChatInfo(pathToFile, stats);
     /** @type {Buffer|null} The whole file, if it was read at once */
     let contents = null;
@@ -2431,7 +2767,43 @@ export function getChatData(chatFilePath) {
     return chatData;
 }
 
-router.post('/get', validateAvatarUrlMiddleware, function (request, response) {
+/**
+ * Reads a JSONL chat file asynchronously and serializes it as a JSON array string
+ * without re-stringifying parsed message objects.
+ * @param {string} chatFilePath The full chat file path.
+ * @returns {Promise<string>} Serialized JSON array string (or '[]' if missing/empty).
+ */
+async function getChatDataJson(chatFilePath) {
+    let chatJSON = '';
+    try {
+        chatJSON = await fs.promises.readFile(chatFilePath, 'utf8');
+    } catch (error) {
+        if (error?.code !== 'ENOENT') {
+            console.warn(`Could not read chat file: ${chatFilePath}`, error);
+        }
+    }
+
+    if (chatJSON.length === 0) {
+        console.warn(`File not found: ${chatFilePath}. The chat does not exist or is empty.`);
+        return '[]';
+    }
+
+    const lines = chatJSON.split('\n');
+    /** @type {string[]} */
+    const validLines = [];
+    for (let i = 0; i < lines.length; i++) {
+        const trimmed = lines[i].trim();
+        if (!trimmed) {
+            continue;
+        }
+        if (tryParse(trimmed)) {
+            validLines.push(trimmed);
+        }
+    }
+    return `[${validLines.join(',')}]`;
+}
+
+router.post('/get', validateAvatarUrlMiddleware, async function (request, response) {
     try {
         const dirName = String(request.body.avatar_url).replace('.png', '');
         const directoryPath = path.join(request.user.directories.chats, dirName);
@@ -2453,7 +2825,8 @@ router.post('/get', validateAvatarUrlMiddleware, function (request, response) {
         const chatFileName = `${String(request.body.file_name)}.jsonl`;
         const chatFilePath = path.join(directoryPath, sanitize(chatFileName));
 
-        return response.send(getChatData(chatFilePath));
+        const json = await getChatDataJson(chatFilePath);
+        return response.type('application/json').send(json);
     } catch (error) {
         console.error(error);
         return response.send({});
@@ -2483,10 +2856,23 @@ router.post('/rename', validateAvatarUrlMiddleware, async function (request, res
             return response.status(400).send({ error: true });
         }
 
-        fs.copyFileSync(pathToOriginalFile, pathToRenamedFile);
-        fs.unlinkSync(pathToOriginalFile);
-        invalidateChatCache(pathToOriginalFile);
-        invalidateChatCache(pathToRenamedFile);
+        try {
+            await fs.promises.rename(pathToOriginalFile, pathToRenamedFile);
+        } catch (renameErr) {
+            if (renameErr?.code !== 'EXDEV') {
+                throw renameErr;
+            }
+            await fs.promises.copyFile(pathToOriginalFile, pathToRenamedFile);
+            await fs.promises.unlink(pathToOriginalFile);
+        }
+
+        let renamedStats = null;
+        try {
+            renamedStats = await fs.promises.stat(pathToRenamedFile);
+        } catch {
+            renamedStats = null;
+        }
+        moveChatCache(pathToOriginalFile, pathToRenamedFile, renamedStats);
         console.info('Successfully renamed chat file.');
         return response.send({ ok: true, sanitizedFileName });
     } catch (error) {
@@ -2728,7 +3114,7 @@ router.post('/import', validateAvatarUrlMiddleware, function (request, response)
     }
 });
 
-router.post('/group/get', (request, response) => {
+router.post('/group/get', async (request, response) => {
     if (!request.body || !request.body.id) {
         return response.sendStatus(400);
     }
@@ -2736,7 +3122,8 @@ router.post('/group/get', (request, response) => {
     const id = request.body.id;
     const chatFilePath = path.join(request.user.directories.groupChats, sanitize(`${id}.jsonl`));
 
-    return response.send(getChatData(chatFilePath));
+    const json = await getChatDataJson(chatFilePath);
+    return response.type('application/json').send(json);
 });
 
 router.post('/group/info', async (request, response) => {
@@ -2861,7 +3248,11 @@ router.post('/search', validateAvatarUrlMiddleware, async function (request, res
          * @property {string} [file_size] - The size of the chat file in a human-readable format
          * @property {number} [message_count] - The number of messages in the chat
          * @property {number|string} [last_mes] - The timestamp of the last message
+         * @property {number} [last_mes_ms] - Parsed epoch ms of the last message
+         * @property {number} [mtime_ms] - File modification time in epoch ms
          * @property {string} [preview_message] - A preview of the last message
+         * @property {string[]} [tags] - Chat tags
+         * @property {string} [main_chat] - Parent chat name if this chat is a branch or checkpoint
          */
 
         // Parse optional chat search syntax (char:, persona:, from:, after:, before:, created:, updated:, name:, messages:, -exclusions)
@@ -2898,21 +3289,31 @@ router.post('/search', validateAvatarUrlMiddleware, async function (request, res
             chatFiles = chatFiles.filter(file => matchesFileNameSyntax(path.parse(file).name, syntaxQuery));
         }
 
-        // When a limit is requested, scan the most recently modified files first and stop early
+        // When a limit or offset is requested, scan the most recently modified files first and stop early
         // once enough results are found, so that large chat histories don't need to be read in full.
         const limit = Number(request.body.limit);
         const hasLimit = Number.isSafeInteger(limit) && limit > 0;
+        const offset = Number(request.body.offset);
+        const hasOffset = Number.isSafeInteger(offset) && offset > 0;
+        const targetCount = hasLimit ? (hasOffset ? offset + limit : limit) : 0;
+        /** @type {Map<string, fs.Stats>} */
+        const fileStats = new Map();
 
-        if (hasLimit) {
-            const statResults = await Promise.allSettled(chatFiles.map(file => fs.promises.stat(file)));
-            const fileTimes = new Map();
-            statResults.forEach((result, index) => {
-                if (result.status === 'fulfilled') {
-                    fileTimes.set(chatFiles[index], result.value.mtimeMs);
+        if (hasLimit || hasOffset) {
+            const statResults = await mapConcurrently(chatFiles, RECENT_CHATS_CONCURRENCY, async (file) => {
+                try {
+                    return await fs.promises.stat(file);
+                } catch {
+                    return null;
+                }
+            });
+            statResults.forEach((stats, index) => {
+                if (stats) {
+                    fileStats.set(chatFiles[index], stats);
                 }
             });
             // Files that failed to stat are dropped here; getChatInfo would skip them anyway
-            chatFiles = chatFiles.filter(file => fileTimes.has(file)).sort((a, b) => fileTimes.get(b) - fileTimes.get(a));
+            chatFiles = chatFiles.filter(file => fileStats.has(file)).sort((a, b) => fileStats.get(b).mtimeMs - fileStats.get(a).mtimeMs);
 
             // Always scan the currently open chat first so it is shown regardless of its modification time
             const currentChat = typeof request.body.current_chat === 'string' ? request.body.current_chat : '';
@@ -2941,14 +3342,20 @@ router.post('/search', validateAvatarUrlMiddleware, async function (request, res
         const pending = new Map();
         let nextFileIndex = 0;
         const fillQueue = () => {
-            // Once the current best tier has already reached `limit`, lower-or-equal messages can neither
+            // Once the current best tier has already reached `targetCount`, lower-or-equal messages can neither
             // enter that bucket nor raise `bestMessageRank`, so only strictly higher ranks matter.
-            const minRank = hasLimit && bestMessageRank > 0 && resultsByRank[bestMessageRank].length >= limit
+            const minRank = hasLimit && bestMessageRank > 0 && resultsByRank[bestMessageRank].length >= targetCount
                 ? Math.min(maxRank, bestMessageRank + 1)
                 : Math.max(1, bestMessageRank);
             while (pending.size < SEARCH_CONCURRENCY && nextFileIndex < chatFiles.length) {
                 const index = nextFileIndex++;
-                const promise = getChatInfo(chatFiles[index], {}, false, matcher, { signal: scanController.signal, searchedFiles, minRank })
+                const filePath = chatFiles[index];
+                const promise = getChatInfo(filePath, {}, false, matcher, {
+                    signal: scanController.signal,
+                    searchedFiles,
+                    minRank,
+                    stats: fileStats.get(filePath) ?? null,
+                })
                     .then(value => ({ value }), error => ({ error }));
                 pending.set(index, promise);
             }
@@ -2956,7 +3363,7 @@ router.post('/search', validateAvatarUrlMiddleware, async function (request, res
 
         try {
             for (let index = 0; index < chatFiles.length; index++) {
-                if (hasLimit && bestMessageRank >= maxRank && resultsByRank[maxRank].length >= limit) {
+                if (hasLimit && bestMessageRank >= maxRank && resultsByRank[maxRank].length >= targetCount) {
                     break;
                 }
 
@@ -3005,11 +3412,14 @@ router.post('/search', validateAvatarUrlMiddleware, async function (request, res
                     file_size: chatInfo.file_size,
                     message_count: chatInfo.chat_items,
                     last_mes: chatInfo.last_mes,
+                    last_mes_ms: chatInfo.updated_ms ?? 0,
+                    mtime_ms: chatInfo.mtime_ms ?? 0,
                     preview_message: getPreviewMessage(chatInfo.mes),
                     tags: chatInfo.tags ?? [],
+                    main_chat: chatInfo.main_chat ?? '',
                 };
                 for (let r = minRank; r <= rank; r++) {
-                    if (!hasLimit || resultsByRank[r].length < limit) {
+                    if (!hasLimit || resultsByRank[r].length < targetCount) {
                         resultsByRank[r].push(result);
                     }
                 }
@@ -3019,7 +3429,12 @@ router.post('/search', validateAvatarUrlMiddleware, async function (request, res
             scanController.abort();
         }
 
-        return response.send(resultsByRank[Math.max(1, bestMessageRank)]);
+        const matchedResults = resultsByRank[Math.max(1, bestMessageRank)];
+        const pageResults = hasOffset ? matchedResults.slice(offset, hasLimit ? offset + limit : undefined) : matchedResults;
+        if (!matcher) {
+            response.setHeader('X-Chat-Total-Count', String(chatFiles.length));
+        }
+        return response.send(pageResults);
     } catch (error) {
         console.error('Chat search error:', error);
         return response.status(500).json({ error: 'Search failed' });
@@ -3461,7 +3876,7 @@ router.post('/recent', async function (request, response) {
         const allChatFiles = (await mapConcurrently(chatFilePaths, RECENT_CHATS_CONCURRENCY, async (chatFile) => {
             try {
                 const stats = await fs.promises.stat(chatFile.filePath);
-                return { ...chatFile, mtime: stats.mtimeMs, pinned: false };
+                return { ...chatFile, mtime: stats.mtimeMs, stats, pinned: false };
             } catch {
                 // Skip chats that don't exist, such as those that were deleted from a group
                 return null;
@@ -3480,14 +3895,16 @@ router.post('/recent', async function (request, response) {
 
             return b.mtime - a.mtime;
         }).slice(0, max);
-        const jsonFilesPromise = recentChats.map((file) => {
-            const withMetadata = !!request.body.metadata;
-            return file.groupId
-                ? getChatInfo(file.filePath, { group: file.groupId }, withMetadata)
-                : getChatInfo(file.filePath, { avatar: file.pngFile }, withMetadata);
-        });
-
-        const chatData = (await Promise.allSettled(jsonFilesPromise)).filter(x => x.status === 'fulfilled').map(x => x.value);
+        const withMetadata = !!request.body.metadata;
+        const chatData = (await mapConcurrently(recentChats, SEARCH_CONCURRENCY, async (file) => {
+            try {
+                return file.groupId
+                    ? await getChatInfo(file.filePath, { group: file.groupId }, withMetadata, null, { stats: file.stats })
+                    : await getChatInfo(file.filePath, { avatar: file.pngFile }, withMetadata, null, { stats: file.stats });
+            } catch {
+                return null;
+            }
+        })).filter(x => x !== null);
         const validFiles = chatData.filter(i => i.file_name);
 
         return response.send(validFiles);

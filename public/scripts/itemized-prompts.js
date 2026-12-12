@@ -94,6 +94,27 @@ export async function deleteItemizedPrompts(chatId) {
 }
 
 /**
+ * Migrates stored itemized prompts when a chat is renamed.
+ * @param {string} oldChatId Previous chat ID
+ * @param {string} newChatId New chat ID
+ */
+export async function renameItemizedPrompts(oldChatId, newChatId) {
+    try {
+        if (!oldChatId || !newChatId || oldChatId === newChatId) {
+            return;
+        }
+
+        const stored = await promptStorage.getItem(oldChatId);
+        if (stored !== null && stored !== undefined) {
+            await promptStorage.setItem(newChatId, stored);
+            await promptStorage.removeItem(oldChatId);
+        }
+    } catch {
+        console.log('Error renaming itemized prompts for chat', oldChatId, '->', newChatId);
+    }
+}
+
+/**
  * Empties the itemized prompts array and caches.
  */
 export async function clearItemizedPrompts() {

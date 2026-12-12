@@ -5534,6 +5534,11 @@
                                     <input id="auto-load-chat-checkbox" type="checkbox" />
                                     <small data-i18n="Auto-load Last Chat">Auto-load Last Chat</small>
                                 </label>
+                                <label class="checkbox_label" for="enhanced_chat_history" title="Experimental: Show collapsible branches and checkpoints, a pinned current chat bar, Recent tab, and quick branch/checkpoint filters in Chat History. Uncheck to use the classic flat list." data-i18n="[title]Experimental: Show collapsible branches and checkpoints, a pinned current chat bar, Recent tab, and quick branch/checkpoint filters in Chat History. Uncheck to use the classic flat list.">
+                                    <input id="enhanced_chat_history" type="checkbox" />
+                                    <small data-i18n="Enhanced Chat History (Experimental)">Enhanced Chat History (Experimental)</small>
+                                    <i class="fa-solid fa-flask" title="Experimental feature. Currently in development to test." data-i18n="[title]Experimental feature. Currently in development to test."></i>
+                                </label>
                                 <label for="auto_scroll_chat_to_bottom" class="checkbox_label">
                                     <input id="auto_scroll_chat_to_bottom" type="checkbox" />
                                     <small data-i18n="Auto-scroll Chat">Auto-scroll Chat</small>
@@ -6806,15 +6811,19 @@
                         <i class="fa-solid fa-file-import"></i>
                         <span data-i18n="Import Chat">Import Chat</span>
                     </div>
-                    <select id="select_chat_limit" class="text_pole widthFitContent margin0" title="Maximum chats to load at once. Lower values speed up opening and searching chat history." data-i18n="[title]Maximum chats to load at once. Lower values speed up opening and searching chat history.">
-                        <option value="10">10</option>
-                        <option value="25">25</option>
-                        <option value="50">50</option>
-                        <option value="100">100</option>
-                        <option value="250">250</option>
-                        <option value="500">500</option>
-                        <option value="0" data-i18n="All">All</option>
-                    </select>
+                    <label class="select_chat_limit_control menu_button menu_button_icon" for="select_chat_limit" title="Maximum chats to load at once. Lower values speed up opening and searching chat history." data-i18n="[title]Maximum chats to load at once. Lower values speed up opening and searching chat history.">
+                        <span class="select_chat_limit_label opacity70p" data-i18n="Max">Max</span>
+                        <select id="select_chat_limit" class="select_chat_limit_select">
+                            <option value="10">10</option>
+                            <option value="25">25</option>
+                            <option value="50">50</option>
+                            <option value="100">100</option>
+                            <option value="250">250</option>
+                            <option value="500">500</option>
+                            <option value="0" data-i18n="All">All</option>
+                        </select>
+                        <i class="fa-solid fa-chevron-down fa-sm select_chat_limit_chevron"></i>
+                    </label>
                     <input type="search" id="select_chat_search" class="text_pole flex1" data-i18n="[placeholder]Search...;[title]Search messages, chat names, or filter with tag:, has:tag, is:branch, branch:, char:, persona:, from:, after:, before:, created:, updated:, name:, messages:, -exclude" placeholder="Search..." title="Search messages, chat names, or filter with tag:, has:tag, is:branch, branch:, char:, persona:, from:, after:, before:, created:, updated:, name:, messages:, -exclude" autocomplete="off">
                     <button type="button" id="select_chat_search_help" class="menu_button menu_button_icon" aria-expanded="false" aria-controls="select_chat_search_syntax_help" title="Search syntax filters" data-i18n="[title]Search syntax filters">
                         <i class="fa-solid fa-sliders"></i>
