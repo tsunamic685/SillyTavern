@@ -8,6 +8,7 @@ import zlib from 'node:zlib';
 import bytes from 'bytes';
 import sanitize from 'sanitize-filename';
 
+import { readRecentlyCompressed } from './backup-compression.js';
 import { MERGED_PREFIX, addMergedBackups, clearMergedIndexCacheForTests, deleteMergedFile, getMergedBackupsPath, isSafeFileName, normalizeCompressionLevel, parseMergedBackupsName, readMergedBackup, readMergedIndex, removeMergedBackups, syncDirectoryBestEffort, syncDirectorySync, syncFile } from './merged-chat-backups.js';
 import { generateTimestamp, getConfigValue } from './util.js';
 
@@ -26,7 +27,6 @@ const WEEK = 7 * DAY;
 
 const SPACED_OUT_RECENT_BACKUPS = 10;
 const TOTAL_LIMITS_CHECK_INTERVAL = 60 * 1000;
-const MAINTENANCE_START_DELAY = 30 * 1000;
 const UNMERGED_RECENT_BACKUPS = 5;
 const MERGE_BATCH_SIZE = 5;
 const MAX_FILE_NAME_LENGTH = 255;
@@ -138,7 +138,7 @@ let settings = null;
 /** @type {boolean|null} */
 let isEnabled = null;
 
-function isBackupEnabled() {
+export function isChatBackupEnabled() {
     isEnabled ??= !!getConfigValue('backups.chat.enabled', true, 'boolean');
     return isEnabled;
 }
@@ -283,7 +283,14 @@ export async function readChatBackupByName(directory, name, prefix = CHAT_BACKUP
         }
     }
     const parsed = parseChatBackupName(name, prefix);
-    return parsed ? await readMergedBackup(getMergedBackupsPath(directory, parsed.key, prefix), name) : null;
+    if (!parsed) {
+        return null;
+    }
+    const merged = await readMergedBackup(getMergedBackupsPath(directory, parsed.key, prefix), name);
+    if (merged || parsed.isCompressed) {
+        return merged;
+    }
+    return readRecentlyCompressed(filePath, () => readChatBackupByName(directory, name + '.gz', prefix));
 }
 
 /**
@@ -488,7 +495,10 @@ async function pruneAllBackups(directory, prefix) {
     }
     totalLimitsCheckTimes.set(checkKey, Date.now());
 
-    const files = (await listChatBackups(directory, { prefix })).filter(file => !isProtectedBackupName(file.name));
+    // Only hold the directory lock for the scan. Release it before acquiring
+    // individual chat locks to delete old files.
+    const entries = await runForChat(directory, '', '', () => listChatBackups(directory, { prefix }));
+    const files = entries.filter(file => !isProtectedBackupName(file.name));
     // Keep the newest backups until a limit is reached, and delete all older ones
     let totalSize = 0;
     let keptCount = 0;
@@ -977,7 +987,7 @@ export async function deleteLeftoverFiles(directory, prefix = CHAT_BACKUPS_PREFI
  * @returns {Promise<number>} Number of merged backups
  */
 export async function mergeAllOldChatBackups(directory, prefix = CHAT_BACKUPS_PREFIX) {
-    if (!isBackupEnabled() || !getSettings().mergeOld || !fs.existsSync(directory)) {
+    if (!isChatBackupEnabled() || !getSettings().mergeOld || !fs.existsSync(directory)) {
         return 0;
     }
 
@@ -1159,7 +1169,7 @@ function protectTruncationOnExit(directory, name, chatId, syncKey, info) {
  * @returns {Promise<void>|undefined} Resolves when the backup was written
  */
 export function backupChat(directory, name, data, prefix = CHAT_BACKUPS_PREFIX, source) {
-    if (!isBackupEnabled()) {
+    if (!isChatBackupEnabled()) {
         return;
     }
     if (!fs.existsSync(directory)) {
@@ -1264,28 +1274,35 @@ function runForChat(directory, key, prefix, run) {
 }
 
 /**
- * Deletes temporary files that were left behind a while after the server started, and merges the older backups of all
- * chats, if it's enabled.
- * @param {string[]} directories Backups directories
+ * Commit a verified conversion under the same lock as saves, merges and deletes.
+ * A partially completed merge may already contain either spelling of the name.
+ * @param {string} directory
+ * @param {string} key
+ * @param {string} name
+ * @param {() => Promise<boolean>} publish
  */
-export function scheduleChatBackupMaintenance(directories) {
-    if (!isBackupEnabled()) {
-        return;
-    }
-    setTimeout(async () => {
-        for (const directory of directories) {
-            if (isExiting) {
-                break;
-            }
-            try {
-                await deleteLeftoverFiles(directory);
-                const merged = await mergeAllOldChatBackups(directory);
-                merged > 0 && console.info(`Merged ${merged} chat backups in ${directory}`);
-            } catch (error) {
-                console.error('Could not clean up or merge chat backups in', directory, error);
+export function publishCompressedChatBackup(directory, key, name, publish) {
+    return runForChat(directory, key, CHAT_BACKUPS_PREFIX, async () => {
+        // Shutdown's synchronous truncation guard relies on the exact cached
+        // name and version. Leave active snapshots for a later startup.
+        const recent = chatBackupStates.get(getChatId(directory, key, CHAT_BACKUPS_PREFIX));
+        if (recent?.some(entry => entry.name === name)) {
+            return false;
+        }
+        const mergedPath = getMergedBackupsPath(directory, key, CHAT_BACKUPS_PREFIX);
+        if (fs.existsSync(mergedPath)) {
+            const { backups } = await readMergedIndex(mergedPath);
+            if (backups.some(file => file.name === name || file.name === name + '.gz')) {
+                return false;
             }
         }
-    }, MAINTENANCE_START_DELAY).unref();
+        if (isExiting) {
+            return false;
+        }
+        // The empty prefix and key reserve a directory-wide lock for total
+        // retention scans. They must never count both names during publication.
+        return runForChat(directory, '', '', publish);
+    });
 }
 
 /**

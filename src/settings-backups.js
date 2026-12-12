@@ -5,6 +5,7 @@ import process from 'node:process';
 import { promisify } from 'node:util';
 import zlib from 'node:zlib';
 
+import { readRecentlyCompressed } from './backup-compression.js';
 import { SETTINGS_FILE } from './constants.js';
 import { ZLIB_CORRUPTION_CODES, isSafeFileName, syncDirectoryBestEffort, syncDirectorySync } from './merged-chat-backups.js';
 import { generateTimestamp, getConfigValue } from './util.js';
@@ -389,7 +390,13 @@ export async function readSettingsSnapshot(backupsDir, handle, snapshotName) {
     }
     const snapshotPath = path.join(backupsDir, snapshotName);
     try {
-        return await readSettingsBackupFile(snapshotPath);
+        return await readSettingsBackupFile(snapshotPath).catch(async error => {
+            if (error?.code === 'ENOENT' && !snapshotName.endsWith('.gz')) {
+                const converted = await readRecentlyCompressed(snapshotPath, () => readSettingsBackupFile(snapshotPath + '.gz'));
+                if (converted) return converted;
+            }
+            throw error;
+        });
     } catch (error) {
         if (error?.code === 'ENOENT') {
             throw new SettingsBackupNotFoundError(`Snapshot not found: ${snapshotName}`);
@@ -870,25 +877,8 @@ export function backupUserSettingsFile(userRoot, backupsDir, handle, { preventDu
  * @returns {Promise<{ preRestoreName: string|null }>}
  */
 export async function restoreSettingsSnapshot(userRoot, backupsDir, handle, snapshotName) {
-    if (!isSettingsSnapshotName(snapshotName, handle)) {
-        throw new SettingsBackupInvalidError('Invalid snapshot name');
-    }
-
     return await runForUser(backupsDir, handle, async () => {
-        const snapshotPath = path.join(backupsDir, snapshotName);
-        let restoredBytes;
-        try {
-            restoredBytes = await readSettingsBackupFile(snapshotPath);
-        } catch (error) {
-            if (error?.code === 'ENOENT') {
-                throw new SettingsBackupNotFoundError(`Snapshot not found: ${snapshotName}`);
-            }
-            if (ZLIB_CORRUPTION_CODES.has(error?.code)) {
-                throw new SettingsBackupInvalidError(`Snapshot is corrupted: ${error.message}`);
-            }
-            throw error;
-        }
-
+        const restoredBytes = await readSettingsSnapshot(backupsDir, handle, snapshotName);
         const text = restoredBytes.toString('utf8');
         if (!Buffer.from(text, 'utf8').equals(restoredBytes)) {
             throw new SettingsBackupInvalidError('Snapshot is not valid UTF-8');
@@ -957,15 +947,26 @@ export async function deleteSettingsBackup(backupsDir, handle, snapshotName) {
 }
 
 /**
+ * Serialize publication with saves, restores, retention and deletion for this user.
+ * @param {string} directory
+ * @param {string} handle
+ * @param {() => Promise<boolean>} publish
+ */
+export function publishCompressedSettingsBackup(directory, handle, publish) {
+    return runForUser(directory, handle, async () => !isExiting && await publish());
+}
+
+/**
  * Deletes leftover temporary files created by settings backups or restores from a previous crashed process.
  * @param {string} directory Directory to scan (backups dir or user root dir)
+ * @param {string[]} [names] Existing startup listing
  */
-export async function deleteLeftoverSettingsTempFiles(directory) {
+export async function deleteLeftoverSettingsTempFiles(directory, names) {
     if (!fs.existsSync(directory)) {
         return;
     }
     const processStart = Date.now() - process.uptime() * 1000;
-    for (const name of await fs.promises.readdir(directory)) {
+    for (const name of names ?? await fs.promises.readdir(directory)) {
         const isSettingsTemp = /^(?:settings_|settings\.json\.)[\da-f]{40}\.\d+\.tmp$/.test(name);
         if (!isSettingsTemp) {
             continue;

@@ -30,7 +30,8 @@ import {
     getCookieSecret,
     getCookieSessionName,
     ensurePublicDirectoriesExist,
-    getUserDirectoriesList,
+    getAllUserHandles,
+    getUserDirectories,
     migrateSystemPrompts,
     migrateUserData,
     requireLoginMiddleware,
@@ -74,7 +75,8 @@ import { init as settingsInit, flushSettingsAutoSaves } from './endpoints/settin
 import { redirectDeprecatedEndpoints, ServerStartup, setupPrivateEndpoints } from './server-startup.js';
 import { diskCache } from './endpoints/characters.js';
 import { disposeChatInfoDiskCache, initChatInfoDiskCache } from './endpoints/chats.js';
-import { scheduleChatBackupMaintenance, setChatBackupsExiting, waitForChatBackups } from './chat-backups.js';
+import { recoverOldBackups, scheduleBackupMaintenance } from './backup-maintenance.js';
+import { setChatBackupsExiting, waitForChatBackups } from './chat-backups.js';
 import { deleteLeftoverSettingsTempFiles, setSettingsBackupsExiting, waitForSettingsBackups } from './settings-backups.js';
 import { migrateFlatSecrets } from './endpoints/secrets.js';
 import { migrateGroupChatsMetadataFormat } from './endpoints/groups.js';
@@ -302,7 +304,8 @@ async function preSetupTasks() {
     }
     console.log();
 
-    const directories = await getUserDirectoriesList();
+    const handles = await getAllUserHandles();
+    const directories = handles.map(handle => getUserDirectories(handle));
     await migrateGroupChatsMetadataFormat(directories);
     await checkForNewContent(directories);
     await diskCache.verify(directories);
@@ -310,14 +313,18 @@ async function preSetupTasks() {
     migrateFlatSecrets(directories);
     cleanUploads();
     migrateAccessLog();
-    scheduleChatBackupMaintenance(directories.map(x => x.backups));
-    for (const dir of directories) {
-        await deleteLeftoverSettingsTempFiles(dir.backups).catch(() => { });
+    const owners = handles.map((handle, i) => ({ handle, directory: directories[i].backups }));
+    for (const [i, dir] of directories.entries()) {
+        const names = await fs.promises.readdir(dir.backups).catch(() => []);
+        await recoverOldBackups(owners[i], names);
+        await deleteLeftoverSettingsTempFiles(dir.backups, names).catch(() => { });
         await deleteLeftoverSettingsTempFiles(dir.root).catch(() => { });
     }
 
     await settingsInit();
     await statsInit();
+    const maintenance = new AbortController();
+    scheduleBackupMaintenance(owners, maintenance.signal);
 
     const pluginsDirectory = path.join(serverDirectory, 'plugins');
     const cleanupPlugins = await loadPlugins(app, pluginsDirectory);
@@ -327,6 +334,7 @@ async function preSetupTasks() {
     const exitProcess = async () => {
         if (isExiting) return;
         isExiting = true;
+        maintenance.abort();
         setChatBackupsExiting();
         flushSettingsAutoSaves();
         await statsOnExit();
