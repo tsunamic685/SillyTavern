@@ -10285,17 +10285,21 @@ async function displayChats(searchQuery, currentChat, displayName, avatarImg, se
      * @param {boolean} options.isExpanded Whether this node's children are currently expanded
      * @param {boolean} options.containsCurrentChat Whether a descendant of this node is the active chat
      * @param {'all'|'branch'|'checkpoint'|'flat'} [options.childKindFilter='all'] Active child kind filter or `'flat'`
+     * @param {boolean} [options.isCompact=false] Whether compact rows mode is enabled
      */
-    const decorateTreeRow = (row, node, { isExpanded, containsCurrentChat, childKindFilter = 'all' }) => {
+    const decorateTreeRow = (row, node, { isExpanded, containsCurrentChat, childKindFilter = 'all', isCompact = false }) => {
         const isFlatView = childKindFilter === 'flat';
         const block = row.find('.select_chat_block').first();
         block.attr('data-chat-kind', node.kind);
         block.find('.select_chat_kind_icon, .select_chat_orphan_parent, .select_chat_lineage_link, .select_chat_branch_footer').remove();
 
         const filenameEl = block.find('.select_chat_block_filename').first();
-        const displayFileName = (!isFlatView && node.attachedParentName)
-            ? formatChildDisplayName(node.fileName, node.attachedParentName)
-            : node.fileName;
+        let displayFileName = node.fileName;
+        if (isFlatView) {
+            displayFileName = isCompact ? formatMiddleTruncatedName(node.fileName, 44) : node.fileName;
+        } else if (node.attachedParentName) {
+            displayFileName = formatChildDisplayName(node.fileName, node.attachedParentName);
+        }
         filenameEl.text(displayFileName).attr('title', node.fileName);
 
         if (isFlatView) {
@@ -10721,7 +10725,12 @@ async function displayChats(searchQuery, currentChat, displayName, avatarImg, se
                 .attr('data-depth', String(visualDepth));
 
             const row = getOrCreateNodeRow(node);
-            decorateTreeRow(row, node, { isExpanded, containsCurrentChat, childKindFilter });
+            decorateTreeRow(row, node, {
+                isExpanded,
+                containsCurrentChat,
+                childKindFilter,
+                isCompact: Boolean(enhancedTreeState?.compactRows),
+            });
             nodeEl.append(row);
 
             if (Array.isArray(highlightNames) && highlightNames.includes(node.fileName)) {
@@ -10937,10 +10946,15 @@ async function displayChats(searchQuery, currentChat, displayName, avatarImg, se
                 renderTreeWindow();
             };
             enhancedTreeState.toggleCompactRows = () => {
+                const scrollBefore = chatListElement.scrollTop();
                 enhancedTreeState.compactRows = !enhancedTreeState.compactRows;
                 accountStorage.setItem(CHAT_HISTORY_COMPACT_ROWS_KEY, String(enhancedTreeState.compactRows));
                 chatListElement.toggleClass('compact-chat-rows', enhancedTreeState.compactRows);
                 syncCompactButton();
+                if (getChildKindFilter() === 'flat') {
+                    renderTreeWindow();
+                    chatListElement.scrollTop(scrollBefore);
+                }
             };
             enhancedTreeState.toggleNode = (parentName, expanded) => {
                 const parentNode = tree.nodeByName.get(parentName);
