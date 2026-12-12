@@ -34,7 +34,7 @@ const IGNORED_DIR_SYNC_CODES = new Set(['EINVAL', 'EPERM', 'EACCES', 'EBADF', 'E
 const IGNORED_LINK_CODES = new Set(['EXDEV', 'EPERM', 'EACCES', 'ENOSYS', 'ENOTSUP', 'EOPNOTSUPP']);
 
 /** Zlib error codes that indicate corrupted/truncated stream data rather than OOM or OS errors. */
-const ZLIB_CORRUPTION_CODES = new Set(['Z_DATA_ERROR', 'Z_BUF_ERROR', 'Z_NEED_DICT', 'Z_STREAM_ERROR']);
+export const ZLIB_CORRUPTION_CODES = new Set(['Z_DATA_ERROR', 'Z_BUF_ERROR', 'Z_NEED_DICT', 'Z_STREAM_ERROR']);
 
 /**
  * Checks whether a name is a safe single path component without traversal, separators, or NUL bytes.

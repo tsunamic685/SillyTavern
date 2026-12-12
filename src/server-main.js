@@ -70,11 +70,12 @@ import { UPLOADS_DIRECTORY } from './constants.js';
 import { router as usersPublicRouter } from './endpoints/users-public.js';
 import { init as statsInit, onExit as statsOnExit } from './endpoints/stats.js';
 import { checkForNewContent } from './endpoints/content-manager.js';
-import { init as settingsInit } from './endpoints/settings.js';
+import { init as settingsInit, flushSettingsAutoSaves } from './endpoints/settings.js';
 import { redirectDeprecatedEndpoints, ServerStartup, setupPrivateEndpoints } from './server-startup.js';
 import { diskCache } from './endpoints/characters.js';
 import { disposeChatInfoDiskCache, initChatInfoDiskCache } from './endpoints/chats.js';
 import { scheduleChatBackupMaintenance, setChatBackupsExiting, waitForChatBackups } from './chat-backups.js';
+import { deleteLeftoverSettingsTempFiles, setSettingsBackupsExiting, waitForSettingsBackups } from './settings-backups.js';
 import { migrateFlatSecrets } from './endpoints/secrets.js';
 import { migrateGroupChatsMetadataFormat } from './endpoints/groups.js';
 
@@ -310,6 +311,10 @@ async function preSetupTasks() {
     cleanUploads();
     migrateAccessLog();
     scheduleChatBackupMaintenance(directories.map(x => x.backups));
+    for (const dir of directories) {
+        await deleteLeftoverSettingsTempFiles(dir.backups).catch(() => { });
+        await deleteLeftoverSettingsTempFiles(dir.root).catch(() => { });
+    }
 
     await settingsInit();
     await statsInit();
@@ -323,6 +328,7 @@ async function preSetupTasks() {
         if (isExiting) return;
         isExiting = true;
         setChatBackupsExiting();
+        flushSettingsAutoSaves();
         await statsOnExit();
         if (typeof cleanupPlugins === 'function') {
             await cleanupPlugins();
@@ -330,7 +336,8 @@ async function preSetupTasks() {
         diskCache.dispose();
         await disposeChatInfoDiskCache();
         // Backups are written in the background
-        await Promise.race([waitForChatBackups(), new Promise(resolve => setTimeout(resolve, 3000))]);
+        await Promise.race([Promise.allSettled([waitForChatBackups(), waitForSettingsBackups()]), new Promise(resolve => setTimeout(resolve, 3000))]);
+        setSettingsBackupsExiting();
         setWindowTitle(consoleTitle);
         process.exit();
     };
