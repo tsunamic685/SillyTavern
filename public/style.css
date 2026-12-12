@@ -5396,6 +5396,7 @@ h5 {
 
 .select_chat_kind_filter[hidden],
 .select_chat_tree_controls[hidden],
+.select_chat_tree_action[hidden],
 .select_chat_tree[hidden],
 .select_chat_recent_list[hidden] {
     display: none;
@@ -5669,12 +5670,14 @@ h5 {
     text-overflow: ellipsis;
 }
 
-/* Compact rows mode: hide child message previews and tighten vertical rhythm */
-#select_chat_div.compact-chat-rows .select_chat_tree_node.is-child-node .select_chat_block_mes {
+/* Compact rows mode: hide message previews on child/flat rows and tighten vertical rhythm */
+#select_chat_div.compact-chat-rows .select_chat_tree_node.is-child-node .select_chat_block_mes,
+#select_chat_div.compact-chat-rows .select_chat_tree.is-flat-view .select_chat_block_mes {
     display: none;
 }
 
-#select_chat_div.compact-chat-rows .select_chat_tree_node.is-child-node .select_chat_block {
+#select_chat_div.compact-chat-rows .select_chat_tree_node.is-child-node .select_chat_block,
+#select_chat_div.compact-chat-rows .select_chat_tree.is-flat-view .select_chat_block {
     padding: 3px 7px;
     margin-top: 3px;
 }

@@ -110,6 +110,24 @@ describe('Enhanced Chat History tree helpers', () => {
             collapsedParents: new Set(['Root']),
         });
         expect(manuallyCollapsed.map(e => e.type === 'node' ? e.node.fileName : 'more')).toEqual(['Root']);
+
+        // Flat (untreed) mode returns every chat at depth 0 sorted strictly by own activity
+        const flatNewest = flattenVisibleTree(tree.roots, { childKindFilter: 'flat', sortOrder: 'newest' });
+        expect(flatNewest.every(e => e.type === 'node' && e.visualDepth === 0 && !e.isExpanded)).toBe(true);
+        expect(flatNewest.map(e => e.type === 'node' ? e.node.fileName : '')).toEqual([
+            'Root - Checkpoint #1 - Branch #2',
+            'Root - Checkpoint #1',
+            'Root - Branch #1',
+            'Root',
+        ]);
+
+        const flatOldest = flattenVisibleTree(tree.roots, { childKindFilter: 'flat', sortOrder: 'oldest' });
+        expect(flatOldest.map(e => e.type === 'node' ? e.node.fileName : '')).toEqual([
+            'Root',
+            'Root - Branch #1',
+            'Root - Checkpoint #1',
+            'Root - Checkpoint #1 - Branch #2',
+        ]);
     });
 
     test('flattens branches-of-branches under their root chat with newest branches first and preserves direct parent lineage', () => {

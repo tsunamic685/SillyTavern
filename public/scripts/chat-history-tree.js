@@ -462,9 +462,36 @@ export function buildChatHistoryTree(items, { sortOrder = 'newest' } = {}) {
 }
 
 /**
+ * Compares two nodes strictly by their own activity (ignoring descendants) for flat/untreed display.
+ * @param {ChatHistoryTreeNode} a First node
+ * @param {ChatHistoryTreeNode} b Second node
+ * @param {ChatHistorySortOrder} sortOrder Sort direction
+ * @returns {number}
+ */
+function compareFlatNodes(a, b, sortOrder) {
+    if (sortOrder === 'oldest') {
+        if (a.timestampMs !== b.timestampMs) {
+            return a.timestampMs - b.timestampMs;
+        }
+        if (a.mtimeMs !== b.mtimeMs) {
+            return a.mtimeMs - b.mtimeMs;
+        }
+        return naturalCollator.compare(a.fileName, b.fileName);
+    }
+    if (b.timestampMs !== a.timestampMs) {
+        return b.timestampMs - a.timestampMs;
+    }
+    if (b.mtimeMs !== a.mtimeMs) {
+        return b.mtimeMs - a.mtimeMs;
+    }
+    return naturalCollator.compare(b.fileName, a.fileName);
+}
+
+/**
  * Flattens the currently visible portion of a chat history tree into an ordered list of
  * rows and per-parent "Show more" markers. Runs iteratively in O(visible nodes) so
  * even expanding 5,000+ branches computes in a few milliseconds without touching the DOM.
+ * When `childKindFilter` is `'flat'`, returns every chat ungrouped at depth 0 sorted by its own activity.
  * @param {ChatHistoryTreeNode[]} roots Root nodes
  * @param {object} [options] Options
  * @param {boolean} [options.expandAllActive=false] Whether all non-manually-collapsed parents are expanded
@@ -474,7 +501,8 @@ export function buildChatHistoryTree(items, { sortOrder = 'newest' } = {}) {
  * @param {Set<string>} [options.activeAncestorSet] Ancestor filenames containing the current chat
  * @param {Map<string, number>} [options.childLimits] Per-parent visible direct child limits
  * @param {number} [options.defaultChildPageSize=BRANCH_CHILDREN_PAGE_SIZE] Default direct children shown per expanded parent
- * @param {'all'|'branch'|'checkpoint'} [options.childKindFilter='all'] Filter displayed children by kind
+ * @param {'all'|'branch'|'checkpoint'|'flat'} [options.childKindFilter='all'] Filter displayed children by kind, or `'flat'` for untreed list
+ * @param {ChatHistorySortOrder} [options.sortOrder='newest'] Sort order used when `childKindFilter === 'flat'`
  * @param {boolean} [options.isSearching=false] Whether a search/filter query is active
  * @returns {VisibleTreeEntry[]}
  */
@@ -487,10 +515,34 @@ export function flattenVisibleTree(roots, {
     childLimits = new Map(),
     defaultChildPageSize = BRANCH_CHILDREN_PAGE_SIZE,
     childKindFilter = 'all',
+    sortOrder = 'newest',
     isSearching = false,
 } = {}) {
     /** @type {VisibleTreeEntry[]} */
     const entries = [];
+
+    if (childKindFilter === 'flat') {
+        /** @type {ChatHistoryTreeNode[]} */
+        const allNodes = [];
+        for (let r = 0; r < roots.length; r++) {
+            const root = roots[r];
+            allNodes.push(root);
+            for (let c = 0; c < root.children.length; c++) {
+                allNodes.push(root.children[c]);
+            }
+        }
+        allNodes.sort((a, b) => compareFlatNodes(a, b, sortOrder));
+        for (let i = 0; i < allNodes.length; i++) {
+            entries.push({
+                type: 'node',
+                node: allNodes[i],
+                visualDepth: 0,
+                isExpanded: false,
+                containsCurrentChat: false,
+            });
+        }
+        return entries;
+    }
 
     for (let r = 0; r < roots.length; r++) {
         const root = roots[r];
