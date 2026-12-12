@@ -233,8 +233,10 @@ backups:
     maxTotalBackups: -1
     # Maximum total size of chat backups per user (e.g. '5gb'), keeping the most recent. Set to 0 for no limit.
     maxTotalSize: 0
-    # Gzip-compress new chat backups. Identical consecutive backups are skipped.
+    # Gzip-compress new chat backups. Identical recent backups are skipped.
     compress: true
+    # Gzip compression level for chat backups (1 = fastest, 9 = smallest).
+    compressionLevel: 6
     # Keep the 10 most recent backups per chat, then thin older ones to hourly (1 day), daily (1 month), and weekly.
     spaceOutOldBackups: false
     # Deduplicate and merge older backups (beyond the 5 most recent) into one file per chat.
