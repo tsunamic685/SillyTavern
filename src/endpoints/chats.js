@@ -87,15 +87,17 @@ const backupFunctions = new Map();
  * Throttling is keyed per user and chat so that rapid saves in one chat cannot
  * swallow the throttled backup of another chat saved in the same window.
  * @param {string} handle User handle
- * @param {string} name The name of the chat, as passed to backupChat
+ * @param {string} filePath The conversation file, since a character can have many chats.
  * @returns {typeof backupChat} Backup function
  */
-function getBackupFunction(handle, name) {
-    const key = `${handle} ${name}`;
-    if (!backupFunctions.has(key)) {
-        backupFunctions.set(key, _.throttle(backupChat, throttleInterval, { leading: true, trailing: true }));
+function getBackupFunction(handle, filePath) {
+    const key = `${handle}\0${filePath}`;
+    let backup = backupFunctions.get(key);
+    if (!backup) {
+        backup = _.throttle(backupChat, throttleInterval, { leading: true, trailing: true });
+        backupFunctions.set(key, backup);
     }
-    return backupFunctions.get(key) || (() => { });
+    return backup;
 }
 
 /**
@@ -3044,7 +3046,7 @@ export async function trySaveChat(chatData, filePath, skipIntegrityCheck = false
 
     tryWriteFileSync(filePath, jsonlData);
     invalidateChatCache(filePath);
-    getBackupFunction(handle, cardName)(backupDirectory, cardName, jsonlData);
+    getBackupFunction(handle, filePath)(backupDirectory, cardName, jsonlData, CHAT_BACKUPS_PREFIX, filePath);
 }
 
 router.post('/save', validateAvatarUrlMiddleware, async function (request, response) {

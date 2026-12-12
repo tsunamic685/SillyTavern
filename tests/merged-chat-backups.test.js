@@ -12,6 +12,7 @@ process.env.SILLYTAVERN_BACKUPS_CHAT_MAXTOTALSIZE = '0';
 process.env.SILLYTAVERN_BACKUPS_CHAT_THROTTLEINTERVAL = '200';
 process.env.SILLYTAVERN_BACKUPS_CHAT_CHECKINTEGRITY = 'false';
 process.env.SILLYTAVERN_BACKUPS_CHAT_COMPRESS = 'true';
+process.env.SILLYTAVERN_BACKUPS_CHAT_COMPRESSIONLEVEL = '6';
 process.env.SILLYTAVERN_BACKUPS_CHAT_SPACEOUTOLDBACKUPS = 'false';
 process.env.SILLYTAVERN_BACKUPS_COMMON_NUMBEROFBACKUPS = '50';
 process.env.SILLYTAVERN_BACKUPS_CHAT_MERGEOLDBACKUPS = 'true';
@@ -452,6 +453,244 @@ describe('merging chat backups', () => {
         backups.setChatBackupsExiting();
         backups.backupChat(directory, 'carol', 'same-data');
         expect(await backups.listChatBackups(directory, { key: 'carol' })).toHaveLength(1);
+    });
+
+    test('clusters line versions by slot for better v1 gzip compression while staying compatible with extract-chat-backups', async () => {
+        // Deterministic pseudo-prose so gzip's 32 KiB window actually matters
+        let seed = 42;
+        const rand = () => (seed = (seed * 1664525 + 1013904223) >>> 0) / 4294967296;
+        const words = Array.from({ length: 2000 }, (_, i) => `w${i.toString(36)}q`);
+        const prose = (n) => Array.from({ length: n }, () => words[Math.floor(rand() * words.length)]).join(' ');
+
+        const baseHeader = { user_name: 'U', character_name: 'C', chat_metadata: { note: prose(1200) } };
+        const msgs = Array.from({ length: 20 }, () => ({ name: 'C', mes: prose(120) }));
+        const created = new Map();
+        const naiveSeen = new Set();
+
+        for (let s = 0; s < 16; s++) {
+            const header = structuredClone(baseHeader);
+            header.chat_metadata.save = s;
+            // Add >32 KiB of new messages between backups and edit early slot 3
+            for (let k = 0; k < 10; k++) {
+                msgs.push({ name: 'C', mes: prose(120) });
+            }
+            msgs[2].mes += ` edit_${s}`;
+            const chatLines = [JSON.stringify(header), ...msgs.map(m => JSON.stringify(m))];
+            for (const line of chatLines) {
+                naiveSeen.add(line);
+            }
+            const name = `chat_clust_202601${String(1 + Math.floor(s / 24)).padStart(2, '0')}-${String(s % 24).padStart(2, '0')}0000.jsonl.gz`;
+            const data = Buffer.from(chatLines.join('\n'), 'utf8');
+            const filePath = path.join(directory, name);
+            fs.writeFileSync(filePath, zlib.gzipSync(data));
+            fs.utimesSync(filePath, 1767225600 + s * 3600, 1767225600 + s * 3600);
+            created.set(name, data);
+        }
+
+        expect(await backups.mergeAllOldChatBackups(directory)).toBe(11);
+        const mergedPath = path.join(directory, 'merged-chat_clust.jsonl.gz');
+        const mergedBytes = fs.readFileSync(mergedPath);
+        const decompressed = zlib.gunzipSync(mergedBytes).toString('utf8');
+        const decompressedLines = decompressed.split('\n');
+        const index = JSON.parse(decompressedLines.shift());
+        expect(index.version).toBe(1);
+        expect(index.backups).toHaveLength(11);
+
+        // Slot 0 headers (all 11 distinct versions) should be clustered consecutively at the start of the pool
+        for (let i = 0; i < 11; i++) {
+            expect(JSON.parse(decompressedLines[i]).chat_metadata.save).toBe(i);
+        }
+
+        // Clustered merged file should beat naive insertion-order gzip on the exact same unique lines
+        const naivePool = [...naiveSeen];
+        const naiveGzipped = zlib.gzipSync(Buffer.from(`${JSON.stringify(index)}\n${naivePool.slice(0, decompressedLines.length).join('\n')}`, 'utf8'));
+        expect(mergedBytes.length).toBeLessThan(naiveGzipped.length);
+
+        // Every backup reads back byte-for-byte identically
+        for (const [name, data] of created) {
+            expect((await backups.readChatBackupByName(directory, name)).equals(data)).toBe(true);
+        }
+
+        // Standalone CLI extractor verifies and extracts clustered v1 archives cleanly
+        const verifyOutput = execFileSync(process.execPath, [script, '--verify', root], { encoding: 'utf8', stdio: 'pipe' });
+        expect(verifyOutput).toContain('Verified 16 chat backups');
+    });
+
+    test('handles incremental merges/removals with repeated lines, multi-byte UTF-8 across chunks, and legacy v1 files', async () => {
+        const { addMergedBackups, removeMergedBackups, readMergedBackup } = await import('../src/merged-chat-backups.js');
+        const mergedPath = path.join(directory, mergedName);
+
+        // Build >128 KiB chats containing repeated lines (non-monotonic ranges) and multi-byte UTF-8
+        const repeatedLine = JSON.stringify({ name: 'u', mes: 'Continue 🚀 日本語 — café' });
+        const bigMsg = (i) => JSON.stringify({ name: 'c', mes: `Turn ${i}: ${'🌍世界é'.repeat(2000)}` });
+        const b1 = Buffer.from([JSON.stringify({ chat_metadata: { v: 1 } }), repeatedLine, bigMsg(1), repeatedLine, bigMsg(2)].join('\n'), 'utf8');
+        const b2 = Buffer.from([JSON.stringify({ chat_metadata: { v: 2 } }), repeatedLine, bigMsg(1), repeatedLine, bigMsg(2), bigMsg(3), repeatedLine].join('\n'), 'utf8');
+        const b3 = Buffer.from([JSON.stringify({ chat_metadata: { v: 3 } }), repeatedLine, bigMsg(1), bigMsg(4)].join('\n'), 'utf8');
+
+        // Start from a legacy non-clustered v1 merged file with duplicate lines in the pool and omitted optional fields
+        const b1Lines = b1.toString('utf8').split('\n');
+        const legacyIndex = {
+            version: 1,
+            backups: [{
+                name: 'chat_bob_20260101-000000.jsonl.gz',
+                mtimeMs: 1000,
+                sha256: crypto.createHash('sha256').update(b1).digest('hex'),
+                ranges: [[0, 4]],
+            }],
+        };
+        fs.writeFileSync(mergedPath, zlib.gzipSync(`${JSON.stringify(legacyIndex)}\n${b1Lines.join('\n')}`));
+
+        // Incrementally add b2 and b3 without re-materializing b1
+        const added = await addMergedBackups(mergedPath, [
+            { name: 'chat_bob_20260101-010000.jsonl.gz', mtimeMs: 2000, data: b2 },
+            { name: 'chat_bob_20260101-020000.jsonl.gz', mtimeMs: 3000, data: b3 },
+        ]);
+        expect(added).toEqual(['chat_bob_20260101-010000.jsonl.gz', 'chat_bob_20260101-020000.jsonl.gz']);
+
+        expect((await readMergedBackup(mergedPath, 'chat_bob_20260101-000000.jsonl.gz')).equals(b1)).toBe(true);
+        expect((await readMergedBackup(mergedPath, 'chat_bob_20260101-010000.jsonl.gz')).equals(b2)).toBe(true);
+        expect((await readMergedBackup(mergedPath, 'chat_bob_20260101-020000.jsonl.gz')).equals(b3)).toBe(true);
+        expect(await readMergedBackup(mergedPath, 'chat_bob_20260101-999999.jsonl.gz')).toBeNull();
+
+        // Incrementally remove middle backup b2 and verify b1 & b3 stay intact
+        expect(await removeMergedBackups(mergedPath, ['chat_bob_20260101-010000.jsonl.gz'])).toBe(true);
+        expect(await readMergedBackup(mergedPath, 'chat_bob_20260101-010000.jsonl.gz')).toBeNull();
+        expect((await readMergedBackup(mergedPath, 'chat_bob_20260101-000000.jsonl.gz')).equals(b1)).toBe(true);
+        expect((await readMergedBackup(mergedPath, 'chat_bob_20260101-020000.jsonl.gz')).equals(b3)).toBe(true);
+    });
+
+    test('bounds gzip input even for a huge index and a single long line containing surrogate pairs', async () => {
+        const { addMergedBackups, readMergedBackup } = await import('../src/merged-chat-backups.js');
+        const file = path.join(directory, mergedName);
+        const name = 'chat_bob_20260101-000000.jsonl.gz';
+        const limit = 64 * 1024;
+        // Repeating a single line creates many disjoint ranges in the v1 index.
+        const data = Buffer.from('a'.repeat(limit - 1) + '😀'.repeat(limit) + '\nrepeat'.repeat(12000));
+        const gzip = zlib.createGzip();
+        const write = jest.spyOn(Object.getPrototypeOf(gzip), 'write');
+        gzip.destroy();
+        try {
+            await addMergedBackups(file, [{ name, mtimeMs: 1000, data }]);
+            const lengths = write.mock.calls.map(([chunk]) => String(chunk).length);
+            expect(lengths.length).toBeGreaterThan(1);
+            expect(Math.max(...lengths)).toBeLessThanOrEqual(limit);
+            expect((await readMergedBackup(file, name))?.equals(data)).toBe(true);
+        } finally {
+            write.mockRestore();
+        }
+    });
+
+    test('normalizes and applies configured gzip compression levels', async () => {
+        const { normalizeCompressionLevel } = await import('../src/merged-chat-backups.js');
+        expect(normalizeCompressionLevel(0)).toBe(1);
+        expect(normalizeCompressionLevel(99)).toBe(9);
+        expect(normalizeCompressionLevel(-1)).toBe(-1);
+        expect(normalizeCompressionLevel('invalid', 6)).toBe(6);
+        expect(normalizeCompressionLevel(null, 6)).toBe(6);
+        expect(normalizeCompressionLevel('', 6)).toBe(6);
+        expect(normalizeCompressionLevel('   ', 6)).toBe(6);
+        expect(normalizeCompressionLevel(false, 6)).toBe(6);
+        expect(normalizeCompressionLevel(true, 6)).toBe(6);
+        expect(normalizeCompressionLevel(3.9)).toBe(3);
+
+        const payload = Array.from({ length: 400 }, (_, i) => JSON.stringify({ name: 'c', mes: `Repeated text pattern ${i % 15} ${'alpha beta gamma delta '.repeat(12)}` })).join('\n');
+        try {
+            process.env.SILLYTAVERN_BACKUPS_CHAT_COMPRESSIONLEVEL = '1';
+            backups.resetChatBackupsForTests();
+            await backups.backupChat(directory, 'fast', payload);
+            const [fastFile] = await backups.listChatBackups(directory, { key: 'fast' });
+
+            process.env.SILLYTAVERN_BACKUPS_CHAT_COMPRESSIONLEVEL = '9';
+            backups.resetChatBackupsForTests();
+            await backups.backupChat(directory, 'dense', payload);
+            const [denseFile] = await backups.listChatBackups(directory, { key: 'dense' });
+
+            expect(denseFile.size).toBeLessThan(fastFile.size);
+            expect((await backups.readChatBackup(path.join(directory, fastFile.name))).toString('utf8')).toBe(payload);
+            expect((await backups.readChatBackup(path.join(directory, denseFile.name))).toString('utf8')).toBe(payload);
+        } finally {
+            process.env.SILLYTAVERN_BACKUPS_CHAT_COMPRESSIONLEVEL = '6';
+            backups.resetChatBackupsForTests();
+        }
+    });
+
+    test('a damaged duplicate index entry cannot mask valid copies or unrelated backups', async () => {
+        const name = 'chat_bob_20260101-000000.jsonl.gz';
+        const other = 'chat_bob_20260101-000001.jsonl.gz';
+        const sha256 = crypto.createHash('sha256').update('intact').digest('hex');
+        const valid = { name, mtimeMs: 1000, sha256, ranges: [[0, 0]] };
+        const index = { version: 1, backups: [{ ...valid, sha256: 'bad' }, valid, { ...valid, name: other }] };
+        fs.writeFileSync(path.join(directory, mergedName), zlib.gzipSync(JSON.stringify(index) + '\nintact'));
+        expect((await backups.listChatBackups(directory)).map(file => file.name).sort()).toEqual([name, other]);
+        for (const file of [name, other]) {
+            expect((await backups.readChatBackupByName(directory, file))?.toString()).toBe('intact');
+        }
+    });
+
+    test('lists recoverable backups when a small archive fails CRC before emitting its header', async () => {
+        const { addMergedBackups } = await import('../src/merged-chat-backups.js');
+        const mergedPath = path.join(directory, mergedName);
+        const name = 'chat_bob_20260101-000000.jsonl.gz';
+        const data = Buffer.from('still recoverable');
+        await addMergedBackups(mergedPath, [{ name, mtimeMs: 1000, data }]);
+        const damaged = fs.readFileSync(mergedPath);
+        damaged[damaged.length - 8] ^= 0xff;
+        fs.writeFileSync(mergedPath, damaged);
+
+        expect(await backups.readChatBackupByName(directory, name)).toEqual(data);
+        const listed = await backups.listChatBackups(directory, { key: 'bob' });
+        expect(listed.map(file => file.name)).toEqual([name]);
+    });
+
+    test('salvages intact entries when gzip CRC32 trailer is corrupted and handles 0-byte / empty-ranges v1 entries', async () => {
+        const { addMergedBackups, readMergedBackup, removeMergedBackups } = await import('../src/merged-chat-backups.js');
+        const mergedPath = path.join(directory, mergedName);
+
+        const created = createBackups(12);
+        await backups.mergeAllOldChatBackups(directory);
+        const names = [...created.keys()];
+
+        // Flip a byte in the 8-byte gzip CRC32 trailer (causing Z_DATA_ERROR after all data chunks emit)
+        const original = fs.readFileSync(mergedPath);
+        const badTrailer = Buffer.from(original);
+        badTrailer[badTrailer.length - 6] ^= 0xff;
+        fs.writeFileSync(mergedPath, badTrailer);
+
+        // Targeted lenient read rescues intact entry despite bad CRC32 trailer
+        expect((await readMergedBackup(mergedPath, names[0])).equals(created.get(names[0]))).toBe(true);
+
+        // Incremental merge quarantines the bad-trailer file and salvages ALL 7 previously merged backups (not 0)
+        const extraName = 'chat_bob_20270601-000000.jsonl.gz';
+        const extraData = Buffer.from('extra after bad trailer', 'utf8');
+        const added = await addMergedBackups(mergedPath, [{ name: extraName, mtimeMs: 1850000000000, data: extraData }]);
+        expect(added).toEqual([extraName]);
+        expect(files().filter(x => x.startsWith('corrupt-merged-chat_bob_'))).toHaveLength(1);
+        for (const name of names.slice(0, 7)) {
+            expect((await readMergedBackup(mergedPath, name)).equals(created.get(name))).toBe(true);
+        }
+        expect((await readMergedBackup(mergedPath, extraName)).equals(extraData)).toBe(true);
+
+        // 0-byte backup and legacy empty-ranges (`ranges: []`) entry round-trip cleanly
+        const emptyPath = path.join(directory, 'merged-chat_empty.jsonl.gz');
+        const emptySha = crypto.createHash('sha256').update(Buffer.alloc(0)).digest('hex');
+        const emptyLegacyIndex = {
+            version: 1,
+            backups: [{
+                name: 'chat_empty_20260101-000000.jsonl.gz',
+                mtimeMs: 1000,
+                sha256: emptySha,
+                ranges: [],
+            }],
+        };
+        fs.writeFileSync(emptyPath, zlib.gzipSync(`${JSON.stringify(emptyLegacyIndex)}\n`));
+        expect((await readMergedBackup(emptyPath, 'chat_empty_20260101-000000.jsonl.gz')).length).toBe(0);
+
+        const secondEmpty = 'chat_empty_20260101-010000.jsonl.gz';
+        expect(await addMergedBackups(emptyPath, [{ name: secondEmpty, mtimeMs: 2000, data: Buffer.alloc(0) }])).toEqual([secondEmpty]);
+        expect((await readMergedBackup(emptyPath, 'chat_empty_20260101-000000.jsonl.gz')).length).toBe(0);
+        expect((await readMergedBackup(emptyPath, secondEmpty)).length).toBe(0);
+        expect(await removeMergedBackups(emptyPath, ['chat_empty_20260101-000000.jsonl.gz'])).toBe(true);
+        expect((await readMergedBackup(emptyPath, secondEmpty)).length).toBe(0);
     });
 });
 
