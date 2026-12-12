@@ -8,7 +8,7 @@ import zlib from 'node:zlib';
 import bytes from 'bytes';
 import sanitize from 'sanitize-filename';
 
-import { MERGED_PREFIX, addMergedBackups, clearMergedIndexCacheForTests, deleteMergedFile, getMergedBackupsPath, isSafeFileName, parseMergedBackupsName, readMergedBackup, readMergedIndex, removeMergedBackups, syncDirectoryBestEffort, syncDirectorySync, syncFile } from './merged-chat-backups.js';
+import { MERGED_PREFIX, addMergedBackups, clearMergedIndexCacheForTests, deleteMergedFile, getMergedBackupsPath, isSafeFileName, normalizeCompressionLevel, parseMergedBackupsName, readMergedBackup, readMergedIndex, removeMergedBackups, syncDirectoryBestEffort, syncDirectorySync, syncFile } from './merged-chat-backups.js';
 import { generateTimestamp, getConfigValue } from './util.js';
 
 export const CHAT_BACKUPS_PREFIX = 'chat_';
@@ -34,6 +34,9 @@ const TIMESTAMP_AND_EXT_LENGTH = '_YYYYMMDD-HHMMSS.jsonl'.length;
 const TRUNCATED_KEY_HASH_LENGTH = 12;
 const MIN_TRUNCATION_GUARD_LINES = 10;
 const TRUNCATION_DROP_RATIO = 0.5;
+const RECENT_DEDUP_WINDOW = 5;
+const DEFAULT_COMPRESSION_LEVEL = 6;
+const MAX_EXIT_COMPRESSION_LEVEL = 6;
 
 /**
  * Checks whether a backup prefix denotes a protected safety snapshot.
@@ -125,6 +128,7 @@ function getChatId(directory, key, prefix) {
  * @property {number} maxTotalBackups
  * @property {number} maxTotalSize
  * @property {boolean} compress
+ * @property {number} compressionLevel
  * @property {boolean} spaceOut
  * @property {boolean} mergeOld
  */
@@ -146,6 +150,10 @@ function getSettings() {
         maxTotalBackups: Number(getConfigValue('backups.chat.maxTotalBackups', -1, 'number')),
         maxTotalSize: bytes.parse(String(getConfigValue('backups.chat.maxTotalSize', 0))) ?? 0,
         compress: !!getConfigValue('backups.chat.compress', true, 'boolean'),
+        compressionLevel: normalizeCompressionLevel(
+            getConfigValue('backups.chat.compressionLevel', DEFAULT_COMPRESSION_LEVEL, 'number'),
+            DEFAULT_COMPRESSION_LEVEL,
+        ),
         spaceOut: !!getConfigValue('backups.chat.spaceOutOldBackups', false, 'boolean'),
         mergeOld: !!getConfigValue('backups.chat.mergeOldBackups', false, 'boolean'),
     };
@@ -316,10 +324,7 @@ export async function deleteChatBackup(directory, name, prefix = CHAT_BACKUPS_PR
         }
         const isDeleted = deletedFile || deletedMerged;
         if (isDeleted) {
-            const chatId = getChatId(directory, parsed.key, prefix);
-            if (lastBackups.get(chatId)?.name === name) {
-                lastBackups.delete(chatId);
-            }
+            forgetBackupNames(getChatId(directory, parsed.key, prefix), new Set([name]));
         }
         return isDeleted;
     });
@@ -343,7 +348,7 @@ export async function deleteMergedChatBackupFile(directory, fileName, prefix = C
     return await runForChat(directory, mergedKey, prefix, async () => {
         const deleted = await deleteMergedFile(path.join(directory, fileName));
         if (deleted) {
-            lastBackups.delete(getChatId(directory, mergedKey, prefix));
+            chatBackupStates.delete(getChatId(directory, mergedKey, prefix));
         }
         return deleted;
     });
@@ -362,7 +367,12 @@ export async function deleteMergedChatBackup(directory, name, prefix = CHAT_BACK
         return false;
     }
     const mergedPath = getMergedBackupsPath(directory, parsed.key, prefix);
-    return fs.existsSync(mergedPath) && await removeMergedBackups(mergedPath, [name]);
+    const deleted = fs.existsSync(mergedPath)
+        && await removeMergedBackups(mergedPath, [name], { compressionLevel: getSettings().compressionLevel });
+    if (deleted) {
+        forgetBackupNames(getChatId(directory, parsed.key, prefix), new Set([name]));
+    }
+    return deleted;
 }
 
 /**
@@ -399,10 +409,11 @@ export function selectSpacedOutBackups(files, now) {
  * @param {string} prefix File name prefix of the backups
  */
 async function deleteBackups(directory, files, prefix) {
+    const compressionLevel = getSettings().compressionLevel;
     const mergedKeys = new Set(files.filter(file => file.merged).map(file => file.key));
     for (const key of mergedKeys) {
         const names = files.filter(file => file.merged && file.key === key).map(file => file.name);
-        await removeMergedBackups(getMergedBackupsPath(directory, key, prefix), names)
+        await removeMergedBackups(getMergedBackupsPath(directory, key, prefix), names, { compressionLevel })
             .catch(error => console.warn('Could not delete merged chat backups', key, error.message));
     }
 
@@ -431,7 +442,11 @@ async function pruneChatBackups(directory, files, prefix) {
     const deleted = files.filter(file => !keptNames.has(file.name));
     // Deleting merged backups rewrites the whole merged file, which takes too long to do it for every new backup
     const deletesMerged = kept.length === 0 || deleted.filter(file => file.merged).length >= MERGE_BATCH_SIZE;
-    await deleteBackups(directory, deletesMerged ? deleted : deleted.filter(file => !file.merged), prefix);
+    const toDelete = deletesMerged ? deleted : deleted.filter(file => !file.merged);
+    await deleteBackups(directory, toDelete, prefix);
+    if (toDelete.length > 0 && files[0]?.key) {
+        forgetBackupNames(getChatId(directory, files[0].key, prefix), new Set(toDelete.map(file => file.name)));
+    }
 }
 
 /** @type {Map<string, number>} When the total limits were last checked, per directory and prefix */
@@ -488,10 +503,7 @@ async function pruneAllBackups(directory, prefix) {
         const deleteChatFiles = async () => {
             await deleteBackups(directory, chatFiles, prefix);
             const chatId = getChatId(directory, chatKey, prefix);
-            const last = lastBackups.get(chatId);
-            if (last && chatFiles.some(file => file.name === last.name)) {
-                lastBackups.delete(chatId);
-            }
+            forgetBackupNames(chatId, new Set(chatFiles.map(file => file.name)));
         };
         // Synchronize per chat so pruning doesn't race with merging or deleting that chat's backups
         if (chatKey) {
@@ -504,10 +516,70 @@ async function pruneAllBackups(directory, prefix) {
 }
 
 /**
- * The last backup written for a chat, to skip writing identical backups and detect sudden truncation.
- * @type {Map<string, { name: string, hash: string, identity: string|null, lineCount: number }>}
+ * @typedef {object} BackupSnapshotState
+ * @property {string} name
+ * @property {string} hash
+ * @property {string|null} identity
+ * @property {number} lineCount
  */
-const lastBackups = new Map();
+
+/**
+ * Recent backups written or observed per chat, to skip duplicate snapshots (including toggling
+ * between recent states) and detect sudden truncation accurately.
+ * @type {Map<string, { recent: BackupSnapshotState[], active: BackupSnapshotState|null }>}
+ */
+const chatBackupStates = new Map();
+
+/**
+ * Records a written or observed backup snapshot into a chat's recent hash window.
+ * @param {string} chatId
+ * @param {BackupSnapshotState} entry
+ * @param {object} [options]
+ * @param {boolean} [options.setActive] Whether to mark this entry as the currently active state
+ */
+function recordBackupState(chatId, entry, { setActive = true } = {}) {
+    const state = chatBackupStates.get(chatId) ?? { recent: [], active: null };
+    state.recent = [entry, ...state.recent.filter(item => item.name !== entry.name)].slice(0, RECENT_DEDUP_WINDOW);
+    if (setActive || !state.active) {
+        state.active = entry;
+    }
+    chatBackupStates.set(chatId, state);
+}
+
+/**
+ * Removes deleted backup filenames from a chat's cached deduplication state.
+ * @param {string} chatId
+ * @param {Set<string>} names
+ */
+function forgetBackupNames(chatId, names) {
+    const state = chatBackupStates.get(chatId);
+    if (!state) {
+        return;
+    }
+    state.recent = state.recent.filter(item => !names.has(item.name));
+    if (state.active && names.has(state.active.name)) {
+        state.active = null;
+    }
+    if (state.recent.length === 0 && !state.active) {
+        chatBackupStates.delete(chatId);
+    }
+}
+
+/**
+ * Computes how many of the newest backups may participate in duplicate suppression.
+ * Keeps small retention limits safe from premature eviction while blocking rapid state-toggle duplicates.
+ * @param {number} numberOfBackups
+ * @returns {number}
+ */
+function getEffectiveDedupWindow(numberOfBackups) {
+    if (!Number.isFinite(numberOfBackups)) {
+        return RECENT_DEDUP_WINDOW;
+    }
+    if (numberOfBackups <= 0) {
+        return 1;
+    }
+    return Math.min(RECENT_DEDUP_WINDOW, Math.max(1, Math.floor(numberOfBackups / 2)));
+}
 
 /** @param {string|Buffer} data */
 function hashBackup(data) {
@@ -559,15 +631,15 @@ function extractChatIdentityAndLines(data) {
  * @param {string} key
  * @param {ChatBackupFile|undefined} newest
  * @param {string} prefix
- * @returns {Promise<{ name: string, hash: string, identity: string|null, lineCount: number, contents?: Buffer }|null>}
+ * @returns {Promise<(BackupSnapshotState & { contents?: Buffer })|null>}
  */
 async function getNewestBackupState(directory, key, newest, prefix) {
     if (!newest) {
         return null;
     }
-    const lastBackupKey = getChatId(directory, key, prefix);
-    const cached = lastBackups.get(lastBackupKey);
-    if (cached?.name === newest.name) {
+    const chatId = getChatId(directory, key, prefix);
+    const cached = chatBackupStates.get(chatId)?.recent.find(entry => entry.name === newest.name);
+    if (cached) {
         return cached;
     }
     // Not written by this server, or replaced since: read it once
@@ -581,7 +653,7 @@ async function getNewestBackupState(directory, key, newest, prefix) {
         }
         const info = extractChatIdentityAndLines(contents);
         const state = { name: newest.name, hash: hashBackup(contents), ...info };
-        lastBackups.set(lastBackupKey, state);
+        recordBackupState(chatId, state, { setActive: false });
         return { ...state, contents };
     } catch {
         return null;
@@ -632,7 +704,44 @@ function createBackupName(key, prefix, existingNames = null, existsCheck = null)
 }
 
 /**
- * Writes a backup of a chat, skipping it if it's identical to the chat's newest backup,
+ * Preserves the previous backup as a protected pre-truncate snapshot if the same chat
+ * suddenly loses >=50% of its lines or is wiped completely to 0 lines.
+ * @param {object} params
+ * @param {string} params.directory
+ * @param {string} params.key
+ * @param {string} params.prefix
+ * @param {string|undefined} params.rawName
+ * @param {BackupSnapshotState|null} params.previousState
+ * @param {ChatBackupFile|undefined} params.previousFile
+ * @param {Buffer|undefined} params.previousContents
+ * @param {{ identity: string|null, lineCount: number }} params.newInfo
+ */
+async function maybeSavePreTruncateBackup({ directory, key, prefix, rawName, previousState, previousFile, previousContents, newInfo }) {
+    const isSameChatDrop = Boolean(previousState?.identity && previousState.identity === newInfo.identity
+        && newInfo.lineCount <= Math.floor(previousState.lineCount * TRUNCATION_DROP_RATIO));
+    const isCompleteWipe = newInfo.lineCount === 0;
+    if (prefix !== CHAT_BACKUPS_PREFIX || !previousFile || !previousState
+        || previousState.lineCount < MIN_TRUNCATION_GUARD_LINES
+        || (!isSameChatDrop && !isCompleteWipe)) {
+        return;
+    }
+    try {
+        const prevContents = previousContents ?? (previousFile.merged
+            ? await readChatBackupByName(directory, previousFile.name, prefix)
+            : await readChatBackup(path.join(directory, previousFile.name)));
+        if (prevContents) {
+            const truncKey = getBackupKey(rawName ?? key, PRE_TRUNCATE_PREFIX);
+            if (getChatId(directory, truncKey, PRE_TRUNCATE_PREFIX) !== getChatId(directory, key, prefix)) {
+                await runForChat(directory, truncKey, PRE_TRUNCATE_PREFIX, () => writeChatBackup(directory, truncKey, prevContents, PRE_TRUNCATE_PREFIX));
+            }
+        }
+    } catch (error) {
+        console.warn('Could not save pre-truncate chat backup', key, error.message);
+    }
+}
+
+/**
+ * Writes a backup of a chat, skipping it if it's identical to a recent backup in the dedup window,
  * and then deletes the chat's backups that are over the limits.
  * @param {string} directory Backups directory
  * @param {string} key Backup key of the chat
@@ -645,40 +754,57 @@ async function writeChatBackup(directory, key, data, prefix, rawName) {
     const files = await listChatBackups(directory, { key, prefix });
     const dataBuffer = Buffer.isBuffer(data) ? data : Buffer.from(data, 'utf8');
     const hash = hashBackup(dataBuffer);
+    const chatId = getChatId(directory, key, prefix);
     const newestState = await getNewestBackupState(directory, key, files[0], prefix);
+    const chatState = chatBackupStates.get(chatId);
+
+    const activeState = chatState?.active ?? null;
+    const activeFile = activeState ? files.find(file => file.name === activeState.name) : undefined;
+    const previousState = activeState && activeFile ? activeState : newestState;
+    const previousFile = activeState && activeFile ? activeFile : files[0];
+    const previousContents = previousFile && previousFile.name === newestState?.name ? newestState.contents : undefined;
+
+    /** @type {BackupSnapshotState|null} */
+    let matchedDuplicate = null;
     if (newestState?.hash === hash) {
+        matchedDuplicate = {
+            name: newestState.name,
+            hash: newestState.hash,
+            identity: newestState.identity,
+            lineCount: newestState.lineCount,
+        };
+    } else {
+        const dedupWindow = getEffectiveDedupWindow(getSettings().numberOfBackups);
+        if (dedupWindow > 1 && chatState) {
+            const recentWindowNames = new Set(files.slice(0, dedupWindow).map(file => file.name));
+            matchedDuplicate = chatState.recent.find(entry => entry.hash === hash && recentWindowNames.has(entry.name)) ?? null;
+        }
+    }
+
+    if (matchedDuplicate) {
+        // Fast path: identical consecutive save of the currently active state cannot be a truncation or wipe.
+        if (previousState?.hash !== hash) {
+            const newInfo = extractChatIdentityAndLines(dataBuffer);
+            await maybeSavePreTruncateBackup({
+                directory, key, prefix, rawName, previousState, previousFile, previousContents, newInfo,
+            });
+        }
+        if (chatState) {
+            chatState.active = matchedDuplicate;
+        }
         return false;
     }
 
     const newInfo = extractChatIdentityAndLines(dataBuffer);
-    // If the same chat suddenly loses >=50% of its lines (or is wiped completely to 0 lines),
-    // preserve the previous backup as a protected snapshot before pruning can evict it.
-    const isSameChatDrop = Boolean(newestState?.identity && newestState.identity === newInfo.identity
-        && newInfo.lineCount <= Math.floor(newestState.lineCount * TRUNCATION_DROP_RATIO));
-    const isCompleteWipe = newInfo.lineCount === 0;
-    if (prefix === CHAT_BACKUPS_PREFIX && files[0] && newestState
-        && newestState.lineCount >= MIN_TRUNCATION_GUARD_LINES
-        && (isSameChatDrop || isCompleteWipe)) {
-        try {
-            const prevContents = newestState.contents ?? (files[0].merged
-                ? await readChatBackupByName(directory, files[0].name, prefix)
-                : await readChatBackup(path.join(directory, files[0].name)));
-            if (prevContents) {
-                const truncKey = getBackupKey(rawName ?? key, PRE_TRUNCATE_PREFIX);
-                if (getChatId(directory, truncKey, PRE_TRUNCATE_PREFIX) !== getChatId(directory, key, prefix)) {
-                    await runForChat(directory, truncKey, PRE_TRUNCATE_PREFIX, () => writeChatBackup(directory, truncKey, prevContents, PRE_TRUNCATE_PREFIX));
-                }
-            }
-        } catch (error) {
-            console.warn('Could not save pre-truncate chat backup', key, error.message);
-        }
-    }
+    await maybeSavePreTruncateBackup({
+        directory, key, prefix, rawName, previousState, previousFile, previousContents, newInfo,
+    });
 
     const existingNames = new Set(files.map(file => file.name));
     let name = createBackupName(key, prefix, existingNames);
     const isCompressed = name.endsWith('.gz');
     let filePath = path.join(directory, name);
-    const contents = isCompressed ? await gzip(dataBuffer) : dataBuffer;
+    const contents = isCompressed ? await gzip(dataBuffer, { level: getSettings().compressionLevel }) : dataBuffer;
     // Write to a random temporary file first, flush and verify before renaming so a partial or corrupt backup never replaces history.
     const tempName = crypto.randomBytes(20).toString('hex');
     const tempPrefix = prefix.startsWith(CHAT_BACKUPS_PREFIX) ? CHAT_BACKUPS_PREFIX : prefix;
@@ -705,7 +831,7 @@ async function writeChatBackup(directory, key, data, prefix, rawName) {
         throw error;
     }
     await syncDirectoryBestEffort(directory);
-    lastBackups.set(getChatId(directory, key, prefix), { name, hash, ...newInfo });
+    recordBackupState(chatId, { name, hash, ...newInfo });
 
     const stats = await fs.promises.stat(filePath);
     // A backup written with the same name (only possible on ultra-long legacy keys in the same second) replaces the previous one
@@ -743,7 +869,9 @@ export async function mergeOldChatBackups(directory, key, prefix = CHAT_BACKUPS_
         if (contents.length === 0) {
             return 0;
         }
-        const names = new Set(await addMergedBackups(getMergedBackupsPath(directory, key, prefix), contents));
+        const names = new Set(await addMergedBackups(getMergedBackupsPath(directory, key, prefix), contents, {
+            compressionLevel: getSettings().compressionLevel,
+        }));
         await deleteBackups(directory, files.filter(file => names.has(file.name)), prefix);
         return names.size;
     } catch (error) {
@@ -823,13 +951,24 @@ function writeChatBackupSync(directory, key, data, prefix) {
     const dataBuffer = Buffer.isBuffer(data) ? data : Buffer.from(data, 'utf8');
     const hash = hashBackup(dataBuffer);
     const chatId = getChatId(directory, key, prefix);
-    const last = lastBackups.get(chatId);
-    if (last && last.hash === hash && fs.existsSync(path.join(directory, last.name))) {
-        return;
+    const chatState = chatBackupStates.get(chatId);
+    if (chatState) {
+        const dedupWindow = getEffectiveDedupWindow(getSettings().numberOfBackups);
+        const recentCandidates = chatState.recent.slice(0, dedupWindow);
+        const candidates = dedupWindow > 1 && chatState.active ? [chatState.active, ...recentCandidates] : recentCandidates;
+        const matched = candidates.find(entry => entry.hash === hash && fs.existsSync(path.join(directory, entry.name)));
+        if (matched) {
+            chatState.active = matched;
+            return;
+        }
     }
     const name = createBackupName(key, prefix, null, candidate => fs.existsSync(path.join(directory, candidate)));
     const filePath = path.join(directory, name);
-    const contents = name.endsWith('.gz') ? zlib.gzipSync(dataBuffer) : dataBuffer;
+    const configuredLevel = getSettings().compressionLevel === zlib.constants.Z_DEFAULT_COMPRESSION
+        ? DEFAULT_COMPRESSION_LEVEL
+        : getSettings().compressionLevel;
+    const exitLevel = Math.min(configuredLevel, MAX_EXIT_COMPRESSION_LEVEL);
+    const contents = name.endsWith('.gz') ? zlib.gzipSync(dataBuffer, { level: exitLevel }) : dataBuffer;
     const tempName = crypto.randomBytes(20).toString('hex');
     const tempPrefix = prefix.startsWith(CHAT_BACKUPS_PREFIX) ? CHAT_BACKUPS_PREFIX : prefix;
     const tempPath = path.join(directory, `${tempPrefix}${tempName}.${process.pid}.tmp`);
@@ -861,17 +1000,31 @@ function writeChatBackupSync(directory, key, data, prefix) {
     } catch (error) {
         console.warn('Could not sync backup directory', directory, error?.message ?? error);
     }
-    lastBackups.set(chatId, { name, hash, ...extractChatIdentityAndLines(dataBuffer) });
+    recordBackupState(chatId, { name, hash, ...extractChatIdentityAndLines(dataBuffer) });
 }
 
 /** @type {Map<string, Promise<any>>} Backups being written, per chat, so that backups of a chat are written one at a time */
 const pendingBackups = new Map();
+/**
+ * Pending coalesced backup writes waiting behind an active per-chat operation.
+ * Protected safety snapshots (pre-overwrite / pre-truncate) are never coalesced.
+ * @type {Map<string, { name: string, data: string|Buffer, syncGen: number, promise: Promise<void> }>}
+ */
+const queuedBackups = new Map();
+/**
+ * Monotonic counter per `(chatId, name)` incremented on synchronous exit writes so even
+ * already-detached coalesced entries in `pendingBackups` skip writing stale payloads after a newer sync write.
+ * @type {Map<string, number>}
+ */
+const syncWriteGenerations = new Map();
 /** @type {Set<Promise<any>>} Total-limit prune runs in progress */
 const pendingPrunes = new Set();
 let isExiting = false;
 
 /**
  * Saves a chat to the backups directory. The backup is written in the background.
+ * Rapid overlapping non-protected backups for the same chat are coalesced while an
+ * earlier write or merge is in flight so only the latest payload is written.
  * @param {string} directory The user's backup directory.
  * @param {string} name The name of the chat.
  * @param {string} data The serialized chat to save.
@@ -887,14 +1040,60 @@ export function backupChat(directory, name, data, prefix = CHAT_BACKUPS_PREFIX) 
         return;
     }
     const key = getBackupKey(name, prefix);
+    const chatId = getChatId(directory, key, prefix);
+    const syncKey = `${chatId}\0${name}`;
 
     if (isExiting) {
         try {
             writeChatBackupSync(directory, key, data, prefix);
+            syncWriteGenerations.set(syncKey, (syncWriteGenerations.get(syncKey) ?? 0) + 1);
+            const queued = queuedBackups.get(chatId);
+            if (queued && queued.name === name) {
+                queued.data = '';
+                queuedBackups.delete(chatId);
+            }
         } catch (error) {
             console.error(`Could not backup chat for ${name}`, error);
         }
         return;
+    }
+
+    const canCoalesce = !isProtectedPrefix(prefix);
+    if (canCoalesce) {
+        const existingQueued = queuedBackups.get(chatId);
+        if (existingQueued && existingQueued.name === name) {
+            existingQueued.data = data;
+            return existingQueued.promise;
+        }
+        if (pendingBackups.has(chatId)) {
+            const syncGen = syncWriteGenerations.get(syncKey) ?? 0;
+            /** @type {{ name: string, data: string|Buffer, syncGen: number, promise: Promise<void> }} */
+            const entry = { name, data, syncGen, promise: Promise.resolve() };
+            queuedBackups.set(chatId, entry);
+            const writePromise = runForChat(directory, key, prefix, () => {
+                if (queuedBackups.get(chatId) === entry) {
+                    queuedBackups.delete(chatId);
+                }
+                if ((syncWriteGenerations.get(syncKey) ?? 0) !== entry.syncGen) {
+                    entry.data = '';
+                    return Promise.resolve(false);
+                }
+                const latestName = entry.name;
+                const latestData = entry.data;
+                entry.data = '';
+                return writeChatBackup(directory, key, latestData, prefix, latestName)
+                    .catch(error => {
+                        console.error(`Could not backup chat for ${latestName}`, error);
+                        return false;
+                    });
+            }, { preserveQueued: true });
+            const prunePromise = writePromise.then(wroteBackup => wroteBackup ? pruneAllBackups(directory, prefix) : undefined)
+                .catch(error => console.error(`Could not prune chat backups in ${directory}`, error))
+                .finally(() => pendingPrunes.delete(prunePromise));
+            pendingPrunes.add(prunePromise);
+            entry.promise = prunePromise;
+            return prunePromise;
+        }
     }
 
     const writePromise = runForChat(directory, key, prefix, () => writeChatBackup(directory, key, data, prefix, name)
@@ -917,10 +1116,16 @@ export function backupChat(directory, name, data, prefix = CHAT_BACKUPS_PREFIX) 
  * @param {string} key Backup key of the chat
  * @param {string} prefix File name prefix of the backups
  * @param {() => Promise<T>} run Function that changes the backups
+ * @param {object} [options]
+ * @param {boolean} [options.preserveQueued] Keep an active coalesced backup slot attached (internal use only)
  * @returns {Promise<T>}
  */
-function runForChat(directory, key, prefix, run) {
+function runForChat(directory, key, prefix, run, { preserveQueued = false } = {}) {
     const pendingKey = getChatId(directory, key, prefix);
+    if (!preserveQueued) {
+        // Detach any queued coalesced backup so writes requested after a delete/merge/protected op stay ordered after it.
+        queuedBackups.delete(pendingKey);
+    }
     const previous = pendingBackups.get(pendingKey) ?? Promise.resolve();
     const current = previous
         .catch(() => { })
@@ -985,7 +1190,9 @@ export function resetChatBackupsForTests() {
     settings = null;
     isEnabled = null;
     isExiting = false;
-    lastBackups.clear();
+    chatBackupStates.clear();
+    queuedBackups.clear();
+    syncWriteGenerations.clear();
     totalLimitsCheckTimes.clear();
     clearMergedIndexCacheForTests();
 }

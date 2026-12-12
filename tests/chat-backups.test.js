@@ -14,6 +14,7 @@ process.env.SILLYTAVERN_BACKUPS_CHAT_THROTTLEINTERVAL = '200';
 process.env.SILLYTAVERN_BACKUPS_CHAT_CHECKINTEGRITY = 'false';
 process.env.SILLYTAVERN_BACKUPS_COMMON_NUMBEROFBACKUPS = '1';
 process.env.SILLYTAVERN_BACKUPS_CHAT_COMPRESS = 'true';
+process.env.SILLYTAVERN_BACKUPS_CHAT_COMPRESSIONLEVEL = '6';
 process.env.SILLYTAVERN_BACKUPS_CHAT_SPACEOUTOLDBACKUPS = 'false';
 process.env.SILLYTAVERN_BACKUPS_CHAT_MERGEOLDBACKUPS = 'false';
 process.env.SILLYTAVERN_BACKUPS_CHAT_MAXTOTALSIZE = '0';
@@ -450,6 +451,182 @@ describe('total backup size limit', () => {
             expect(fs.readdirSync(backupsDir).filter(f => f.endsWith('.tmp'))).toEqual([]);
             const readAll = await Promise.all(filesOnDisk.map(async f => (await backups.readChatBackup(path.join(backupsDir, f))).toString('utf8')));
             expect(readAll.sort()).toEqual(['exit v1', 'exit v2']);
+        } finally {
+            process.env.SILLYTAVERN_BACKUPS_COMMON_NUMBEROFBACKUPS = '1';
+            backups.resetChatBackupsForTests();
+        }
+    });
+
+    test('deduplicates toggling between recent states while preserving truncation guard and small retention limits', async () => {
+        const backupsDir = makeDir('recent-dedup');
+        process.env.SILLYTAVERN_BACKUPS_COMMON_NUMBEROFBACKUPS = '10';
+        process.env.SILLYTAVERN_BACKUPS_CHAT_MAXTOTALSIZE = '0';
+        backups.resetChatBackupsForTests();
+        try {
+            const makeLongChat = (integrity, count) => [
+                JSON.stringify({ user_name: 'U', character_name: 'C', chat_metadata: { integrity } }),
+                ...Array.from({ length: count }, (_, i) => JSON.stringify({ name: 'C', mes: `msg ${i}` })),
+            ].join('\n');
+
+            const stateA = makeLongChat('toggle-uuid-a', 20);
+            const stateB = makeLongChat('toggle-uuid-b', 4);
+            const stateC = makeLongChat('toggle-uuid-c', 5);
+            const truncatedA = makeLongChat('toggle-uuid-a', 2);
+
+            await backups.backupChat(backupsDir, 'Toggle', stateA);
+            await backups.backupChat(backupsDir, 'Toggle', stateB);
+            await backups.backupChat(backupsDir, 'Toggle', stateC);
+            // Toggling back across recent states should not write duplicate files
+            await backups.backupChat(backupsDir, 'Toggle', stateA);
+            await backups.backupChat(backupsDir, 'Toggle', stateB);
+            await backups.backupChat(backupsDir, 'Toggle', stateA);
+
+            const listed = await backups.listChatBackups(backupsDir, { key: 'toggle' });
+            expect(listed).toHaveLength(3);
+
+            // Even though stateA was deduped (not the newest file on disk), active state tracks stateA
+            // so sudden truncation of toggle-uuid-a still triggers a protected pre-truncate snapshot
+            await backups.backupChat(backupsDir, 'Toggle', truncatedA);
+            const preTruncate = fs.readdirSync(backupsDir).filter(f => f.startsWith(backups.PRE_TRUNCATE_PREFIX));
+            expect(preTruncate).toHaveLength(1);
+            expect((await backups.readChatBackup(path.join(backupsDir, preTruncate[0]))).toString('utf8')).toBe(stateA);
+
+            // Deleting a recent backup allows saving its content again
+            const current = await backups.listChatBackups(backupsDir, { key: 'toggle' });
+            const entries = await Promise.all(current.map(async f => ({
+                name: f.name,
+                body: (await backups.readChatBackup(path.join(backupsDir, f.name))).toString('utf8'),
+            })));
+            const stateBEntry = entries.find(entry => entry.body === stateB);
+            expect(stateBEntry).toBeDefined();
+            await backups.deleteChatBackup(backupsDir, /** @type {{ name: string }} */ (stateBEntry).name);
+            const countAfterDelete = (await backups.listChatBackups(backupsDir, { key: 'toggle' })).length;
+            await backups.backupChat(backupsDir, 'Toggle', stateB);
+            expect(await backups.listChatBackups(backupsDir, { key: 'toggle' })).toHaveLength(countAfterDelete + 1);
+
+            // Small retention limit (numberOfBackups = 2) only deduplicates the newest backup so re-saving A isn't prematurely evicted by C
+            const smallDir = makeDir('recent-dedup-small');
+            process.env.SILLYTAVERN_BACKUPS_COMMON_NUMBEROFBACKUPS = '2';
+            backups.resetChatBackupsForTests();
+            await backups.backupChat(smallDir, 'Small', 'state-1');
+            await backups.backupChat(smallDir, 'Small', 'state-2');
+            await backups.backupChat(smallDir, 'Small', 'state-1');
+            await backups.backupChat(smallDir, 'Small', 'state-3');
+            const smallFiles = await backups.listChatBackups(smallDir, { key: 'small' });
+            const smallContents = await Promise.all(smallFiles.map(async f => (await backups.readChatBackup(path.join(smallDir, f.name))).toString('utf8')));
+            expect(smallContents.sort()).toEqual(['state-1', 'state-3']);
+
+            // Truncation guard must STILL fire when the truncated/wiped payload matches an earlier backup inside the recent dedup window
+            const revertDir = makeDir('recent-dedup-revert-truncate');
+            process.env.SILLYTAVERN_BACKUPS_COMMON_NUMBEROFBACKUPS = '10';
+            backups.resetChatBackupsForTests();
+            const shortStart = makeLongChat('revert-uuid', 2);
+            const midGrow = makeLongChat('revert-uuid', 12);
+            const longChat = makeLongChat('revert-uuid', 30);
+            await backups.backupChat(revertDir, 'Revert', shortStart);
+            await backups.backupChat(revertDir, 'Revert', midGrow);
+            await backups.backupChat(revertDir, 'Revert', longChat);
+            // Stale tab overwrites longChat with shortStart (which is in recent dedup window)
+            await backups.backupChat(revertDir, 'Revert', shortStart);
+            const revertSnapshots = fs.readdirSync(revertDir).filter(f => f.startsWith(backups.PRE_TRUNCATE_PREFIX));
+            expect(revertSnapshots).toHaveLength(1);
+            expect((await backups.readChatBackup(path.join(revertDir, revertSnapshots[0]))).toString('utf8')).toBe(longChat);
+
+            // Wipe guard must STILL fire when newest file on disk is empty ("") while active state is a deduped long chat
+            const wipeDir = makeDir('recent-dedup-wipe-newest');
+            const longChatWipe = makeLongChat('wipe-active-uuid', 25);
+            const otherShort = makeLongChat('other-short-uuid', 3);
+            await backups.backupChat(wipeDir, 'WipeActive', longChatWipe);
+            await backups.backupChat(wipeDir, 'WipeActive', otherShort);
+            await backups.backupChat(wipeDir, 'WipeActive', '');
+            // Switch back to longChatWipe (deduped -> active = longChatWipe, newest on disk stays "")
+            await backups.backupChat(wipeDir, 'WipeActive', longChatWipe);
+            // Now wipe longChatWipe to "" (matches newestState, differs from active)
+            await backups.backupChat(wipeDir, 'WipeActive', '');
+            const wipeSnapshots = fs.readdirSync(wipeDir).filter(f => f.startsWith(backups.PRE_TRUNCATE_PREFIX));
+            expect(wipeSnapshots).toHaveLength(1);
+            expect((await backups.readChatBackup(path.join(wipeDir, wipeSnapshots[0]))).toString('utf8')).toBe(longChatWipe);
+        } finally {
+            process.env.SILLYTAVERN_BACKUPS_COMMON_NUMBEROFBACKUPS = '1';
+            backups.resetChatBackupsForTests();
+        }
+    });
+
+    test('coalesces rapid overlapping routine backups without coalescing protected snapshots, colliding chat names, or breaking delete/exit ordering', async () => {
+        const backupsDir = makeDir('coalesce-backups');
+        process.env.SILLYTAVERN_BACKUPS_COMMON_NUMBEROFBACKUPS = '20';
+        process.env.SILLYTAVERN_BACKUPS_CHAT_MAXTOTALSIZE = '0';
+        backups.resetChatBackupsForTests();
+        try {
+            // Fire v1 (in-flight) followed immediately by v2..v6: v2..v5 coalesce into a single write of v6
+            await Promise.all([
+                backups.backupChat(backupsDir, 'Coalesce', 'v1'),
+                backups.backupChat(backupsDir, 'Coalesce', 'v2'),
+                backups.backupChat(backupsDir, 'Coalesce', 'v3'),
+                backups.backupChat(backupsDir, 'Coalesce', 'v4'),
+                backups.backupChat(backupsDir, 'Coalesce', 'v5'),
+                backups.backupChat(backupsDir, 'Coalesce', 'v6'),
+            ]);
+            const listed = await backups.listChatBackups(backupsDir, { key: 'coalesce' });
+            const contents = await Promise.all(listed.map(async f => (await backups.readChatBackup(path.join(backupsDir, f.name))).toString('utf8')));
+            expect(contents.sort()).toEqual(['v1', 'v6']);
+
+            // Distinct chat names that collide on the same sanitized backup key must never overwrite each other's queued backups
+            const collideDir = makeDir('coalesce-key-collision');
+            await Promise.all([
+                backups.backupChat(collideDir, 'Hero (v1)', 'paren-1'),
+                backups.backupChat(collideDir, 'Hero [v1]', 'bracket-1'),
+                backups.backupChat(collideDir, 'Hero (v1)', 'paren-2'),
+                backups.backupChat(collideDir, 'Hero (v1)', 'paren-3'),
+            ]);
+            const collideKey = backups.getBackupKey('Hero (v1)');
+            const collideFiles = await backups.listChatBackups(collideDir, { key: collideKey });
+            const collideContents = await Promise.all(collideFiles.map(async f => (await backups.readChatBackup(path.join(collideDir, f.name))).toString('utf8')));
+            expect(collideContents.sort()).toEqual(['bracket-1', 'paren-1', 'paren-3']);
+
+            // Protected pre-overwrite snapshots must NEVER be coalesced
+            await Promise.all([
+                backups.backupChat(backupsDir, 'Coalesce', 'ow-1', backups.PRE_OVERWRITE_PREFIX),
+                backups.backupChat(backupsDir, 'Coalesce', 'ow-2', backups.PRE_OVERWRITE_PREFIX),
+                backups.backupChat(backupsDir, 'Coalesce', 'ow-3', backups.PRE_OVERWRITE_PREFIX),
+            ]);
+            const preFiles = await backups.listChatBackups(backupsDir, { key: 'coalesce', prefix: backups.PRE_OVERWRITE_PREFIX });
+            const preContents = await Promise.all(preFiles.map(async f => (await backups.readChatBackup(path.join(backupsDir, f.name))).toString('utf8')));
+            expect(preContents.sort()).toEqual(['ow-1', 'ow-2', 'ow-3']);
+
+            // Causal ordering across deletes: a write queued AFTER deleteChatBackup must not coalesce into a slot BEFORE it
+            const orderDir = makeDir('coalesce-delete-order');
+            await backups.backupChat(orderDir, 'Order', 'initial');
+            const [initialFile] = await backups.listChatBackups(orderDir, { key: 'order' });
+            await Promise.all([
+                backups.backupChat(orderDir, 'Order', 'in-flight'),
+                backups.backupChat(orderDir, 'Order', 'pre-delete-queued'),
+                backups.deleteChatBackup(orderDir, initialFile.name),
+                backups.backupChat(orderDir, 'Order', 'post-delete-final'),
+            ]);
+            const afterOrder = await backups.listChatBackups(orderDir, { key: 'order' });
+            const afterContents = await Promise.all(afterOrder.map(async f => (await backups.readChatBackup(path.join(orderDir, f.name))).toString('utf8')));
+            expect(afterContents).not.toContain('initial');
+            expect(afterContents).toContain('pre-delete-queued');
+            expect(afterContents).toContain('post-delete-final');
+
+            // Shutdown race: a newer sync exit write cancels any older pending coalesced backup (even after detachment)
+            const exitDir = makeDir('coalesce-exit-cancel');
+            const p1 = backups.backupChat(exitDir, 'ExitRace (1)', 'v1-inflight');
+            const p2 = backups.backupChat(exitDir, 'ExitRace (1)', 'v2-stale-queued');
+            // Detach p2 from queuedBackups via a colliding key before exit
+            const pOther = backups.backupChat(exitDir, 'ExitRace [1]', 'other-chat-queued');
+            backups.setChatBackupsExiting();
+            backups.backupChat(exitDir, 'ExitRace (1)', 'v3-newer-sync');
+            await Promise.all([p1, p2, pOther]);
+            await backups.waitForChatBackups();
+            const exitKey = backups.getBackupKey('ExitRace (1)');
+            const exitFiles = await backups.listChatBackups(exitDir, { key: exitKey });
+            const exitContents = await Promise.all(exitFiles.map(async f => (await backups.readChatBackup(path.join(exitDir, f.name))).toString('utf8')));
+            expect(exitContents).toContain('v1-inflight');
+            expect(exitContents).toContain('other-chat-queued');
+            expect(exitContents).toContain('v3-newer-sync');
+            expect(exitContents).not.toContain('v2-stale-queued');
         } finally {
             process.env.SILLYTAVERN_BACKUPS_COMMON_NUMBEROFBACKUPS = '1';
             backups.resetChatBackupsForTests();
