@@ -158,7 +158,18 @@ export function buildFilterQueryFromBuilder(type, rawValue) {
 }
 
 /**
+ * Checks whether a query fragment contains boolean expression operators (`AND`, `OR`, `NOT`, `NOR`, `XOR`, `NOR(`).
+ * @param {string} query Query fragment
+ * @returns {boolean}
+ */
+function containsBooleanOperators(query) {
+    return /\b(?:AND|OR|NOT|NOR|XOR)\b|NOR\(/.test(query);
+}
+
+/**
  * Combines active saved filters with the user's live search bar text into a single effective query.
+ * Wraps fragments containing boolean operators in parentheses when combining multiple parts so
+ * operator precedence (e.g. `OR`) never leaks across filter boundaries.
  * @param {string} userQuery Live search bar text
  * @param {SavedChatFilter[]} activeFilters Active saved filters
  * @returns {string}
@@ -177,7 +188,10 @@ export function composeEffectiveChatSearchQuery(userQuery, activeFilters) {
     if (trimmedUser) {
         parts.push(trimmedUser);
     }
-    return parts.join(' ');
+    if (parts.length <= 1) {
+        return parts[0] ?? '';
+    }
+    return parts.map(part => (containsBooleanOperators(part) ? `(${part})` : part)).join(' ');
 }
 
 /**

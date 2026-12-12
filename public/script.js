@@ -9148,16 +9148,25 @@ export async function displayPastChats(hightlightNames = [], { onFirstRender = n
 
     syntaxHelpPanel.off('click', '.select_chat_syntax_chip').on('click', '.select_chat_syntax_chip', function () {
         const token = String($(this).data('syntax') ?? '');
+        const cursorOffset = Number($(this).data('cursorOffset') ?? 0);
         const searchInput = /** @type {HTMLInputElement|null} */ (document.getElementById('select_chat_search'));
         if (!token || !searchInput) {
             return;
         }
         const currentValue = searchInput.value;
-        const prefix = currentValue.length > 0 && !/\s$/.test(currentValue) ? `${currentValue} ` : currentValue;
-        searchInput.value = `${prefix}${token}`;
+        const start = typeof searchInput.selectionStart === 'number' ? searchInput.selectionStart : currentValue.length;
+        const end = typeof searchInput.selectionEnd === 'number' ? searchInput.selectionEnd : currentValue.length;
+        const before = currentValue.slice(0, start);
+        const after = currentValue.slice(end);
+        const needsLeadingSpace = before.length > 0 && !/\s$/.test(before) && !before.endsWith('(');
+        const needsTrailingSpace = after.length > 0 && !/^\s/.test(after) && !after.startsWith(')') && !after.startsWith(',') && !token.endsWith(' ') && !token.endsWith(':') && token !== '-' && !(cursorOffset < 0);
+        const inserted = `${needsLeadingSpace ? ' ' : ''}${token}${needsTrailingSpace ? ' ' : ''}`;
+        searchInput.value = `${before}${inserted}${after}`;
         searchInput.focus();
-        searchInput.setSelectionRange(searchInput.value.length, searchInput.value.length);
-        if (!token.endsWith(':') && token !== '-') {
+        const rawCaret = before.length + (needsLeadingSpace ? 1 : 0) + token.length + (Number.isFinite(cursorOffset) ? cursorOffset : 0);
+        const caretPos = Math.max(0, Math.min(searchInput.value.length, rawCaret));
+        searchInput.setSelectionRange(caretPos, caretPos);
+        if (!token.endsWith(':') && token !== '-' && !token.endsWith(' ') && !(cursorOffset < 0)) {
             $(searchInput).trigger('input');
         }
     });

@@ -90,6 +90,9 @@ describe('Chat tags colors, library, and persistent filters', () => {
 
         const activeA = chatTags.getSavedChatFiltersForScope(charA, storage).filter(f => f.enabled);
         expect(chatTags.composeEffectiveChatSearchQuery('dragon', activeA)).toBe('tag:=SFW persona:"Sir Arthur" dragon');
+        expect(chatTags.composeEffectiveChatSearchQuery('dragon OR wyvern', activeA)).toBe('tag:=SFW persona:"Sir Arthur" (dragon OR wyvern)');
+        expect(chatTags.composeEffectiveChatSearchQuery('dragon', [{ query: 'tag:=SFW OR tag:=Safe' }])).toBe('(tag:=SFW OR tag:=Safe) dragon');
+        expect(chatTags.composeEffectiveChatSearchQuery('dragon OR wyvern', [])).toBe('dragon OR wyvern');
 
         chatTags.toggleSavedChatFilter(arthurOnly.id, storage);
         expect(chatTags.getSavedChatFiltersForScope(charA, storage).filter(f => f.enabled).map(f => f.id)).toEqual([globalSfw.id]);
