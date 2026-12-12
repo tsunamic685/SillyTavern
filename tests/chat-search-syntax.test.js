@@ -898,10 +898,77 @@ describe('Chat syntax search endpoint', () => {
         expect(implicitNor.expression?.type).toBe('and');
         expect(implicitNor.expression?.children[1]?.type).toBe('nor');
 
+        // Infix NOR with parenthesized RHS must parse as NOR(lhs, rhs), not lhs AND NOT(rhs)
+        const infixNorGrouped = syntax.parseChatSearchQuery('tag:Draft NOR (tag:Archive OR tag:SFW)');
+        expect(infixNorGrouped.invalid).toBe(false);
+        expect(infixNorGrouped.expression).toMatchObject({
+            type: 'nor',
+            children: [
+                { type: 'filter', kind: 'tag', filter: { value: 'draft' } },
+                {
+                    type: 'or',
+                    children: [
+                        { type: 'filter', kind: 'tag', filter: { value: 'archive' } },
+                        { type: 'filter', kind: 'tag', filter: { value: 'sfw' } },
+                    ],
+                },
+            ],
+        });
+
+        // Explicitly grouped `(A NOR B) NOR C` and `NOR(A, B) NOR C` preserve non-associativity
+        const groupedNorChain = syntax.parseChatSearchQuery('(tag:A NOR tag:B) NOR tag:C');
+        expect(groupedNorChain.invalid).toBe(false);
+        expect(groupedNorChain.expression).toMatchObject({
+            type: 'nor',
+            children: [
+                {
+                    type: 'nor',
+                    children: [
+                        { type: 'filter', kind: 'tag', filter: { value: 'a' } },
+                        { type: 'filter', kind: 'tag', filter: { value: 'b' } },
+                    ],
+                },
+                { type: 'filter', kind: 'tag', filter: { value: 'c' } },
+            ],
+        });
+        const funcNorThenInfix = syntax.parseChatSearchQuery('NOR(tag:A, tag:B) NOR tag:C');
+        expect(funcNorThenInfix.invalid).toBe(false);
+        expect(funcNorThenInfix.expression).toEqual(groupedNorChain.expression);
+
+        // Unquoted filter values with balanced parentheses work inside grouped expressions
+        const parenInFilter = syntax.parseChatSearchQuery('(name:Alice(1) OR name:Bob)');
+        expect(parenInFilter.invalid).toBe(false);
+        expect(parenInFilter.expression).toMatchObject({
+            type: 'or',
+            children: [
+                { type: 'filter', kind: 'name', filter: { value: 'alice(1)' } },
+                { type: 'filter', kind: 'name', filter: { value: 'bob' } },
+            ],
+        });
+
+        // Parenthesized single text atoms stay separate clauses instead of merging into a same-message phrase
+        const groupedTextClauses = syntax.parseChatSearchQuery('tag:Favorite (dragon) (castle)');
+        expect(groupedTextClauses.invalid).toBe(false);
+        expect(groupedTextClauses.expression).toMatchObject({
+            type: 'and',
+            children: [
+                { type: 'filter', kind: 'tag', filter: { value: 'favorite' } },
+                { type: 'text', text: 'dragon', grouped: true },
+                { type: 'text', text: 'castle', grouped: true },
+            ],
+        });
+
+        // Emoticons stay valid alongside filters in flat mode
+        const emoticonWithFilter = syntax.parseChatSearchQuery('tag:SFW hello :)');
+        expect(emoticonWithFilter.invalid).toBe(false);
+        expect(emoticonWithFilter.hasExpressions).toBe(false);
+        expect(emoticonWithFilter.text).toBe('hello :)');
+
         // Malformed boolean expressions mark `invalid: true` (safe 0 matches)
         for (const bad of [
             '(tag:SFW',
             'tag:SFW)',
+            'tag:SFW AND dragon)',
             '((tag:SFW)',
             'tag:SFW AND ()',
             'OR tag:SFW',
@@ -910,6 +977,7 @@ describe('Chat syntax search endpoint', () => {
             'tag:SFW AND',
             'NOT',
             'tag:SFW NOT',
+            'NOT tag: tag:Favorite',
             'NOR()',
             'NOR(tag:SFW,)',
             'NOR(, tag:SFW)',
@@ -983,6 +1051,11 @@ describe('Chat syntax search endpoint', () => {
         expect(await search('-(tag:Draft OR tag:Archive)', opts)).toEqual(['alice-fav', 'charlie-kingdom', 'prefix-dragons']);
         expect(await search('NOR(tag:Draft, tag:Archive, tag:SFW)', opts)).toEqual(['prefix-dragons']);
         expect(await search('tag:Draft NOR tag:Archive NOR tag:SFW', opts)).toEqual(['prefix-dragons']);
+        // Infix NOR with parenthesized RHS excludes BOTH sides
+        expect(await search('tag:Draft NOR (tag:Archive OR tag:SFW)', opts)).toEqual(['prefix-dragons']);
+        // Explicitly grouped `(A NOR B) NOR C` evaluates as `!(!(A || B) || C)` = `(A || B) && !C`
+        expect(await search('(tag:Draft NOR tag:Archive) NOR tag:SFW', opts)).toEqual(['alice-bob-archive', 'bob-draft']);
+        expect(await search('NOR(tag:Draft, tag:Archive) NOR tag:SFW', opts)).toEqual(['alice-bob-archive', 'bob-draft']);
 
         // Date range AND group OR metadata tag
         expect(await search('(after:2025-02-01 before:2025-03-01) OR tag:Archive', opts)).toEqual(['alice-bob-archive', 'alice-fav', 'bob-draft']);
@@ -990,8 +1063,9 @@ describe('Chat syntax search endpoint', () => {
         // XOR: Alice or Bob, but NOT both
         expect(await search('char:Alice XOR char:Bob', opts)).toEqual(['alice-fav', 'bob-draft']);
 
-        // Explicit AND matches terms across different messages in the same chat
+        // Explicit AND and separately grouped atoms match terms across different messages in the same chat
         expect(await search('dragon AND castle', opts)).toEqual(['alice-fav']);
+        expect(await search('tag:Favorite (dragon) (castle)', opts)).toEqual(['alice-fav']);
         // Plain adjacency without AND still requires same message
         expect(await search('dragon castle', opts)).toEqual([]);
 
@@ -1005,12 +1079,25 @@ describe('Chat syntax search endpoint', () => {
         // Mixed metadata OR text keeps metadata matches at top tier alongside whole-word text matches
         expect(await search('tag:Favorite OR wyvern', opts)).toEqual(['alice-fav', 'bob-draft']);
         expect(await search('tag:Archive OR dragon', opts)).toEqual(['alice-bob-archive', 'alice-fav']);
+        // Non-adjacent multi-word whole matches (rank 3) are NOT dropped by metadata or single-word OR siblings
+        expect(await search('tag:Draft OR dragon mountains', opts)).toEqual(['alice-fav', 'bob-draft']);
+        expect(await search('wyvern OR dragon mountains', opts)).toEqual(['alice-fav', 'bob-draft']);
+        // Metadata OR text does not suppress prefix-only matches when no whole-word text match exists
+        expect(await search('tag:Draft OR kingd', opts)).toEqual(['bob-draft', 'charlie-kingdom']);
 
         // Speaker scoping (`from:`) inside boolean expressions
         expect(await search('from:Alice AND (dragon OR king)', opts)).toEqual(['alice-bob-archive', 'alice-fav']);
         expect(await search('(from:Alice dragon) OR (from:Bob wyvern)', opts)).toEqual(['alice-fav', 'bob-draft']);
         expect(await search('(from:Alice OR from:Bob) AND forest', opts)).toEqual(['alice-bob-archive']);
         expect(await search('(from:Alice OR from:Charlie) AND wyvern', opts)).toEqual([]);
+        // Nested AND (e.g. from persistent saved filters) preserves `from:` speaker scoping
+        expect(await search('(from:Alice AND tag:Archive) AND forest', opts)).toEqual([]);
+        expect(await search('(from:Alice AND tag:Archive) AND king', opts)).toEqual(['alice-bob-archive']);
+        // Negated `from:Alice AND term` scopes `term` to Alice so excluded middle holds
+        expect(await search('from:Alice AND forest', opts)).toEqual([]);
+        expect(await search('NOT (from:Alice AND forest)', opts)).toEqual(['alice-bob-archive', 'alice-fav', 'bob-draft', 'charlie-kingdom', 'prefix-dragons']);
+        expect(await search('NOR(from:Alice AND forest, tag:Draft)', opts)).toEqual(['alice-bob-archive', 'alice-fav', 'charlie-kingdom', 'prefix-dragons']);
+        expect(await search('NOT (from:Alice AND king)', opts)).toEqual(['alice-fav', 'bob-draft', 'charlie-kingdom', 'prefix-dragons']);
         // `from:` inside OR does NOT scope unrelated text siblings
         expect(await search('from:Alice OR wyvern', opts)).toEqual(['alice-bob-archive', 'alice-fav', 'bob-draft']);
 
@@ -1075,5 +1162,21 @@ describe('Chat syntax search endpoint', () => {
         expect(bulkBody.matched).toBe(2);
         expect(bulkBody.updated).toBe(2);
         expect(await search('tag:=Reviewed')).toEqual(['large-wyvern', 'plain-fav']);
+
+        // Bulk tag query with metadata OR non-adjacent multi-word phrase keeps both branches
+        const bulkMixedResponse = await fetch(`http://127.0.0.1:${server.address().port}/chats/tags/bulk`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                avatar_url: 'Test.png',
+                action: 'add',
+                tags: ['DryCheck'],
+                dry_run: true,
+                query: 'tag:Favorite OR Found wyvern',
+            }),
+        });
+        expect(bulkMixedResponse.status).toBe(200);
+        const bulkMixedBody = await bulkMixedResponse.json();
+        expect(bulkMixedBody.matched).toBe(2);
     });
 });
