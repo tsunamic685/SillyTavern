@@ -233,7 +233,9 @@ backups:
     maxTotalBackups: -1
     # Maximum total size of chat backups per user (e.g. '5gb'), keeping the most recent. Set to 0 for no limit.
     maxTotalSize: 0
-    # Gzip-compress new chat backups. Identical recent backups are skipped.
+    # Gzip-compress new chat backups. Duplicate detection works with or without compression.
+    # Returning to a recent snapshot refreshes its modification time and keeps its filename.
+    # With global limits or for safety snapshots, only consecutive duplicates are skipped.
     compress: true
     # Gzip compression level for chat backups (1 = fastest, 9 = smallest).
     compressionLevel: 6
@@ -242,7 +244,7 @@ backups:
     # Deduplicate and merge older backups (beyond the 5 most recent) into one file per chat.
     # Modifies existing backups; run extract-chat-backups before switching back to upstream SillyTavern.
     mergeOldBackups: false
-    # Interval in milliseconds to throttle chat backups per user
+    # Interval in milliseconds to throttle backups of each conversation per user
     throttleInterval: 10000
 
 # THUMBNAILING CONFIGURATION
