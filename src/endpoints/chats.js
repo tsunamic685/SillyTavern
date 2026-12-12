@@ -15,9 +15,12 @@ import validateAvatarUrlMiddleware from '../middleware/validateFileName.js';
 import { CHAT_BACKUPS_PREFIX, backupChat, getBackupKey, setChatBackupsExiting } from '../chat-backups.js';
 import {
     EMPTY_PERSONA_REGISTRY,
+    MAX_EXPR_RANK,
     addHeaderParticipants,
     addMessageParticipants,
+    analyzeChatSearchExpression,
     createParticipantAccumulator,
+    evaluateChatSearchExpression,
     finalizeParticipants,
     loadPersonaRegistry,
     matchesBranchFilters,
@@ -802,18 +805,22 @@ function getLongestFragment({ fragments }) {
 }
 
 /**
- * Compiled chat search query combining structured syntax filters with ranked text matching.
+ * Compiled chat search query combining structured syntax filters, optional boolean expression AST, and ranked text matching.
  * @typedef {object} CompiledChatSearch
  * @property {import('../chat-search-syntax.js').ParsedChatSearchQuery} parsed Parsed syntax AST
  * @property {ChatTextQuery|null} textQuery Ranked positive text query, or null if no positive text
  * @property {ChatTextQuery[]} excludeQueries Compiled whole-word/phrase exclusion queries
  * @property {import('../chat-search-syntax.js').PersonaRegistry} personaRegistry User persona name/title lookup
- * @property {number} maxRank Maximum rank (`textQuery ? textQuery.maxRank : 1`)
- * @property {boolean} hasSyntax Whether any syntax filter or exclusion was parsed
- * @property {boolean} invalid Whether any filter had an invalid value (matches nothing)
+ * @property {number} maxRank Maximum rank (`textQuery ? textQuery.maxRank : 1`, or `MAX_EXPR_RANK` for expressions with positive text)
+ * @property {boolean} hasSyntax Whether any syntax filter, exclusion, or boolean expression was parsed
+ * @property {boolean} hasExpressions Whether a boolean expression AST is active
+ * @property {boolean} invalid Whether any filter or boolean expression had an invalid value (matches nothing)
  * @property {boolean} needsParticipants Whether `char:`, `persona:`, or `from:` filters are present
- * @property {boolean} hasPositiveSpeakers Whether positive `from:` filters scope the text query
+ * @property {boolean} needsPersonaRegistry Whether `persona:` or `from:` filters are present
+ * @property {boolean} hasPositiveSpeakers Whether positive `from:` filters scope the text query (flat mode)
  * @property {boolean} needsMessageScan Whether messages need to be inspected (text, exclusions, or participants)
+ * @property {Map<number, import('../chat-search-syntax.js').CompiledExpressionTextLeaf>|null} compiledLeaves Compiled text leaves for expression ASTs
+ * @property {import('../chat-search-syntax.js').CompiledExpressionTextLeaf[]} leafList Ordered list of compiled text leaves
  */
 
 /**
@@ -827,6 +834,37 @@ function getLongestFragment({ fragments }) {
  */
 export function createChatSearchMatcher(rawQuery, { now = Date.now(), tzOffsetMinutes = 0, personaRegistry = EMPTY_PERSONA_REGISTRY } = {}) {
     const parsed = parseChatSearchQuery(rawQuery, { now, tzOffsetMinutes });
+
+    if (parsed.hasExpressions) {
+        const exprInfo = parsed.expression && !parsed.invalid
+            ? analyzeChatSearchExpression(parsed.expression, createSearchQuery)
+            : {
+                compiledLeaves: new Map(),
+                leafList: [],
+                needsParticipants: false,
+                needsPersonaRegistry: false,
+                hasPositiveText: false,
+                needsMessageScan: false,
+            };
+
+        return {
+            parsed,
+            textQuery: null,
+            excludeQueries: [],
+            personaRegistry: personaRegistry ?? EMPTY_PERSONA_REGISTRY,
+            maxRank: exprInfo.hasPositiveText ? MAX_EXPR_RANK : 1,
+            hasSyntax: true,
+            hasExpressions: true,
+            invalid: parsed.invalid,
+            needsParticipants: exprInfo.needsParticipants,
+            needsPersonaRegistry: exprInfo.needsPersonaRegistry,
+            hasPositiveSpeakers: false,
+            needsMessageScan: exprInfo.needsMessageScan,
+            compiledLeaves: exprInfo.compiledLeaves,
+            leafList: exprInfo.leafList,
+        };
+    }
+
     const textQuery = parsed.text ? createSearchQuery(parsed.text) : null;
     const excludeQueries = parsed.excludedTexts
         .map(term => createSearchQuery(term))
@@ -842,10 +880,154 @@ export function createChatSearchMatcher(rawQuery, { now = Date.now(), tzOffsetMi
         personaRegistry: personaRegistry ?? EMPTY_PERSONA_REGISTRY,
         maxRank: textQuery ? textQuery.maxRank : 1,
         hasSyntax: parsed.hasSyntax,
+        hasExpressions: false,
         invalid: parsed.invalid,
         needsParticipants,
+        needsPersonaRegistry: parsed.needsPersonaRegistry,
         hasPositiveSpeakers,
         needsMessageScan,
+        compiledLeaves: null,
+        leafList: [],
+    };
+}
+
+/**
+ * Evaluates a compiled boolean expression query at the current knowledge stage (filename, summary, participants, messages).
+ * @param {CompiledChatSearch} syntaxQuery Compiled expression query
+ * @param {object} stage Stage data
+ * @param {string} stage.fileNameLower Lowercase chat filename without extension
+ * @param {{ createdMs: number, updatedMs: number, chat_items: number, tags?: string[], mainChat?: string }|null} [stage.summary=null] Chat summary
+ * @param {import('../chat-search-syntax.js').ChatParticipants|null} [stage.participants=null] Chat participants
+ * @param {Map<number, number>|null} [stage.textLeafRanks=null] Raw message ranks per leaf ID
+ * @param {boolean} [stage.messagesScanned=false] True once messages have been scanned (or chat is empty)
+ * @returns {import('../chat-search-syntax.js').ExprEvalResult}
+ */
+function evaluateExpressionAtStage(syntaxQuery, { fileNameLower, summary = null, participants = null, textLeafRanks = null, messagesScanned = false }) {
+    if (!syntaxQuery.parsed.expression || syntaxQuery.invalid) {
+        return { state: 'false', rank: 0 };
+    }
+    return evaluateChatSearchExpression(syntaxQuery.parsed.expression, {
+        fileNameLower,
+        summary,
+        participants,
+        personaRegistry: syntaxQuery.personaRegistry,
+        compiledLeaves: syntaxQuery.compiledLeaves,
+        textLeafRanks,
+        messagesScanned,
+        rankTextFn: rankText,
+    });
+}
+
+/**
+ * Scales a boolean expression evaluation result to the query's `maxRank` (`0`, `1`, or `1..MAX_EXPR_RANK`).
+ * @param {import('../chat-search-syntax.js').ExprEvalResult} evalResult Evaluation result
+ * @param {CompiledChatSearch} syntaxQuery Compiled expression query
+ * @returns {number}
+ */
+function scaleExpressionResultRank(evalResult, syntaxQuery) {
+    if (evalResult.state !== 'true') {
+        return 0;
+    }
+    return Math.min(syntaxQuery.maxRank, Math.max(1, evalResult.rank));
+}
+
+/**
+ * Creates a single-pass scanner that tracks participants and all text leaf ranks for a boolean expression query.
+ * @param {CompiledChatSearch} syntaxQuery Compiled expression query
+ * @param {boolean} collectParticipants Whether to accumulate chat participants
+ */
+function createExpressionMessageScanner(syntaxQuery, collectParticipants) {
+    const participantAcc = collectParticipants ? createParticipantAccumulator() : null;
+    /** @type {Map<number, number>} */
+    const leafRanks = new Map();
+    let remainingLeaves = syntaxQuery.leafList.filter(leaf => Boolean(leaf.textQuery));
+
+    return {
+        participantAcc,
+        leafRanks,
+        feedHeader(headerObj) {
+            if (participantAcc && headerObj) {
+                addHeaderParticipants(participantAcc, headerObj);
+            }
+        },
+        feedMessage(jsonData) {
+            if (!jsonData) {
+                return;
+            }
+            if (participantAcc) {
+                addMessageParticipants(participantAcc, jsonData);
+            }
+            if (remainingLeaves.length === 0) {
+                return;
+            }
+            const text = String(jsonData.mes || '').toLowerCase();
+            let completedAny = false;
+            for (const leaf of remainingLeaves) {
+                if (leaf.speakerScope && leaf.speakerScope.length > 0) {
+                    const speakerOk = leaf.speakerScope.some(needle => messageMatchesSpeaker(jsonData, needle, syntaxQuery.personaRegistry));
+                    if (!speakerOk) {
+                        continue;
+                    }
+                }
+                const lineRank = rankText(leaf.textQuery, text);
+                const prevRank = leafRanks.get(leaf.id) ?? 0;
+                if (lineRank > prevRank) {
+                    leafRanks.set(leaf.id, lineRank);
+                    if (lineRank >= leaf.textQuery.maxRank) {
+                        completedAny = true;
+                    }
+                }
+            }
+            if (completedAny) {
+                remainingLeaves = remainingLeaves.filter(leaf => (leafRanks.get(leaf.id) ?? 0) < leaf.textQuery.maxRank);
+            }
+        },
+        isDone() {
+            return !participantAcc && remainingLeaves.length === 0;
+        },
+    };
+}
+
+/**
+ * Evaluates a compiled boolean expression query over an uncompressed chat buffer in one pass.
+ * @param {Buffer} contents Full file contents
+ * @param {CompiledChatSearch} syntaxQuery Compiled expression query
+ * @param {string} fileNameLower Lowercase chat filename without extension
+ * @param {{ createdMs: number, updatedMs: number, chat_items: number, tags?: string[], mainChat?: string }} summary Chat summary
+ * @param {import('../chat-search-syntax.js').ChatParticipants|null} cachedParticipants Cached participants, if available
+ * @returns {{ participants: import('../chat-search-syntax.js').ChatParticipants|null, newParticipants: boolean, filtersMatched: boolean, matchRank: number }}
+ */
+function scanBufferForExpression(contents, syntaxQuery, fileNameLower, summary, cachedParticipants) {
+    const lines = decodeLinePart(contents).split(/\r?\n|\r(?!\n)/);
+    if (lines[lines.length - 1] === '') {
+        lines.pop();
+    }
+
+    const collectParticipants = syntaxQuery.needsParticipants && !cachedParticipants;
+    const scanner = createExpressionMessageScanner(syntaxQuery, collectParticipants);
+    if (lines.length > 0) {
+        scanner.feedHeader(tryParse(lines[0]));
+    }
+    for (let i = 1; i < lines.length; i++) {
+        scanner.feedMessage(tryParse(lines[i]));
+        if (scanner.isDone()) {
+            break;
+        }
+    }
+
+    const participants = cachedParticipants ?? (scanner.participantAcc ? finalizeParticipants(scanner.participantAcc) : null);
+    const evalRes = evaluateExpressionAtStage(syntaxQuery, {
+        fileNameLower,
+        summary,
+        participants,
+        textLeafRanks: scanner.leafRanks,
+        messagesScanned: true,
+    });
+    return {
+        participants,
+        newParticipants: Boolean(scanner.participantAcc),
+        filtersMatched: evalRes.state === 'true',
+        matchRank: scaleExpressionResultRank(evalRes, syntaxQuery),
     };
 }
 
@@ -2203,15 +2385,41 @@ export async function getChatInfo(pathToFile, additionalData = {}, withMetadata 
         return { match: false };
     };
 
-    if (syntaxQuery && (syntaxQuery.invalid || !matchesFileNameSyntax(parsedPath.name, syntaxQuery))) {
-        return {
-            match: false,
-            match_rank: 0,
-            filters_matched: false,
-            file_id: parsedPath.name,
-            file_name: parsedPath.base,
-            ...additionalData,
-        };
+    const fileNameLower = parsedPath.name.toLowerCase();
+
+    if (syntaxQuery) {
+        if (syntaxQuery.invalid) {
+            return {
+                match: false,
+                match_rank: 0,
+                filters_matched: false,
+                file_id: parsedPath.name,
+                file_name: parsedPath.base,
+                ...additionalData,
+            };
+        }
+        if (syntaxQuery.hasExpressions) {
+            const stage1 = evaluateExpressionAtStage(syntaxQuery, { fileNameLower });
+            if (stage1.state === 'false') {
+                return {
+                    match: false,
+                    match_rank: 0,
+                    filters_matched: false,
+                    file_id: parsedPath.name,
+                    file_name: parsedPath.base,
+                    ...additionalData,
+                };
+            }
+        } else if (!matchesFileNameSyntax(parsedPath.name, syntaxQuery)) {
+            return {
+                match: false,
+                match_rank: 0,
+                filters_matched: false,
+                file_id: parsedPath.name,
+                file_name: parsedPath.base,
+                ...additionalData,
+            };
+        }
     }
 
     let stats = prefetchedStats;
@@ -2249,11 +2457,24 @@ export async function getChatInfo(pathToFile, additionalData = {}, withMetadata 
         if (syntaxQuery) {
             const emptySummary = { createdMs: getFallbackCreatedMs(stats), updatedMs: stats.mtimeMs, chat_items: 0, tags: [], mainChat: '' };
             const emptyParticipants = finalizeParticipants(createParticipantAccumulator());
-            const filtersMatched = matchesSummarySyntax(emptySummary, syntaxQuery)
-                && matchesParticipantFilters(emptyParticipants, syntaxQuery.parsed, syntaxQuery.personaRegistry);
-            chatData.filters_matched = filtersMatched;
-            chatData.match_rank = filtersMatched && !textQuery ? 1 : 0;
-            chatData.match = chatData.match_rank > 0;
+            if (syntaxQuery.hasExpressions) {
+                const evalRes = evaluateExpressionAtStage(syntaxQuery, {
+                    fileNameLower,
+                    summary: emptySummary,
+                    participants: emptyParticipants,
+                    textLeafRanks: new Map(),
+                    messagesScanned: true,
+                });
+                chatData.filters_matched = evalRes.state === 'true';
+                chatData.match_rank = scaleExpressionResultRank(evalRes, syntaxQuery);
+                chatData.match = chatData.match_rank > 0;
+            } else {
+                const filtersMatched = matchesSummarySyntax(emptySummary, syntaxQuery)
+                    && matchesParticipantFilters(emptyParticipants, syntaxQuery.parsed, syntaxQuery.personaRegistry);
+                chatData.filters_matched = filtersMatched;
+                chatData.match_rank = filtersMatched && !textQuery ? 1 : 0;
+                chatData.match = chatData.match_rank > 0;
+            }
         }
         return chatData;
     }
@@ -2283,7 +2504,7 @@ export async function getChatInfo(pathToFile, additionalData = {}, withMetadata 
                 chatData.match_rank = matchRank;
             }
         } else if (syntaxQuery && filtersMatched) {
-            chatData.match_rank = !textQuery ? 1 : 0;
+            chatData.match_rank = syntaxQuery.hasExpressions ? matchRank : (!textQuery ? 1 : 0);
             chatData.match = chatData.match_rank > 0;
         }
         return chatData;
@@ -2334,79 +2555,59 @@ export async function getChatInfo(pathToFile, additionalData = {}, withMetadata 
         }
     }
 
-    // With a summary, check summary-level syntax filters before doing any message scan
+    // With a summary, check summary-level syntax filters (or short-circuit boolean AST) before doing any message scan
+    const needsMetadata = withMetadata && !hasReadMetadata;
     if (cached && syntaxQuery) {
-        if (!matchesSummarySyntax(cached, syntaxQuery)) {
+        if (syntaxQuery.hasExpressions) {
+            const stage2 = evaluateExpressionAtStage(syntaxQuery, { fileNameLower, summary: cached });
+            if (stage2.state === 'false') {
+                return applySummary(cached, 0, false);
+            }
+            if (stage2.state === 'true' && !needsMetadata) {
+                return applySummary(cached, scaleExpressionResultRank(stage2, syntaxQuery), true);
+            }
+        } else if (!matchesSummarySyntax(cached, syntaxQuery)) {
             return applySummary(cached, 0, false);
         }
     }
 
     // With a summary, the file only needs to be read for the metadata or until the matcher finds a match
-    const needsMetadata = withMetadata && !hasReadMetadata;
     const needsMatch = hasMatcher && (!cached || cached.hasLastLine || Boolean(syntaxQuery));
     if (cached && !needsMetadata && !needsMatch) {
         return applySummary(cached, 0, true);
     }
 
     if (cached && syntaxQuery && !needsMetadata && !syntaxQuery.needsMessageScan) {
+        if (syntaxQuery.hasExpressions) {
+            const evalRes = evaluateExpressionAtStage(syntaxQuery, {
+                fileNameLower,
+                summary: cached,
+                textLeafRanks: new Map(),
+                messagesScanned: true,
+            });
+            return applySummary(cached, scaleExpressionResultRank(evalRes, syntaxQuery), evalRes.state === 'true');
+        }
         return applySummary(cached, 1, true);
     }
 
     // Fast paths for syntax queries when the summary is cached and metadata isn't requested
     if (cached && syntaxQuery && !needsMetadata && !isCompressed && stats.size <= CHAT_READ_AT_ONCE_MAX_SIZE) {
-        const cachedParticipants = syntaxQuery.needsParticipants ? getCachedParticipants(pathToFile, stats) : null;
-        if (cachedParticipants && !matchesParticipantFilters(cachedParticipants, syntaxQuery.parsed, syntaxQuery.personaRegistry)) {
-            return applySummary(cached, 0, false);
-        }
-
-        // Fast path A: participants aren't needed (or already verified from cache) and text isn't scoped to `from:` speakers
-        const canUseTextFastPath = (!syntaxQuery.needsParticipants || Boolean(cachedParticipants))
-            && !(syntaxQuery.hasPositiveSpeakers && textQuery);
-        if (canUseTextFastPath) {
-            let fellBack = false;
-            for (const exQuery of syntaxQuery.excludeQueries) {
-                if (exQuery.fragments.length === 0) {
-                    continue;
-                }
-                const exRes = await evaluateTextQueryFast(pathToFile, stats, contents, exQuery, exQuery.maxRank, {
-                    signal,
-                    searchedFiles,
-                    allowHeadCheck: true,
+        if (syntaxQuery.hasExpressions) {
+            const cachedParticipants = syntaxQuery.needsParticipants ? getCachedParticipants(pathToFile, stats) : null;
+            if (cachedParticipants) {
+                const stage25 = evaluateExpressionAtStage(syntaxQuery, {
+                    fileNameLower,
+                    summary: cached,
+                    participants: cachedParticipants,
                 });
-                if (exRes.vanished) {
-                    return chatVanished();
-                }
-                contents = exRes.contents;
-                if (exRes.rank === null) {
-                    fellBack = true;
-                    break;
-                }
-                if (exRes.rank >= exQuery.maxRank) {
+                if (stage25.state === 'false') {
                     return applySummary(cached, 0, false);
                 }
+                if (stage25.state === 'true') {
+                    return applySummary(cached, scaleExpressionResultRank(stage25, syntaxQuery), true);
+                }
             }
 
-            if (!fellBack) {
-                if (!textQuery) {
-                    return applySummary(cached, 1, true);
-                }
-                if (textQuery.fragments.length > 0) {
-                    const textRes = await evaluateTextQueryFast(pathToFile, stats, contents, textQuery, effectiveMinRank, {
-                        signal,
-                        searchedFiles,
-                        allowHeadCheck: true,
-                    });
-                    if (textRes.vanished) {
-                        return chatVanished();
-                    }
-                    contents = textRes.contents;
-                    if (textRes.rank !== null) {
-                        return applySummary(cached, textRes.rank, true);
-                    }
-                }
-            }
-        } else {
-            // Fast path B: single-pass buffer scan for participants and/or `from:` speaker-scoped text
             try {
                 if (!contents) {
                     contents = await readChatFile(pathToFile, stats.size, signal);
@@ -2419,9 +2620,82 @@ export async function getChatInfo(pathToFile, additionalData = {}, withMetadata 
             }
 
             if (contents && contents.length === stats.size) {
-                const scan = scanBufferForSyntax(contents, syntaxQuery, effectiveMinRank);
-                setCachedParticipants(pathToFile, stats, scan.participants);
+                const scan = scanBufferForExpression(contents, syntaxQuery, fileNameLower, cached, cachedParticipants);
+                if (scan.newParticipants && scan.participants) {
+                    setCachedParticipants(pathToFile, stats, scan.participants);
+                }
                 return applySummary(cached, scan.matchRank, scan.filtersMatched);
+            }
+        } else {
+            const cachedParticipants = syntaxQuery.needsParticipants ? getCachedParticipants(pathToFile, stats) : null;
+            if (cachedParticipants && !matchesParticipantFilters(cachedParticipants, syntaxQuery.parsed, syntaxQuery.personaRegistry)) {
+                return applySummary(cached, 0, false);
+            }
+
+            // Fast path A: participants aren't needed (or already verified from cache) and text isn't scoped to `from:` speakers
+            const canUseTextFastPath = (!syntaxQuery.needsParticipants || Boolean(cachedParticipants))
+                && !(syntaxQuery.hasPositiveSpeakers && textQuery);
+            if (canUseTextFastPath) {
+                let fellBack = false;
+                for (const exQuery of syntaxQuery.excludeQueries) {
+                    if (exQuery.fragments.length === 0) {
+                        continue;
+                    }
+                    const exRes = await evaluateTextQueryFast(pathToFile, stats, contents, exQuery, exQuery.maxRank, {
+                        signal,
+                        searchedFiles,
+                        allowHeadCheck: true,
+                    });
+                    if (exRes.vanished) {
+                        return chatVanished();
+                    }
+                    contents = exRes.contents;
+                    if (exRes.rank === null) {
+                        fellBack = true;
+                        break;
+                    }
+                    if (exRes.rank >= exQuery.maxRank) {
+                        return applySummary(cached, 0, false);
+                    }
+                }
+
+                if (!fellBack) {
+                    if (!textQuery) {
+                        return applySummary(cached, 1, true);
+                    }
+                    if (textQuery.fragments.length > 0) {
+                        const textRes = await evaluateTextQueryFast(pathToFile, stats, contents, textQuery, effectiveMinRank, {
+                            signal,
+                            searchedFiles,
+                            allowHeadCheck: true,
+                        });
+                        if (textRes.vanished) {
+                            return chatVanished();
+                        }
+                        contents = textRes.contents;
+                        if (textRes.rank !== null) {
+                            return applySummary(cached, textRes.rank, true);
+                        }
+                    }
+                }
+            } else {
+                // Fast path B: single-pass buffer scan for participants and/or `from:` speaker-scoped text
+                try {
+                    if (!contents) {
+                        contents = await readChatFile(pathToFile, stats.size, signal);
+                    }
+                } catch (error) {
+                    if (error.code === 'ENOENT') {
+                        return chatVanished();
+                    }
+                    throw error;
+                }
+
+                if (contents && contents.length === stats.size) {
+                    const scan = scanBufferForSyntax(contents, syntaxQuery, effectiveMinRank);
+                    setCachedParticipants(pathToFile, stats, scan.participants);
+                    return applySummary(cached, scan.matchRank, scan.filtersMatched);
+                }
             }
         }
     }
@@ -2548,8 +2822,11 @@ export async function getChatInfo(pathToFile, additionalData = {}, withMetadata 
         let lastLine;
         let itemCounter = 0;
         let matchBuffer = [];
-        const participantAcc = syntaxQuery?.needsParticipants ? createParticipantAccumulator() : null;
-        const positiveSpeakers = syntaxQuery?.hasPositiveSpeakers ? syntaxQuery.parsed.speakers.filter(f => !f.negated) : [];
+        const exprScanner = syntaxQuery?.hasExpressions
+            ? createExpressionMessageScanner(syntaxQuery, syntaxQuery.needsParticipants)
+            : null;
+        const participantAcc = !exprScanner && syntaxQuery?.needsParticipants ? createParticipantAccumulator() : null;
+        const positiveSpeakers = !exprScanner && syntaxQuery?.hasPositiveSpeakers ? syntaxQuery.parsed.speakers.filter(f => !f.negated) : [];
         let excluded = false;
 
         rl.on('line', (line) => {
@@ -2561,14 +2838,18 @@ export async function getChatInfo(pathToFile, additionalData = {}, withMetadata 
                 if (withMetadata) {
                     readMetadata(line);
                 }
-                if (participantAcc) {
+                if (exprScanner) {
+                    exprScanner.feedHeader(tryParse(line));
+                } else if (participantAcc) {
                     addHeaderParticipants(participantAcc, tryParse(line));
                 }
             } else {
                 if (itemCounter === 1) {
                     secondLine = line;
                 }
-                if (syntaxQuery) {
+                if (exprScanner) {
+                    exprScanner.feedMessage(tryParse(line));
+                } else if (syntaxQuery) {
                     const needsPerMessageParse = Boolean(participantAcc || syntaxQuery.excludeQueries.length > 0 || syntaxQuery.hasPositiveSpeakers);
                     if (needsPerMessageParse) {
                         const jsonData = tryParse(line);
@@ -2629,12 +2910,23 @@ export async function getChatInfo(pathToFile, additionalData = {}, withMetadata 
 
             // Stop early when everything else is already known from the summary
             const canFinishEarly = cached && (
-                !syntaxQuery
-                    ? (!needsMatch || matchRank >= maxRank)
-                    : (excluded || (!participantAcc && syntaxQuery.excludeQueries.length === 0 && (!textQuery || matchRank >= maxRank)))
+                exprScanner
+                    ? exprScanner.isDone()
+                    : (!syntaxQuery
+                        ? (!needsMatch || matchRank >= maxRank)
+                        : (excluded || (!participantAcc && syntaxQuery.excludeQueries.length === 0 && (!textQuery || matchRank >= maxRank))))
             );
             if (canFinishEarly) {
-                if (syntaxQuery) {
+                if (exprScanner) {
+                    const evalRes = evaluateExpressionAtStage(syntaxQuery, {
+                        fileNameLower,
+                        summary: cached,
+                        participants: null,
+                        textLeafRanks: exprScanner.leafRanks,
+                        messagesScanned: true,
+                    });
+                    finish(res, applySummary(cached, scaleExpressionResultRank(evalRes, syntaxQuery), evalRes.state === 'true'));
+                } else if (syntaxQuery) {
                     finish(res, applySummary(cached, excluded ? 0 : (textQuery ? matchRank : 1), !excluded));
                 } else {
                     finish(res, applySummary(cached, matchRank));
@@ -2650,6 +2942,22 @@ export async function getChatInfo(pathToFile, additionalData = {}, withMetadata 
             const summary = cached ?? createChatSummary(pathToFile, stats, itemCounter, lastLine, firstLine, secondLine);
             if (!cached) {
                 setCachedChatInfo(pathToFile, summary);
+            }
+            if (exprScanner) {
+                let participants = null;
+                if (exprScanner.participantAcc) {
+                    participants = finalizeParticipants(exprScanner.participantAcc);
+                    setCachedParticipants(pathToFile, stats, participants);
+                }
+                const evalRes = evaluateExpressionAtStage(syntaxQuery, {
+                    fileNameLower,
+                    summary,
+                    participants,
+                    textLeafRanks: exprScanner.leafRanks,
+                    messagesScanned: true,
+                });
+                finish(res, applySummary(summary, scaleExpressionResultRank(evalRes, syntaxQuery), evalRes.state === 'true'));
+                return;
             }
             if (syntaxQuery) {
                 let filtersMatched = !excluded && matchesSummarySyntax(summary, syntaxQuery);
@@ -3262,7 +3570,7 @@ router.post('/search', validateAvatarUrlMiddleware, async function (request, res
         if (compiled?.invalid) {
             return response.send([]);
         }
-        if (compiled?.hasSyntax && (compiled.parsed.personas.length > 0 || compiled.parsed.speakers.length > 0)) {
+        if (compiled?.hasSyntax && compiled.needsPersonaRegistry) {
             compiled.personaRegistry = await loadPersonaRegistry(request.user?.directories?.root);
         }
 
@@ -3271,7 +3579,7 @@ router.post('/search', validateAvatarUrlMiddleware, async function (request, res
         const textQuery = compiled ? compiled.textQuery : null;
         /** @type {ChatTextQuery|CompiledChatSearch|null} */
         const matcher = syntaxQuery ?? textQuery;
-        const maxRank = textQuery ? textQuery.maxRank : 1;
+        const maxRank = syntaxQuery?.hasExpressions ? syntaxQuery.maxRank : (textQuery ? textQuery.maxRank : 1);
 
         /**
          * Ranks the name of a chat like a message.
@@ -3279,13 +3587,15 @@ router.post('/search', validateAvatarUrlMiddleware, async function (request, res
          * @returns {number} Rank, 0 if it doesn't match
          */
         const rankName = (name) => {
-            if (syntaxQuery?.hasPositiveSpeakers) {
+            if (syntaxQuery?.hasPositiveSpeakers || syntaxQuery?.hasExpressions) {
                 return 0;
             }
             return textQuery ? rankText(textQuery, name.toLowerCase()) : maxRank;
         };
 
-        if (syntaxQuery && (syntaxQuery.parsed.names.length > 0 || syntaxQuery.excludeQueries.length > 0)) {
+        if (syntaxQuery?.hasExpressions) {
+            chatFiles = chatFiles.filter(file => evaluateExpressionAtStage(syntaxQuery, { fileNameLower: path.parse(file).name.toLowerCase() }).state !== 'false');
+        } else if (syntaxQuery && (syntaxQuery.parsed.names.length > 0 || syntaxQuery.excludeQueries.length > 0)) {
             chatFiles = chatFiles.filter(file => matchesFileNameSyntax(path.parse(file).name, syntaxQuery));
         }
 
@@ -3391,8 +3701,8 @@ router.post('/search', validateAvatarUrlMiddleware, async function (request, res
                 }
 
                 // Without a text query, every chat passing the syntax filters is included. Empty chats only match text by their name.
-                const messageRank = textQuery ? chatInfo.match_rank ?? 0 : maxRank;
-                const rank = Math.max(messageRank, rankName(chatInfo.file_id ?? ''));
+                const messageRank = (textQuery || syntaxQuery?.hasExpressions) ? (chatInfo.match_rank ?? 0) : maxRank;
+                const rank = syntaxQuery?.hasExpressions ? messageRank : Math.max(messageRank, rankName(chatInfo.file_id ?? ''));
                 if (rank === 0) {
                     continue;
                 }
@@ -3721,17 +4031,19 @@ router.post('/tags/bulk', validateAvatarUrlMiddleware, async function (request, 
             if (compiled?.invalid) {
                 return response.json({ ok: true, matched: 0, updated: 0, dry_run: Boolean(dry_run), updated_files: [] });
             }
-            if (compiled?.hasSyntax && (compiled.parsed.personas.length > 0 || compiled.parsed.speakers.length > 0)) {
+            if (compiled?.hasSyntax && compiled.needsPersonaRegistry) {
                 compiled.personaRegistry = await loadPersonaRegistry(request.user?.directories?.root);
             }
 
             const syntaxQuery = compiled?.hasSyntax ? compiled : null;
             const textQuery = compiled ? compiled.textQuery : null;
             const matcher = syntaxQuery ?? textQuery;
-            const maxRank = textQuery ? textQuery.maxRank : 1;
+            const maxRank = syntaxQuery?.hasExpressions ? syntaxQuery.maxRank : (textQuery ? textQuery.maxRank : 1);
 
             let candidates = allScopedFiles;
-            if (syntaxQuery && (syntaxQuery.parsed.names.length > 0 || syntaxQuery.excludeQueries.length > 0)) {
+            if (syntaxQuery?.hasExpressions) {
+                candidates = candidates.filter(file => evaluateExpressionAtStage(syntaxQuery, { fileNameLower: path.parse(file).name.toLowerCase() }).state !== 'false');
+            } else if (syntaxQuery && (syntaxQuery.parsed.names.length > 0 || syntaxQuery.excludeQueries.length > 0)) {
                 candidates = candidates.filter(file => matchesFileNameSyntax(path.parse(file).name, syntaxQuery));
             }
 
@@ -3742,7 +4054,7 @@ router.post('/tags/bulk', validateAvatarUrlMiddleware, async function (request, 
             });
 
             const rankName = (name) => {
-                if (syntaxQuery?.hasPositiveSpeakers) {
+                if (syntaxQuery?.hasPositiveSpeakers || syntaxQuery?.hasExpressions) {
                     return 0;
                 }
                 return textQuery ? rankText(textQuery, name.toLowerCase()) : maxRank;
@@ -3758,8 +4070,8 @@ router.post('/tags/bulk', validateAvatarUrlMiddleware, async function (request, 
                 if (syntaxQuery && !info.filters_matched) {
                     continue;
                 }
-                const messageRank = textQuery ? info.match_rank ?? 0 : maxRank;
-                const rank = Math.max(messageRank, rankName(info.file_id ?? ''));
+                const messageRank = (textQuery || syntaxQuery?.hasExpressions) ? (info.match_rank ?? 0) : maxRank;
+                const rank = syntaxQuery?.hasExpressions ? messageRank : Math.max(messageRank, rankName(info.file_id ?? ''));
                 if (rank === 0) {
                     continue;
                 }
