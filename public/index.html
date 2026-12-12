@@ -6824,7 +6824,7 @@
                         </select>
                         <i class="fa-solid fa-chevron-down fa-sm select_chat_limit_chevron"></i>
                     </label>
-                    <input type="search" id="select_chat_search" class="text_pole flex1" data-i18n="[placeholder]Search...;[title]Search messages, chat names, or filter with tag:, has:tag, is:branch, branch:, char:, persona:, from:, after:, before:, created:, updated:, name:, messages:, -exclude" placeholder="Search..." title="Search messages, chat names, or filter with tag:, has:tag, is:branch, branch:, char:, persona:, from:, after:, before:, created:, updated:, name:, messages:, -exclude" autocomplete="off">
+                    <input type="search" id="select_chat_search" class="text_pole flex1" data-i18n="[placeholder]Search...;[title]Search messages, chat names, or filter with tag:, has:tag, is:branch, branch:, char:, persona:, from:, after:, before:, created:, updated:, name:, messages:, -exclude, AND, OR, NOT, NOR, XOR, ()" placeholder="Search..." title="Search messages, chat names, or filter with tag:, has:tag, is:branch, branch:, char:, persona:, from:, after:, before:, created:, updated:, name:, messages:, -exclude, AND, OR, NOT, NOR, XOR, ()" autocomplete="off">
                     <button type="button" id="select_chat_search_help" class="menu_button menu_button_icon" aria-expanded="false" aria-controls="select_chat_search_syntax_help" title="Search syntax filters" data-i18n="[title]Search syntax filters">
                         <i class="fa-solid fa-sliders"></i>
                     </button>
@@ -6899,9 +6899,33 @@
                             <code>-term / -filter:</code>
                             <span data-i18n="Exclude word, phrase, or filter">Exclude word, phrase, or filter</span>
                         </button>
+                        <button type="button" class="select_chat_syntax_chip" data-syntax="AND ">
+                            <code>AND</code>
+                            <span data-i18n="Both clauses must match">Both clauses must match</span>
+                        </button>
+                        <button type="button" class="select_chat_syntax_chip" data-syntax="OR ">
+                            <code>OR</code>
+                            <span data-i18n="Either clause matches">Either clause matches</span>
+                        </button>
+                        <button type="button" class="select_chat_syntax_chip" data-syntax="NOT ">
+                            <code>NOT</code>
+                            <span data-i18n="Negate filter, word, or group">Negate filter, word, or group</span>
+                        </button>
+                        <button type="button" class="select_chat_syntax_chip" data-syntax="NOR(, )" data-cursor-offset="-3">
+                            <code>NOR(a, b)</code>
+                            <span data-i18n="Neither clause matches">Neither clause matches</span>
+                        </button>
+                        <button type="button" class="select_chat_syntax_chip" data-syntax="XOR ">
+                            <code>XOR</code>
+                            <span data-i18n="Exactly one clause matches">Exactly one clause matches</span>
+                        </button>
+                        <button type="button" class="select_chat_syntax_chip" data-syntax="()" data-cursor-offset="-1">
+                            <code>( ... )</code>
+                            <span data-i18n="Group boolean clauses">Group boolean clauses</span>
+                        </button>
                     </div>
-                    <div class="select_chat_syntax_note" data-i18n="Click a filter to insert it. Use quotes for names with spaces (e.g. persona:&quot;Sir Arthur&quot;) and combine filters with text.">
-                        Click a filter to insert it. Use quotes for names with spaces (e.g. persona:"Sir Arthur") and combine filters with text.
+                    <div class="select_chat_syntax_note" data-i18n="Click a filter to insert it. Use quotes for names with spaces (e.g. persona:&quot;Sir Arthur&quot;) and uppercase AND / OR / NOT / NOR / XOR with () to combine expressions.">
+                        Click a filter to insert it. Use quotes for names with spaces (e.g. persona:"Sir Arthur") and uppercase AND / OR / NOT / NOR / XOR with () to combine expressions.
                     </div>
                 </div>
                 <div id="select_chat_filters_panel" class="select_chat_tool_panel" hidden>
