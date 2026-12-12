@@ -12,7 +12,7 @@ import _ from 'lodash';
 import bytes from 'bytes';
 
 import validateAvatarUrlMiddleware from '../middleware/validateFileName.js';
-import { CHAT_BACKUPS_PREFIX, backupChat, getBackupKey, setChatBackupsExiting } from '../chat-backups.js';
+import { CHAT_BACKUPS_PREFIX, PRE_OVERWRITE_PREFIX, backupChat, getBackupKey, setChatBackupsExiting } from '../chat-backups.js';
 import {
     EMPTY_PERSONA_REGISTRY,
     MAX_EXPR_RANK,
@@ -3038,7 +3038,7 @@ export async function trySaveChat(chatData, filePath, skipIntegrityCheck = false
     if (skipIntegrityCheck) {
         const previousContent = tryReadFileSync(filePath);
         if (previousContent) {
-            await backupChat(backupDirectory, cardName, previousContent, 'chat_pre_overwrite_');
+            await backupChat(backupDirectory, cardName, previousContent, PRE_OVERWRITE_PREFIX);
         }
     }
 
