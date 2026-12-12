@@ -1,9 +1,13 @@
 import { describe, test, expect } from '@jest/globals';
 import {
+    RECENT_CHATS_DEFAULT_LIMIT,
     buildChatHistoryTree,
     classifyChildKind,
     flattenVisibleTree,
+    formatChildDisplayName,
     formatChildrenSummary,
+    formatDirectParentTail,
+    formatMiddleTruncatedName,
     formatShortParentLabel,
     getAncestorFileNames,
     getPinnedChatSections,
@@ -43,12 +47,69 @@ describe('Enhanced Chat History tree helpers', () => {
         expect(inferLegacyParentName('Regular Chat')).toBe('');
     });
 
-    test('classifies roots, branches, and checkpoints', () => {
+    test('classifies roots, branches, and checkpoints using the last token on chained names', () => {
         expect(classifyChildKind('Main Chat', false)).toBe('root');
         expect(classifyChildKind('Main Chat - Branch #1', true)).toBe('branch');
         expect(classifyChildKind('Main Chat - Checkpoint #1', true)).toBe('checkpoint');
         expect(classifyChildKind('Checkpoint before boss', true)).toBe('checkpoint');
         expect(classifyChildKind('Alternate Ending', true)).toBe('branch');
+        // Chained names must classify by their LAST token
+        expect(classifyChildKind('Seraphina - Branch #1 - Checkpoint #1 - Branch #3', true)).toBe('branch');
+        expect(classifyChildKind('Seraphina - Branch #8 - Checkpoint #1', true)).toBe('checkpoint');
+        expect(classifyChildKind('Seraphina - Checkpoint #2 - Branch #1 - Checkpoint #4', true)).toBe('checkpoint');
+    });
+
+    test('formats trimmed child display names, direct parent tails, and middle-truncated filenames', () => {
+        const root = 'Seraphina - 2023-5-12 @21h 32m 29s 224ms';
+        expect(formatChildDisplayName(`${root} - Branch #1`, root)).toBe('Branch #1');
+        expect(formatChildDisplayName(`${root} - Branch #1 - Checkpoint #1`, root)).toBe('Checkpoint #1');
+        expect(
+            formatChildDisplayName(`${root} - Branch #1 - Checkpoint #1 - Branch #8 - Checkpoint #1 - Branch #3`, root),
+        ).toBe('Branch #3');
+        expect(
+            formatChildDisplayName(`${root} - Branch #1 - Checkpoint #1 - Branch #8 - Checkpoint #1 - Branch #3`, root, 2),
+        ).toBe('… › Checkpoint #1 › Branch #3');
+        expect(formatChildDisplayName('Custom Standalone Name', root)).toBe('Custom Standalone Name');
+
+        expect(formatDirectParentTail(`${root} - Branch #1`, root)).toBe('Branch #1');
+        expect(
+            formatDirectParentTail(`${root} - Branch #1 - Checkpoint #1 - Branch #8 - Checkpoint #1`, root),
+        ).toBe('Checkpoint #1');
+
+        expect(formatMiddleTruncatedName('Short Name', 56)).toBe('Short Name');
+        const longName = `${root} - Branch #1 - Checkpoint #1 - Branch #8 - Checkpoint #1 - Branch #3`;
+        const mid = formatMiddleTruncatedName(longName, 54);
+        expect(mid).toBe('Seraphina … Checkpoint #1 - Branch #3');
+    });
+
+    test('filters flattened tree children by kind while respecting manual collapse', () => {
+        const items = [
+            makeItem('Root', 1000),
+            makeItem('Root - Branch #1', 2000, { main_chat: 'Root' }),
+            makeItem('Root - Checkpoint #1', 3000, { main_chat: 'Root' }),
+            makeItem('Root - Checkpoint #1 - Branch #2', 4000, { main_chat: 'Root - Checkpoint #1' }),
+        ];
+        const tree = buildChatHistoryTree(items);
+        expect(tree.nodeByName.get('Root - Checkpoint #1 - Branch #2').kind).toBe('branch');
+
+        const branchesOnly = flattenVisibleTree(tree.roots, { childKindFilter: 'branch' });
+        expect(branchesOnly.map(e => e.type === 'node' ? e.node.fileName : 'more')).toEqual([
+            'Root',
+            'Root - Checkpoint #1 - Branch #2',
+            'Root - Branch #1',
+        ]);
+
+        const checkpointsOnly = flattenVisibleTree(tree.roots, { childKindFilter: 'checkpoint' });
+        expect(checkpointsOnly.map(e => e.type === 'node' ? e.node.fileName : 'more')).toEqual([
+            'Root',
+            'Root - Checkpoint #1',
+        ]);
+
+        const manuallyCollapsed = flattenVisibleTree(tree.roots, {
+            childKindFilter: 'checkpoint',
+            collapsedParents: new Set(['Root']),
+        });
+        expect(manuallyCollapsed.map(e => e.type === 'node' ? e.node.fileName : 'more')).toEqual(['Root']);
     });
 
     test('flattens branches-of-branches under their root chat with newest branches first and preserves direct parent lineage', () => {
@@ -227,7 +288,7 @@ describe('Enhanced Chat History tree helpers', () => {
         expect(oldestEntries[0].type === 'node' && oldestEntries[0].node.fileName).toBe('Story 0');
         expect(oldestEntries[1].type === 'node' && oldestEntries[1].node.fileName).toBe('Story 0 - Checkpoint #1');
         expect(pinned.currentItem?.chat.file_name).toBe('Story 0 - Branch #2');
-        expect(pinned.recentItems).toHaveLength(5);
+        expect(pinned.recentItems).toHaveLength(RECENT_CHATS_DEFAULT_LIMIT);
         expect(pinned.recentItems[0].chat.file_name).toBe('Story 29 - Branch #200');
         expect(elapsedMs).toBeLessThan(500);
     });

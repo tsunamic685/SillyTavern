@@ -134,8 +134,8 @@ test.describe('Chat history', () => {
             const script = await import('/script.js');
             const { accountStorage } = await import('/scripts/util/AccountStorage.js');
             accountStorage.setItem('chat_saved_filters', '[]');
-            accountStorage.setItem('ChatHistoryRecentCollapsed', 'false');
             accountStorage.setItem('ChatHistorySortOrder', 'newest');
+            accountStorage.setItem('ChatHistoryCompactRows', 'false');
             script.characters.push({ name: 'Test', avatar: 'Test.png', chat: 'Side Quest - Branch #1', data: { name: 'Test' } });
             script.setCharacterId(script.characters.length - 1);
         });
@@ -145,16 +145,19 @@ test.describe('Chat history', () => {
         await page.locator('#option_select_chat').click();
         await expect(page.locator('#shadow_select_chat_popup')).toBeVisible();
 
-        // Current Chat section shows the active branch chat and its parent
+        // Slim 1-line Current Chat bar shows the active branch chat without pushing the list down
         const currentSection = page.locator('#select_chat_div .select_chat_current_section');
         await expect(currentSection).toBeVisible();
+        await expect(currentSection.locator('.select_chat_current_bar')).toBeVisible();
         await expect(currentSection.locator('.select_chat_quick_filename')).toHaveText('Side Quest - Branch #1');
-        await expect(currentSection.locator('.select_chat_quick_parent')).toContainText('Side Quest');
+        await expect(currentSection.locator('.select_chat_quick_preview')).toHaveCount(0);
 
-        // Recent Messages section shows the chat with the newest message first (branch-of-branch checkpoint) and excludes current chat
-        const recentItems = page.locator('#select_chat_div .select_chat_recent_section .select_chat_quick_item');
-        await expect(recentItems).toHaveCount(5);
-        await expect(recentItems.first().locator('.select_chat_quick_filename')).toHaveText('Main Story - Branch #1 - Checkpoint #1');
+        // All Chats / Recent tabs sit in the header bar; All Chats is active by default
+        const allChatsTab = page.locator('#select_chat_div .select_chat_view_tab[data-view-tab="all"]');
+        const recentTab = page.locator('#select_chat_div .select_chat_view_tab[data-view-tab="recent"]');
+        const recentList = page.locator('#select_chat_div .select_chat_recent_list');
+        await expect(allChatsTab).toHaveClass(/active/);
+        await expect(recentList).toBeHidden();
 
         // Main Story groups all branches & checkpoints (including branch-of-branch) cleanly at depth 1, collapsed by default
         const mainStoryNode = page.locator('#select_chat_div .select_chat_tree_node[data-file-name="Main Story"]');
@@ -163,19 +166,49 @@ test.describe('Chat history', () => {
         await expect(mainStoryToggle).toContainText('1 branch, 2 checkpoints');
         await expect(mainStoryChildren).toHaveCount(0);
 
-        // Clicking the toggle once reveals all 3 descendants with newest first and a clickable lineage link on the sub-branch
+        // Clicking the toggle once reveals all 3 descendants with trimmed child labels, newest first, and a clickable lineage link
         await mainStoryToggle.click();
         await expect(mainStoryChildren).toHaveCount(3);
         await expect(mainStoryChildren.locator('.select_chat_block_filename')).toHaveText([
-            'Main Story - Branch #1 - Checkpoint #1',
-            'Main Story - Branch #1',
-            'Main Story - Checkpoint #1',
+            'Checkpoint #1',
+            'Branch #1',
+            'Checkpoint #1',
         ]);
+        // Full filename is preserved on the block attribute and used when opening the Rename dialog
+        await expect(mainStoryChildren.first().locator('.select_chat_block')).toHaveAttribute('file_name', 'Main Story - Branch #1 - Checkpoint #1');
+        await mainStoryChildren.first().locator('.renameChatButton').click();
+        await expect(page.locator('.popup .popup-input')).toHaveValue('Main Story - Branch #1 - Checkpoint #1');
+        await page.locator('.popup .popup-button-cancel').click();
+
         const lineageLink = mainStoryChildren.first().locator('.select_chat_lineage_link');
         await expect(lineageLink).toBeVisible();
         await expect(lineageLink).toContainText('Branch #1');
         await lineageLink.click();
         await expect(page.locator('#shadow_select_chat_popup')).toBeVisible();
+
+        // Quick kind filter pills filter children to Checkpoints or Branches only, then restore All
+        await page.locator('#select_chat_div .select_chat_kind_filter_btn[data-kind-filter="checkpoint"]').click();
+        await expect(mainStoryChildren).toHaveCount(2);
+        await expect(mainStoryChildren.locator('.select_chat_block_filename')).toHaveText([
+            'Checkpoint #1',
+            'Checkpoint #1',
+        ]);
+        await page.locator('#select_chat_div .select_chat_kind_filter_btn[data-kind-filter="branch"]').click();
+        await expect(mainStoryChildren).toHaveCount(1);
+        await expect(mainStoryChildren.locator('.select_chat_block_filename')).toHaveText(['Branch #1']);
+        await page.locator('#select_chat_div .select_chat_kind_filter_btn[data-kind-filter="all"]').click();
+        await expect(mainStoryChildren).toHaveCount(3);
+
+        // Compact rows toggle hides child message previews for denser scanning
+        const compactBtn = page.locator('#select_chat_div .select_chat_tree_compact_toggle');
+        const firstChildPreview = mainStoryChildren.first().locator('.select_chat_block_mes');
+        await expect(firstChildPreview).toBeVisible();
+        await compactBtn.click();
+        await expect(page.locator('#select_chat_div')).toHaveClass(/compact-chat-rows/);
+        await expect(firstChildPreview).toBeHidden();
+        await compactBtn.click();
+        await expect(page.locator('#select_chat_div')).not.toHaveClass(/compact-chat-rows/);
+        await expect(firstChildPreview).toBeVisible();
 
         // Reversible sort button switches between Newest first and Oldest first
         const sortBtn = page.locator('#select_chat_div .select_chat_tree_sort_toggle');
@@ -183,6 +216,11 @@ test.describe('Chat history', () => {
         await sortBtn.click();
         await expect(sortBtn).toHaveAttribute('data-sort-order', 'oldest');
         await expect(mainStoryChildren.locator('.select_chat_block_filename')).toHaveText([
+            'Checkpoint #1',
+            'Branch #1',
+            'Checkpoint #1',
+        ]);
+        expect(await mainStoryChildren.locator('.select_chat_block').evaluateAll(els => els.map(el => el.getAttribute('file_name')))).toEqual([
             'Main Story - Checkpoint #1',
             'Main Story - Branch #1',
             'Main Story - Branch #1 - Checkpoint #1',
@@ -194,30 +232,32 @@ test.describe('Chat history', () => {
         const sideQuestChildren = page.locator('#select_chat_div .select_chat_tree_node[data-parent="Side Quest"]');
         await expect(sideQuestChildren).toHaveCount(1);
 
-        // Collapse all hides both branch groups; Locate on a collapsed branch in Recent Messages expands its parent
+        // Collapse all hides both branch groups; switching to Recent tab shows newest messages first, and Locate switches back & expands Main Story
         await page.locator('#select_chat_div .select_chat_tree_collapse_all').click();
         await expect(mainStoryChildren).toHaveCount(0);
         await expect(sideQuestChildren).toHaveCount(0);
 
+        await recentTab.click();
+        await expect(recentTab).toHaveClass(/active/);
+        await expect(recentList).toBeVisible();
+        const recentItems = recentList.locator('.select_chat_quick_item');
+        await expect(recentItems).toHaveCount(5);
+        await expect(recentItems.first().locator('.select_chat_quick_filename')).toHaveText('Main Story - Branch #1 - Checkpoint #1');
+
         await recentItems.first().locator('.select_chat_quick_locate').click();
         await expect(page.locator('#shadow_select_chat_popup')).toBeVisible();
-        await expect(mainStoryChildren).toHaveCount(3);
-
-        // Recent Messages section itself can be collapsed and expanded
-        const recentList = page.locator('#select_chat_div .select_chat_recent_list');
-        await page.locator('#select_chat_div .select_chat_recent_toggle').click();
+        await expect(allChatsTab).toHaveClass(/active/);
         await expect(recentList).toBeHidden();
-        await page.locator('#select_chat_div .select_chat_recent_toggle').click();
-        await expect(recentList).toBeVisible();
+        await expect(mainStoryChildren).toHaveCount(3);
 
         await page.locator('#select_chat_div .select_chat_tree_expand_all').click();
         await expect(mainStoryChildren).toHaveCount(3);
         await expect(sideQuestChildren).toHaveCount(1);
 
-        // Searching hides Current Chat / Recent Messages and shows matching chats
+        // Searching hides Current Chat / Recent tab and shows matching chats
         await page.locator('#select_chat_search').fill('Checkpoint');
         await expect(page.locator('#select_chat_div .select_chat_current_section')).toHaveCount(0);
-        await expect(page.locator('#select_chat_div .select_chat_recent_section')).toHaveCount(0);
+        await expect(page.locator('#select_chat_div .select_chat_view_tab')).toHaveCount(0);
         await expect(page.locator('#select_chat_div .select_chat_block')).toHaveCount(2);
         await page.locator('#select_chat_search').fill('');
         await expect(currentSection).toBeVisible();
@@ -238,7 +278,7 @@ test.describe('Chat history', () => {
         await page.locator('#option_select_chat').click();
         await expect(page.locator('#shadow_select_chat_popup')).toBeVisible();
         await expect(page.locator('#select_chat_div .select_chat_current_section')).toHaveCount(0);
-        await expect(page.locator('#select_chat_div .select_chat_recent_section')).toHaveCount(0);
+        await expect(page.locator('#select_chat_div .select_chat_view_tab')).toHaveCount(0);
         await expect(page.locator('#select_chat_div .select_chat_branch_toggle')).toHaveCount(0);
         await expect(page.locator('#select_chat_div .select_chat_block')).toHaveCount(mockChats.length);
 
@@ -251,7 +291,7 @@ test.describe('Chat history', () => {
         await page.locator('#options_button').click();
         await page.locator('#option_select_chat').click();
         await expect(page.locator('#select_chat_div .select_chat_current_section')).toBeVisible();
-        await expect(page.locator('#select_chat_div .select_chat_recent_section')).toBeVisible();
+        await expect(page.locator('#select_chat_div .select_chat_view_tab[data-view-tab="recent"]')).toBeVisible();
         await expect(mainStoryToggle).toBeVisible();
     });
 
@@ -305,8 +345,8 @@ test.describe('Chat history', () => {
             const { accountStorage } = await import('/scripts/util/AccountStorage.js');
             accountStorage.setItem('chat_saved_filters', '[]');
             accountStorage.setItem('ChatHistoryLimit', '0');
-            accountStorage.setItem('ChatHistoryRecentCollapsed', 'false');
             accountStorage.setItem('ChatHistorySortOrder', 'newest');
+            accountStorage.setItem('ChatHistoryCompactRows', 'false');
             script.characters.push({ name: 'Test', avatar: 'Test.png', chat: 'Story 1', data: { name: 'Test' } });
             script.setCharacterId(script.characters.length - 1);
         });
@@ -317,7 +357,7 @@ test.describe('Chat history', () => {
 
         // Only the 50 root nodes are mounted initially (collapsed branches are NOT in DOM)
         await expect(page.locator('#select_chat_div .select_chat_block')).toHaveCount(ROOT_COUNT);
-        await expect(page.locator('#select_chat_div .select_chat_tree_section .select_chat_section_title')).toContainText('5050');
+        await expect(page.locator('#select_chat_div .select_chat_view_tab[data-view-tab="all"]')).toContainText('5050');
 
         // Clicking Expand all on 5,050 chats stays windowed & responsive (<= 160 blocks mounted instead of 5,050)
         await page.locator('#select_chat_div .select_chat_tree_expand_all').click();
@@ -327,17 +367,21 @@ test.describe('Chat history', () => {
         await expect(page.locator('#select_chat_div .select_chat_tree_sentinel')).toBeVisible();
 
         // First expanded branch under Story 50 is the newest (#100); toggling sort flips to oldest (#1) under Story 1
-        const firstChildFilename = page.locator('#select_chat_div .select_chat_tree_node.is-child-node .select_chat_block_filename').first();
-        await expect(firstChildFilename).toHaveText('Story 50 - Branch #100');
+        const firstChildBlock = page.locator('#select_chat_div .select_chat_tree_node.is-child-node .select_chat_block').first();
+        const firstChildFilename = firstChildBlock.locator('.select_chat_block_filename');
+        await expect(firstChildBlock).toHaveAttribute('file_name', 'Story 50 - Branch #100');
+        await expect(firstChildFilename).toHaveText('Branch #100');
 
         const sortBtn = page.locator('#select_chat_div .select_chat_tree_sort_toggle');
         await sortBtn.click();
         await expect(sortBtn).toHaveAttribute('data-sort-order', 'oldest');
-        await expect(firstChildFilename).toHaveText('Story 1 - Branch #1');
+        await expect(firstChildBlock).toHaveAttribute('file_name', 'Story 1 - Branch #1');
+        await expect(firstChildFilename).toHaveText('Branch #1');
 
         await sortBtn.click();
         await expect(sortBtn).toHaveAttribute('data-sort-order', 'newest');
-        await expect(firstChildFilename).toHaveText('Story 50 - Branch #100');
+        await expect(firstChildBlock).toHaveAttribute('file_name', 'Story 50 - Branch #100');
+        await expect(firstChildFilename).toHaveText('Branch #100');
 
         // Collapse all returns immediately to the 50 roots
         await page.locator('#select_chat_div .select_chat_tree_collapse_all').click();
