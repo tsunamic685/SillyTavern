@@ -196,7 +196,19 @@ test.describe('Chat history', () => {
         await page.locator('#select_chat_div .select_chat_kind_filter_btn[data-kind-filter="branch"]').click();
         await expect(mainStoryChildren).toHaveCount(1);
         await expect(mainStoryChildren.locator('.select_chat_block_filename')).toHaveText(['Branch #1']);
+
+        // Flat pill shows every chat untreed at depth 0 with full filenames, no branch toggles, and respects sort order
+        await page.locator('#select_chat_div .select_chat_kind_filter_btn[data-kind-filter="flat"]').click();
+        await expect(page.locator('#select_chat_div .select_chat_tree')).toHaveClass(/is-flat-view/);
+        await expect(page.locator('#select_chat_div .select_chat_branch_toggle')).toHaveCount(0);
+        await expect(page.locator('#select_chat_div .select_chat_tree_node.is-child-node')).toHaveCount(0);
+        await expect(page.locator('#select_chat_div .select_chat_tree_expand_all')).toBeHidden();
+        await expect(page.locator('#select_chat_div .select_chat_block')).toHaveCount(mockChats.length);
+        await expect(page.locator('#select_chat_div .select_chat_block_filename').first()).toHaveText('Main Story - Branch #1 - Checkpoint #1');
+
         await page.locator('#select_chat_div .select_chat_kind_filter_btn[data-kind-filter="all"]').click();
+        await expect(page.locator('#select_chat_div .select_chat_tree')).not.toHaveClass(/is-flat-view/);
+        await expect(page.locator('#select_chat_div .select_chat_tree_expand_all')).toBeVisible();
         await expect(mainStoryChildren).toHaveCount(3);
 
         // Compact rows toggle hides child message previews for denser scanning

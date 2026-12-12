@@ -9076,7 +9076,7 @@ export async function displayPastChats(hightlightNames = [], { onFirstRender = n
         sortOrder: accountStorage.getItem(CHAT_HISTORY_SORT_ORDER_KEY) === 'oldest' ? 'oldest' : 'newest',
         /** @type {'all'|'recent'} */
         activeTab: 'all',
-        /** @type {'all'|'branch'|'checkpoint'} */
+        /** @type {'all'|'branch'|'checkpoint'|'flat'} */
         childKindFilter: 'all',
         compactRows: accountStorage.getItem(CHAT_HISTORY_COMPACT_ROWS_KEY) === 'true',
         /** @type {(() => void)|null} */
@@ -9099,7 +9099,7 @@ export async function displayPastChats(hightlightNames = [], { onFirstRender = n
         toggleSortOrder: null,
         /** @type {((tab: 'all'|'recent') => void)|null} */
         setActiveTab: null,
-        /** @type {((kind: 'all'|'branch'|'checkpoint') => void)|null} */
+        /** @type {((kind: 'all'|'branch'|'checkpoint'|'flat') => void)|null} */
         setChildKindFilter: null,
         /** @type {(() => void)|null} */
         toggleCompactRows: null,
@@ -10009,7 +10009,7 @@ export async function displayPastChats(hightlightNames = [], { onFirstRender = n
         .on('click.chatHistoryTree', '.select_chat_kind_filter_btn', function (e) {
             e.stopPropagation();
             const rawKind = String($(this).attr('data-kind-filter') ?? 'all');
-            const kind = (rawKind === 'branch' || rawKind === 'checkpoint') ? rawKind : 'all';
+            const kind = (rawKind === 'branch' || rawKind === 'checkpoint' || rawKind === 'flat') ? rawKind : 'all';
             enhancedTreeState.setChildKindFilter?.(kind);
         })
         .on('click.chatHistoryTree', '.select_chat_tree_compact_toggle', function (e) {
@@ -10284,18 +10284,23 @@ async function displayChats(searchQuery, currentChat, displayName, avatarImg, se
      * @param {object} options Decoration state
      * @param {boolean} options.isExpanded Whether this node's children are currently expanded
      * @param {boolean} options.containsCurrentChat Whether a descendant of this node is the active chat
-     * @param {'all'|'branch'|'checkpoint'} [options.childKindFilter='all'] Active child kind filter
+     * @param {'all'|'branch'|'checkpoint'|'flat'} [options.childKindFilter='all'] Active child kind filter or `'flat'`
      */
     const decorateTreeRow = (row, node, { isExpanded, containsCurrentChat, childKindFilter = 'all' }) => {
+        const isFlatView = childKindFilter === 'flat';
         const block = row.find('.select_chat_block').first();
         block.attr('data-chat-kind', node.kind);
         block.find('.select_chat_kind_icon, .select_chat_orphan_parent, .select_chat_lineage_link, .select_chat_branch_footer').remove();
 
         const filenameEl = block.find('.select_chat_block_filename').first();
-        const displayFileName = node.attachedParentName
+        const displayFileName = (!isFlatView && node.attachedParentName)
             ? formatChildDisplayName(node.fileName, node.attachedParentName)
             : node.fileName;
         filenameEl.text(displayFileName).attr('title', node.fileName);
+
+        if (isFlatView) {
+            return;
+        }
 
         if (node.kind === 'branch' || node.kind === 'checkpoint') {
             const isCheckpoint = node.kind === 'checkpoint';
@@ -10530,6 +10535,7 @@ async function displayChats(searchQuery, currentChat, displayName, avatarImg, se
             childLimits,
             defaultChildPageSize: BRANCH_CHILDREN_PAGE_SIZE,
             childKindFilter: getChildKindFilter(),
+            sortOrder: enhancedTreeState?.sortOrder ?? 'newest',
             isSearching,
         });
 
@@ -10650,17 +10656,17 @@ async function displayChats(searchQuery, currentChat, displayName, avatarImg, se
         };
 
         /**
-         * Updates active state on the All / Branches / Checkpoints segmented filter pills.
+         * Updates active state on the All / Branches / Checkpoints / Flat segmented filter pills.
          */
         const syncKindFilterButtons = () => {
-            if (!kindFilterBar) {
-                return;
-            }
             const currentKind = getChildKindFilter();
-            kindFilterBar.find('.select_chat_kind_filter_btn').each((_, el) => {
+            const isFlat = currentKind === 'flat';
+            kindFilterBar?.find('.select_chat_kind_filter_btn').each((_, el) => {
                 const isActive = el.getAttribute('data-kind-filter') === currentKind;
                 $(el).toggleClass('active', isActive).attr('aria-pressed', String(isActive));
             });
+            treeContainer?.toggleClass('is-flat-view', isFlat);
+            treeControls?.find('.select_chat_tree_expand_all, .select_chat_tree_collapse_all').prop('hidden', isFlat);
         };
 
         /**
@@ -10705,12 +10711,13 @@ async function displayChats(searchQuery, currentChat, displayName, avatarImg, se
 
             const { node, visualDepth, isExpanded, containsCurrentChat } = entry;
             const childKindFilter = getChildKindFilter();
-            const hasChildren = getFilteredChildren(node).length > 0;
+            const isFlatView = childKindFilter === 'flat';
+            const hasChildren = !isFlatView && getFilteredChildren(node).length > 0;
             const nodeEl = $('<div class="select_chat_tree_node"></div>')
                 .toggleClass('has-children', hasChildren)
-                .toggleClass('is-child-node', node.depth > 0)
+                .toggleClass('is-child-node', !isFlatView && node.depth > 0)
                 .attr('data-file-name', node.fileName)
-                .attr('data-parent', node.attachedParentName)
+                .attr('data-parent', isFlatView ? '' : node.attachedParentName)
                 .attr('data-depth', String(visualDepth));
 
             const row = getOrCreateNodeRow(node);
@@ -10875,13 +10882,17 @@ async function displayChats(searchQuery, currentChat, displayName, avatarImg, se
                     $('<button type="button" class="select_chat_kind_filter_btn" data-kind-filter="checkpoint"></button>')
                         .append('<i class="fa-solid fa-flag fa-xs"></i>')
                         .append($('<span></span>').text(`${t`Checkpoints`} (${totalCheckpoints})`)),
+                    $('<button type="button" class="select_chat_kind_filter_btn" data-kind-filter="flat"></button>')
+                        .attr('title', t`Show all chats in a flat, untreed list`)
+                        .append('<i class="fa-solid fa-list fa-xs"></i>')
+                        .append($('<span></span>').text(t`Flat`)),
                 );
-                syncKindFilterButtons();
                 treeSection.append(kindFilterBar);
             }
 
             treeContainer = $('<div class="select_chat_tree"></div>');
             treeSection.append(treeContainer);
+            syncKindFilterButtons();
 
             if (canShowRecentTab) {
                 recentListContainer = $('<div class="select_chat_recent_list"></div>');
@@ -10913,7 +10924,7 @@ async function displayChats(searchQuery, currentChat, displayName, avatarImg, se
                 syncActiveTabUI();
             };
             enhancedTreeState.setChildKindFilter = (kind) => {
-                const nextKind = (kind === 'branch' || kind === 'checkpoint') ? kind : 'all';
+                const nextKind = (kind === 'branch' || kind === 'checkpoint' || kind === 'flat') ? kind : 'all';
                 if (enhancedTreeState.childKindFilter === nextKind) {
                     return;
                 }
@@ -10990,23 +11001,25 @@ async function displayChats(searchQuery, currentChat, displayName, avatarImg, se
                     syncActiveTabUI();
                 }
                 const currentKind = getChildKindFilter();
-                if (targetNode.depth > 0 && currentKind !== 'all' && targetNode.kind !== currentKind) {
+                if (targetNode.depth > 0 && currentKind !== 'all' && currentKind !== 'flat' && targetNode.kind !== currentKind) {
                     enhancedTreeState.childKindFilter = 'all';
                     syncKindFilterButtons();
                 }
 
-                const ancestors = getAncestorFileNames(tree.nodeByName, targetFileName);
-                const chain = [...ancestors, targetFileName];
-                for (let i = 0; i < ancestors.length; i++) {
-                    const ancestorName = ancestors[i];
-                    expandedParents.add(ancestorName);
-                    collapsedParents.delete(ancestorName);
-                    const ancestorNode = tree.nodeByName.get(ancestorName);
-                    if (ancestorNode) {
-                        const childIdx = getFilteredChildren(ancestorNode).findIndex(c => c.fileName === chain[i + 1]);
-                        const curLimit = childLimits.get(ancestorName) ?? BRANCH_CHILDREN_PAGE_SIZE;
-                        if (childIdx >= curLimit) {
-                            childLimits.set(ancestorName, Math.ceil((childIdx + 1) / BRANCH_CHILDREN_PAGE_SIZE) * BRANCH_CHILDREN_PAGE_SIZE);
+                if (getChildKindFilter() !== 'flat') {
+                    const ancestors = getAncestorFileNames(tree.nodeByName, targetFileName);
+                    const chain = [...ancestors, targetFileName];
+                    for (let i = 0; i < ancestors.length; i++) {
+                        const ancestorName = ancestors[i];
+                        expandedParents.add(ancestorName);
+                        collapsedParents.delete(ancestorName);
+                        const ancestorNode = tree.nodeByName.get(ancestorName);
+                        if (ancestorNode) {
+                            const childIdx = getFilteredChildren(ancestorNode).findIndex(c => c.fileName === chain[i + 1]);
+                            const curLimit = childLimits.get(ancestorName) ?? BRANCH_CHILDREN_PAGE_SIZE;
+                            if (childIdx >= curLimit) {
+                                childLimits.set(ancestorName, Math.ceil((childIdx + 1) / BRANCH_CHILDREN_PAGE_SIZE) * BRANCH_CHILDREN_PAGE_SIZE);
+                            }
                         }
                     }
                 }
