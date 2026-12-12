@@ -484,8 +484,7 @@ describe('total backup size limit', () => {
             const listed = await backups.listChatBackups(backupsDir, { key: 'toggle' });
             expect(listed).toHaveLength(3);
 
-            // Even though stateA was deduped (not the newest file on disk), active state tracks stateA
-            // so sudden truncation of toggle-uuid-a still triggers a protected pre-truncate snapshot
+            // Reactivating A should keep the truncation guard pointed at A.
             await backups.backupChat(backupsDir, 'Toggle', truncatedA);
             const preTruncate = fs.readdirSync(backupsDir).filter(f => f.startsWith(backups.PRE_TRUNCATE_PREFIX));
             expect(preTruncate).toHaveLength(1);
@@ -532,20 +531,291 @@ describe('total backup size limit', () => {
             expect(revertSnapshots).toHaveLength(1);
             expect((await backups.readChatBackup(path.join(revertDir, revertSnapshots[0]))).toString('utf8')).toBe(longChat);
 
-            // Wipe guard must STILL fire when newest file on disk is empty ("") while active state is a deduped long chat
+            // Wiping a reactivated long chat must still protect it, even if the empty state is cached.
             const wipeDir = makeDir('recent-dedup-wipe-newest');
             const longChatWipe = makeLongChat('wipe-active-uuid', 25);
             const otherShort = makeLongChat('other-short-uuid', 3);
             await backups.backupChat(wipeDir, 'WipeActive', longChatWipe);
             await backups.backupChat(wipeDir, 'WipeActive', otherShort);
             await backups.backupChat(wipeDir, 'WipeActive', '');
-            // Switch back to longChatWipe (deduped -> active = longChatWipe, newest on disk stays "")
             await backups.backupChat(wipeDir, 'WipeActive', longChatWipe);
-            // Now wipe longChatWipe to "" (matches newestState, differs from active)
             await backups.backupChat(wipeDir, 'WipeActive', '');
             const wipeSnapshots = fs.readdirSync(wipeDir).filter(f => f.startsWith(backups.PRE_TRUNCATE_PREFIX));
             expect(wipeSnapshots).toHaveLength(1);
             expect((await backups.readChatBackup(path.join(wipeDir, wipeSnapshots[0]))).toString('utf8')).toBe(longChatWipe);
+        } finally {
+            process.env.SILLYTAVERN_BACKUPS_COMMON_NUMBEROFBACKUPS = '1';
+            backups.resetChatBackupsForTests();
+        }
+    });
+
+    test.each([false, true])('the truncation guard remembers a reactivated chat across restart (exit %s)', async exiting => {
+        const dir = makeDir('dedup-restart-' + exiting);
+        const header = JSON.stringify({ chat_metadata: { integrity: 'restored' } });
+        const long = header + '\n{"mes":"full"}'.repeat(20);
+        process.env.SILLYTAVERN_BACKUPS_COMMON_NUMBEROFBACKUPS = '10';
+        backups.resetChatBackupsForTests();
+        try {
+            await backups.backupChat(dir, 'Bob', long);
+            await backups.backupChat(dir, 'Bob', '{"create_date":"another"}');
+            if (exiting) {
+                backups.setChatBackupsExiting();
+            }
+            await backups.backupChat(dir, 'Bob', long);
+            expect(await backups.listChatBackups(dir)).toHaveLength(2);
+            backups.resetChatBackupsForTests();
+            await backups.backupChat(dir, 'Bob', header);
+            const snapshots = await backups.listChatBackups(dir, { prefix: backups.PRE_TRUNCATE_PREFIX });
+            expect(snapshots).toHaveLength(1);
+            expect((await backups.readChatBackupByName(dir, snapshots[0].name))?.toString()).toBe(long);
+            const [latest] = await backups.listChatBackups(dir, { key: 'bob' });
+            expect((await backups.readChatBackupByName(dir, latest.name))?.toString()).toBe(header);
+        } finally {
+            process.env.SILLYTAVERN_BACKUPS_COMMON_NUMBEROFBACKUPS = '1';
+            backups.resetChatBackupsForTests();
+        }
+    });
+
+    test('a reactivated backup survives the next global retention sweep', async () => {
+        const dir = makeDir('global-retention');
+        const now = Date.now;
+        process.env.SILLYTAVERN_BACKUPS_COMMON_NUMBEROFBACKUPS = '10';
+        process.env.SILLYTAVERN_BACKUPS_CHAT_MAXTOTALBACKUPS = '2';
+        backups.resetChatBackupsForTests();
+        try {
+            await backups.backupChat(dir, 'Bob', 'A');
+            await backups.backupChat(dir, 'Bob', 'B');
+            await backups.backupChat(dir, 'Bob', 'A');
+            Date.now = () => now() + 61000;
+            await backups.backupChat(dir, 'Bob', 'C');
+            const files = await backups.listChatBackups(dir);
+            const contents = await Promise.all(files.map(async f => (await backups.readChatBackupByName(dir, f.name))?.toString()));
+            expect(contents).toEqual(['C', 'A']);
+        } finally {
+            Date.now = now;
+            process.env.SILLYTAVERN_BACKUPS_CHAT_MAXTOTALBACKUPS = '-1';
+            process.env.SILLYTAVERN_BACKUPS_COMMON_NUMBEROFBACKUPS = '1';
+            backups.resetChatBackupsForTests();
+        }
+    });
+
+    test.each([false, true])('a replaced recent backup cannot suppress a fresh save (exit %s)', async exiting => {
+        const dir = makeDir('dedup-replaced-' + exiting);
+        process.env.SILLYTAVERN_BACKUPS_COMMON_NUMBEROFBACKUPS = '10';
+        backups.resetChatBackupsForTests();
+        try {
+            await backups.backupChat(dir, 'Bob', 'important');
+            const [original] = await backups.listChatBackups(dir);
+            await backups.backupChat(dir, 'Bob', 'other');
+            fs.writeFileSync(path.join(dir, original.name), 'damaged');
+            if (exiting) {
+                backups.setChatBackupsExiting();
+            }
+            await backups.backupChat(dir, 'Bob', 'important');
+            const [latest] = await backups.listChatBackups(dir);
+            expect((await backups.readChatBackupByName(dir, latest.name))?.toString()).toBe('important');
+        } finally {
+            process.env.SILLYTAVERN_BACKUPS_COMMON_NUMBEROFBACKUPS = '1';
+            backups.resetChatBackupsForTests();
+        }
+    });
+
+    test('an earlier routine write cannot prune the final shutdown backup with retention one', async () => {
+        const dir = makeDir('exit-retention');
+        backups.resetChatBackupsForTests();
+        try {
+            const first = backups.backupChat(dir, 'Bob', 'stale');
+            backups.setChatBackupsExiting();
+            backups.backupChat(dir, 'Bob', 'final');
+            await first;
+            const [latest] = await backups.listChatBackups(dir);
+            expect((await backups.readChatBackupByName(dir, latest.name))?.toString()).toBe('final');
+        } finally {
+            backups.resetChatBackupsForTests();
+        }
+    });
+
+    test.each([3, 225, 226, 228])('a synchronous flush cannot reuse a filename about to be renamed (length %i)', async length => {
+        const dir = makeDir('exit-rename-' + length);
+        const name = 'x'.repeat(length);
+        const { rename } = fs.promises;
+        backups.resetChatBackupsForTests();
+        try {
+            fs.promises.rename = async (from, to) => {
+                backups.setChatBackupsExiting();
+                backups.backupChat(dir, name, 'final');
+                await rename(from, to);
+            };
+            await backups.backupChat(dir, name, 'already publishing');
+            const [latest] = await backups.listChatBackups(dir);
+            expect((await backups.readChatBackupByName(dir, latest.name))?.toString()).toBe('final');
+            expect(fs.readdirSync(dir).filter(name => name.endsWith('.tmp'))).toEqual([]);
+        } finally {
+            fs.promises.rename = rename;
+            backups.resetChatBackupsForTests();
+        }
+    });
+
+    test('a shutdown flush keeps a concurrent compressed backup when a suffix would exceed 255 bytes', async () => {
+        const dir = makeDir('exit-compression');
+        const name = 'x'.repeat(225);
+        const { writeFile } = fs.promises;
+        backups.resetChatBackupsForTests();
+        try {
+            fs.promises.writeFile = async (...args) => {
+                backups.setChatBackupsExiting();
+                backups.backupChat(dir, name, 'final', backups.CHAT_BACKUPS_PREFIX, 'second');
+                await writeFile(...args);
+            };
+            await backups.backupChat(dir, name, 'pending', backups.CHAT_BACKUPS_PREFIX, 'first');
+            const files = await backups.listChatBackups(dir);
+            const contents = await Promise.all(files.map(async file => (await backups.readChatBackupByName(dir, file.name))?.toString()));
+            expect(contents.sort()).toEqual(['final', 'pending']);
+        } finally {
+            fs.promises.writeFile = writeFile;
+            backups.resetChatBackupsForTests();
+        }
+    });
+
+    test.each(['pending', 'queued', 'committed'])('a truncated exit save protects the %s full chat before cancelling writes', async stage => {
+        const dir = makeDir('exit-truncate-' + stage);
+        const header = JSON.stringify({ chat_metadata: { integrity: 'same' } });
+        const full = header + '\n{"mes":"full"}'.repeat(20);
+        const save = data => backups.backupChat(dir, 'Bob', data, backups.CHAT_BACKUPS_PREFIX, 'same-file');
+        backups.resetChatBackupsForTests();
+        try {
+            if (stage === 'queued') {
+                save(header);
+            }
+            const pending = save(full);
+            if (stage === 'committed') {
+                await pending;
+            }
+            backups.setChatBackupsExiting();
+            save(header);
+            // A real exit handler cannot wait for pending promises.
+            expect(fs.readdirSync(dir).some(name => name.startsWith(backups.PRE_TRUNCATE_PREFIX))).toBe(true);
+            await backups.waitForChatBackups();
+            const [snapshot] = await backups.listChatBackups(dir, { prefix: backups.PRE_TRUNCATE_PREFIX });
+            expect((await backups.readChatBackupByName(dir, snapshot.name))?.toString()).toBe(full);
+            const [latest] = await backups.listChatBackups(dir, { key: 'bob' });
+            expect((await backups.readChatBackupByName(dir, latest.name))?.toString()).toBe(header);
+        } finally {
+            await backups.waitForChatBackups();
+            backups.resetChatBackupsForTests();
+        }
+    });
+
+    test('a shutdown wipe without a source protects the pending conversation and stays newest', async () => {
+        const dir = makeDir('exit-no-source-wipe');
+        const full = '{"create_date":"pending"}' + '\n{"mes":"full"}'.repeat(20);
+        backups.resetChatBackupsForTests();
+        try {
+            const writing = backups.backupChat(dir, 'Bob', full);
+            backups.setChatBackupsExiting();
+            backups.backupChat(dir, 'Bob', '');
+            expect(fs.readdirSync(dir).some(name => name.startsWith(backups.PRE_TRUNCATE_PREFIX))).toBe(true);
+            await writing;
+            const [snapshot] = await backups.listChatBackups(dir, { prefix: backups.PRE_TRUNCATE_PREFIX });
+            expect((await backups.readChatBackupByName(dir, snapshot.name))?.toString()).toBe(full);
+            const [latest] = await backups.listChatBackups(dir, { key: 'bob' });
+            expect((await backups.readChatBackupByName(dir, latest.name))?.length).toBe(0);
+        } finally {
+            await backups.waitForChatBackups();
+            backups.resetChatBackupsForTests();
+        }
+    });
+
+    test('an empty snapshot for another conversation cannot suppress protection for a wipe', async () => {
+        const dir = makeDir('wipe-duplicate');
+        const full = '{"create_date":"A"}' + '\n{"mes":"full"}'.repeat(20);
+        const save = (source, data) => backups.backupChat(dir, 'Bob', data, backups.CHAT_BACKUPS_PREFIX, source);
+        process.env.SILLYTAVERN_BACKUPS_COMMON_NUMBEROFBACKUPS = '3';
+        backups.resetChatBackupsForTests();
+        try {
+            await save('A', full);
+            await save('C', '{"create_date":"C"}');
+            await save('B', '');
+            await save('A', '');
+            await save('B', '{"create_date":"B"}');
+            const snapshots = await backups.listChatBackups(dir, { prefix: backups.PRE_TRUNCATE_PREFIX });
+            expect(snapshots).toHaveLength(1);
+            expect((await backups.readChatBackupByName(dir, snapshots[0].name))?.toString()).toBe(full);
+        } finally {
+            process.env.SILLYTAVERN_BACKUPS_COMMON_NUMBEROFBACKUPS = '1';
+            backups.resetChatBackupsForTests();
+        }
+    });
+
+    test('separate files for one character get distinct backups even without integrity headers', async () => {
+        const dir = makeDir('coalesce-legacy');
+        const chatsDir = makeDir('legacy-chats');
+        process.env.SILLYTAVERN_BACKUPS_COMMON_NUMBEROFBACKUPS = '10';
+        backups.resetChatBackupsForTests();
+        try {
+            await Promise.all(['first', 'second', 'third'].map(name =>
+                chats.trySaveChat(makeChat(name), path.join(chatsDir, name + '.jsonl'), false, 'legacy', 'Bob', dir)));
+            await backups.waitForChatBackups();
+            expect(await backups.listChatBackups(dir)).toHaveLength(3);
+        } finally {
+            process.env.SILLYTAVERN_BACKUPS_COMMON_NUMBEROFBACKUPS = '1';
+            backups.resetChatBackupsForTests();
+        }
+    });
+
+    test('queued truncations and wipes preserve the last full conversation', async () => {
+        const dir = makeDir('coalesce-truncation');
+        const header = JSON.stringify({ chat_metadata: { integrity: 'same' } });
+        const full = header + '\n{"mes":"hello"}'.repeat(15);
+        for (const [name, latest] of [['Truncated', header], ['Wiped', '']]) {
+            await Promise.all([
+                backups.backupChat(dir, name, header),
+                backups.backupChat(dir, name, full),
+                backups.backupChat(dir, name, latest),
+            ]);
+            const snapshots = await backups.listChatBackups(dir, { key: name.toLowerCase(), prefix: backups.PRE_TRUNCATE_PREFIX });
+            expect(snapshots).toHaveLength(1);
+            expect((await backups.readChatBackupByName(dir, snapshots[0].name))?.toString()).toBe(full);
+        }
+    });
+
+    test.each([false, true])('a saved conversation between a full and truncated chat cannot mask the drop (exit %s)', async exiting => {
+        const dir = makeDir('interleaved-drop-' + exiting);
+        const header = JSON.stringify({ chat_metadata: { integrity: 'A' } });
+        const full = header + '\n{"mes":"full"}'.repeat(20);
+        process.env.SILLYTAVERN_BACKUPS_COMMON_NUMBEROFBACKUPS = '2';
+        backups.resetChatBackupsForTests();
+        try {
+            await backups.backupChat(dir, 'Bob', full, backups.CHAT_BACKUPS_PREFIX, 'one');
+            await backups.backupChat(dir, 'Bob', '{"create_date":"B"}', backups.CHAT_BACKUPS_PREFIX, 'two');
+            if (exiting) {
+                backups.setChatBackupsExiting();
+            }
+            await backups.backupChat(dir, 'Bob', header, backups.CHAT_BACKUPS_PREFIX, 'one');
+            const snapshots = await backups.listChatBackups(dir, { prefix: backups.PRE_TRUNCATE_PREFIX });
+            expect(snapshots).toHaveLength(1);
+            expect((await backups.readChatBackupByName(dir, snapshots[0].name))?.toString()).toBe(full);
+        } finally {
+            process.env.SILLYTAVERN_BACKUPS_COMMON_NUMBEROFBACKUPS = '1';
+            backups.resetChatBackupsForTests();
+        }
+    });
+
+    test('queued saves of different conversations under one character survive coalescing', async () => {
+        const dir = makeDir('coalesce-conversations');
+        process.env.SILLYTAVERN_BACKUPS_COMMON_NUMBEROFBACKUPS = '10';
+        backups.resetChatBackupsForTests();
+        try {
+            const first = JSON.stringify({ chat_metadata: { integrity: 'one' } });
+            const second = JSON.stringify({ chat_metadata: { integrity: 'two' } });
+            await Promise.all([
+                backups.backupChat(dir, 'Bob', 'initial'),
+                backups.backupChat(dir, 'Bob', first),
+                backups.backupChat(dir, 'Bob', second),
+            ]);
+            const files = await backups.listChatBackups(dir);
+            const contents = await Promise.all(files.map(async f => (await backups.readChatBackupByName(dir, f.name))?.toString()));
+            expect(contents.sort()).toEqual(['initial', first, second].sort());
         } finally {
             process.env.SILLYTAVERN_BACKUPS_COMMON_NUMBEROFBACKUPS = '1';
             backups.resetChatBackupsForTests();
@@ -612,6 +882,7 @@ describe('total backup size limit', () => {
 
             // Shutdown race: a newer sync exit write cancels any older pending coalesced backup (even after detachment)
             const exitDir = makeDir('coalesce-exit-cancel');
+            await backups.backupChat(exitDir, 'ExitRace (1)', 'committed');
             const p1 = backups.backupChat(exitDir, 'ExitRace (1)', 'v1-inflight');
             const p2 = backups.backupChat(exitDir, 'ExitRace (1)', 'v2-stale-queued');
             // Detach p2 from queuedBackups via a colliding key before exit
@@ -623,7 +894,8 @@ describe('total backup size limit', () => {
             const exitKey = backups.getBackupKey('ExitRace (1)');
             const exitFiles = await backups.listChatBackups(exitDir, { key: exitKey });
             const exitContents = await Promise.all(exitFiles.map(async f => (await backups.readChatBackup(path.join(exitDir, f.name))).toString('utf8')));
-            expect(exitContents).toContain('v1-inflight');
+            expect(exitContents).toContain('committed');
+            expect(exitContents).not.toContain('v1-inflight');
             expect(exitContents).toContain('other-chat-queued');
             expect(exitContents).toContain('v3-newer-sync');
             expect(exitContents).not.toContain('v2-stale-queued');

@@ -559,6 +559,27 @@ describe('merging chat backups', () => {
         expect((await readMergedBackup(mergedPath, 'chat_bob_20260101-020000.jsonl.gz')).equals(b3)).toBe(true);
     });
 
+    test('bounds gzip input even for a huge index and a single long line containing surrogate pairs', async () => {
+        const { addMergedBackups, readMergedBackup } = await import('../src/merged-chat-backups.js');
+        const file = path.join(directory, mergedName);
+        const name = 'chat_bob_20260101-000000.jsonl.gz';
+        const limit = 64 * 1024;
+        // Repeating a single line creates many disjoint ranges in the v1 index.
+        const data = Buffer.from('a'.repeat(limit - 1) + '😀'.repeat(limit) + '\nrepeat'.repeat(12000));
+        const gzip = zlib.createGzip();
+        const write = jest.spyOn(Object.getPrototypeOf(gzip), 'write');
+        gzip.destroy();
+        try {
+            await addMergedBackups(file, [{ name, mtimeMs: 1000, data }]);
+            const lengths = write.mock.calls.map(([chunk]) => String(chunk).length);
+            expect(lengths.length).toBeGreaterThan(1);
+            expect(Math.max(...lengths)).toBeLessThanOrEqual(limit);
+            expect((await readMergedBackup(file, name))?.equals(data)).toBe(true);
+        } finally {
+            write.mockRestore();
+        }
+    });
+
     test('normalizes and applies configured gzip compression levels', async () => {
         const { normalizeCompressionLevel } = await import('../src/merged-chat-backups.js');
         expect(normalizeCompressionLevel(0)).toBe(1);
@@ -591,6 +612,34 @@ describe('merging chat backups', () => {
             process.env.SILLYTAVERN_BACKUPS_CHAT_COMPRESSIONLEVEL = '6';
             backups.resetChatBackupsForTests();
         }
+    });
+
+    test('a damaged duplicate index entry cannot mask valid copies or unrelated backups', async () => {
+        const name = 'chat_bob_20260101-000000.jsonl.gz';
+        const other = 'chat_bob_20260101-000001.jsonl.gz';
+        const sha256 = crypto.createHash('sha256').update('intact').digest('hex');
+        const valid = { name, mtimeMs: 1000, sha256, ranges: [[0, 0]] };
+        const index = { version: 1, backups: [{ ...valid, sha256: 'bad' }, valid, { ...valid, name: other }] };
+        fs.writeFileSync(path.join(directory, mergedName), zlib.gzipSync(JSON.stringify(index) + '\nintact'));
+        expect((await backups.listChatBackups(directory)).map(file => file.name).sort()).toEqual([name, other]);
+        for (const file of [name, other]) {
+            expect((await backups.readChatBackupByName(directory, file))?.toString()).toBe('intact');
+        }
+    });
+
+    test('lists recoverable backups when a small archive fails CRC before emitting its header', async () => {
+        const { addMergedBackups } = await import('../src/merged-chat-backups.js');
+        const mergedPath = path.join(directory, mergedName);
+        const name = 'chat_bob_20260101-000000.jsonl.gz';
+        const data = Buffer.from('still recoverable');
+        await addMergedBackups(mergedPath, [{ name, mtimeMs: 1000, data }]);
+        const damaged = fs.readFileSync(mergedPath);
+        damaged[damaged.length - 8] ^= 0xff;
+        fs.writeFileSync(mergedPath, damaged);
+
+        expect(await backups.readChatBackupByName(directory, name)).toEqual(data);
+        const listed = await backups.listChatBackups(directory, { key: 'bob' });
+        expect(listed.map(file => file.name)).toEqual([name]);
     });
 
     test('salvages intact entries when gzip CRC32 trailer is corrupted and handles 0-byte / empty-ranges v1 entries', async () => {

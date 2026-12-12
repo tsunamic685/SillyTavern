@@ -325,46 +325,28 @@ export async function readMergedIndex(filePath) {
     }
 
     try {
-        const line = await new Promise((resolve, reject) => {
-            /** @type {Buffer[]} */
-            const chunks = [];
-            const file = fs.createReadStream(resolvedPath);
-            const stream = zlib.createGunzip();
-            let settled = false;
-            /** @param {() => void} callback */
-            const settle = (callback) => {
-                if (settled) {
-                    return;
-                }
-                settled = true;
-                file.unpipe(stream);
-                stream.destroy();
-                if (file.closed) {
-                    callback();
-                } else {
-                    file.once('close', callback);
-                    file.destroy();
-                }
-            };
-            const fail = (/** @type {Error} */ error) => settle(() => reject(error));
-            file.on('error', fail);
-            stream.on('error', fail);
-            stream.on('data', (/** @type {Buffer} */ chunk) => {
-                if (settled) {
-                    return;
-                }
-                const end = chunk.indexOf(10);
-                chunks.push(end === -1 ? chunk : chunk.subarray(0, end));
-                if (end !== -1) {
-                    const result = Buffer.concat(chunks).toString('utf8');
-                    settle(() => resolve(result));
-                }
+        /** @type {MergedBackup[]|undefined} */
+        let backups;
+        try {
+            await streamMergedLines(resolvedPath, line => {
+                backups = parseIndex(line);
+                return false;
             });
-            stream.on('end', () => fail(new MergedBackupCorruptError('Merged chat backups have no contents')));
-            file.pipe(stream);
-        });
-
-        const backups = parseIndex(line);
+        } catch (error) {
+            // A damaged header or gzip trailer can hide otherwise intact snapshots.
+            // Only list entries that recovery can actually verify.
+            if (!isCorruptionError(error)) {
+                throw error;
+            }
+            const recovered = await salvageMergedPool(resolvedPath);
+            if (!recovered.backups.length) {
+                throw error;
+            }
+            backups = recovered.backups;
+        }
+        if (!backups) {
+            throw new MergedBackupCorruptError('Merged chat backups have no contents');
+        }
         indexCache.set(resolvedPath, { size: stats.size, mtimeMs: stats.mtimeMs, ino: stats.ino, backups });
         return { backups, size: stats.size };
     } catch (error) {
@@ -1017,31 +999,59 @@ function buildClusteredMergedPool(existingBackups, existingLines, addedEntries) 
 }
 
 /**
- * Generates bounded string chunks representing `${indexJson}\n${lines.join('\n')}` for streaming gzip writes.
+ * Serialize the v1 header one entry at a time, followed by the body lines.
+ * @param {MergedBackup[]} backups
+ * @param {string[]} lines
+ */
+function* mergedTextParts(backups, lines) {
+    yield `{"version":${MERGED_VERSION},"backups":[`;
+    for (let i = 0; i < backups.length; i++) {
+        if (i > 0) {
+            yield ',';
+        }
+        yield JSON.stringify(backups[i]);
+    }
+    yield ']}\n';
+    for (let i = 0; i < lines.length; i++) {
+        if (i > 0) {
+            yield '\n';
+        }
+        yield lines[i];
+    }
+}
+
+/**
+ * Batch small parts and split oversized index entries or messages before gzip
+ * encodes each chunk independently as UTF-8.
  * @param {MergedBackup[]} backups
  * @param {string[]} lines
  * @returns {Generator<string>}
  */
 function* generateMergedChunks(backups, lines) {
-    yield `${JSON.stringify({ version: MERGED_VERSION, backups })}\n`;
-    if (lines.length === 0) {
-        return;
-    }
-    /** @type {string[]} */
-    let batch = [];
-    let batchChars = 0;
-    for (let i = 0; i < lines.length; i++) {
-        const line = lines[i];
-        batch.push(line);
-        batchChars += line.length + 1;
-        if (batchChars >= STREAM_WRITE_CHUNK_CHARS) {
-            yield `${batch.join('\n')}${i < lines.length - 1 ? '\n' : ''}`;
-            batch = [];
-            batchChars = 0;
+    let batch = '';
+    for (const part of mergedTextParts(backups, lines)) {
+        if (batch.length + part.length <= STREAM_WRITE_CHUNK_CHARS) {
+            batch += part;
+            continue;
         }
+        if (batch) {
+            yield batch;
+        }
+        let start = 0;
+        while (part.length - start > STREAM_WRITE_CHUNK_CHARS) {
+            let end = start + STREAM_WRITE_CHUNK_CHARS;
+            // Keep both UTF-16 code units of a surrogate pair together.
+            const last = part.charCodeAt(end - 1);
+            if (last >= 0xD800 && last <= 0xDBFF) {
+                end--;
+            }
+            yield part.slice(start, end);
+            start = end;
+        }
+        batch = part.slice(start);
     }
-    if (batch.length > 0) {
-        yield batch.join('\n');
+    if (batch) {
+        yield batch;
     }
 }
 
@@ -1344,8 +1354,8 @@ export async function deleteMergedFile(filePath) {
  * @returns {Promise<Buffer|null>}
  */
 async function readSingleBackupFromStream(filePath, name, { lenient = false, endByte } = {}) {
-    /** @type {MergedBackup|null} */
-    let targetBackup = null;
+    /** @type {MergedBackup[]} */
+    let candidates = [];
     /** @type {[number, number][]} */
     let sortedRanges = [];
     let rangePos = 0;
@@ -1363,15 +1373,14 @@ async function readSingleBackupFromStream(filePath, name, { lenient = false, end
                     if (index?.version !== MERGED_VERSION || !Array.isArray(index.backups)) {
                         return false;
                     }
-                    targetBackup = index.backups.find(entry => isValidBackupEntry(entry) && entry.name === name) ?? null;
+                    candidates = index.backups.filter(entry => isValidBackupEntry(entry) && entry.name === name);
                 } else {
                     const backups = parseIndex(line);
-                    targetBackup = backups.find(entry => entry.name === name) ?? null;
+                    candidates = backups.filter(entry => entry.name === name);
                 }
-                if (!targetBackup) {
-                    return false;
-                }
-                sortedRanges = mergeSortedRanges(targetBackup.ranges);
+                // A damaged index can contain the same name more than once. Match
+                // salvageMergedPool by returning the first copy that verifies.
+                sortedRanges = mergeSortedRanges(candidates.length === 1 ? candidates[0].ranges : candidates.flatMap(entry => entry.ranges));
                 if (sortedRanges.length === 0) {
                     return false;
                 }
@@ -1395,32 +1404,33 @@ async function readSingleBackupFromStream(filePath, name, { lenient = false, end
     } catch (error) {
         // In lenient mode, if the target entry was already identified before a late gzip corruption/CRC error,
         // proceed to assemble and SHA-256-verify it from the lines already decoded.
-        if (!lenient || !targetBackup || !isCorruptionError(error)) {
+        if (!lenient || candidates.length === 0 || !isCorruptionError(error)) {
             throw error;
         }
     }
 
-    if (!targetBackup) {
+    if (!candidates.length) {
         return null;
     }
 
-    const backup = /** @type {MergedBackup} */ (targetBackup);
-    /** @type {string[]} */
-    const result = [];
-    for (const [first, last] of backup.ranges) {
-        for (let i = first; i <= last; i++) {
-            const line = neededLines.get(i);
-            if (line === undefined) {
-                throw new MergedBackupCorruptError(`Merged chat backup is incomplete: ${backup.name}`);
+    candidate: for (const backup of candidates) {
+        /** @type {string[]} */
+        const result = [];
+        for (const [first, last] of backup.ranges) {
+            for (let i = first; i <= last; i++) {
+                const line = neededLines.get(i);
+                if (line === undefined) {
+                    continue candidate;
+                }
+                result.push(line);
             }
-            result.push(line);
+        }
+        const data = Buffer.from(result.join('\n'), 'utf8');
+        if (getHash(data) === backup.sha256) {
+            return data;
         }
     }
-    const data = Buffer.from(result.join('\n'), 'utf8');
-    if (getHash(data) !== backup.sha256) {
-        throw new MergedBackupCorruptError(`Merged chat backup is damaged: ${backup.name}`);
-    }
-    return data;
+    throw new MergedBackupCorruptError(`Merged chat backup is damaged: ${name}`);
 }
 
 /**
