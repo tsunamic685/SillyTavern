@@ -904,7 +904,7 @@ export function createChatSearchMatcher(rawQuery, { now = Date.now(), tzOffsetMi
  */
 function evaluateExpressionAtStage(syntaxQuery, { fileNameLower, summary = null, participants = null, textLeafRanks = null, messagesScanned = false }) {
     if (!syntaxQuery.parsed.expression || syntaxQuery.invalid) {
-        return { state: 'false', rank: 0 };
+        return { state: 'false', rank: 0, textRank: 0 };
     }
     return evaluateChatSearchExpression(syntaxQuery.parsed.expression, {
         fileNameLower,
@@ -929,6 +929,19 @@ function scaleExpressionResultRank(evalResult, syntaxQuery) {
         return 0;
     }
     return Math.min(syntaxQuery.maxRank, Math.max(1, evalResult.rank));
+}
+
+/**
+ * Scales the positive message-text rank component of an expression evaluation result (`0` for metadata-only matches).
+ * @param {import('../chat-search-syntax.js').ExprEvalResult} evalResult Evaluation result
+ * @param {CompiledChatSearch} syntaxQuery Compiled expression query
+ * @returns {number}
+ */
+function scaleExpressionTextRank(evalResult, syntaxQuery) {
+    if (evalResult.state !== 'true' || !evalResult.textRank) {
+        return 0;
+    }
+    return Math.min(syntaxQuery.maxRank, Math.max(0, evalResult.textRank));
 }
 
 /**
@@ -995,7 +1008,7 @@ function createExpressionMessageScanner(syntaxQuery, collectParticipants) {
  * @param {string} fileNameLower Lowercase chat filename without extension
  * @param {{ createdMs: number, updatedMs: number, chat_items: number, tags?: string[], mainChat?: string }} summary Chat summary
  * @param {import('../chat-search-syntax.js').ChatParticipants|null} cachedParticipants Cached participants, if available
- * @returns {{ participants: import('../chat-search-syntax.js').ChatParticipants|null, newParticipants: boolean, filtersMatched: boolean, matchRank: number }}
+ * @returns {{ participants: import('../chat-search-syntax.js').ChatParticipants|null, newParticipants: boolean, filtersMatched: boolean, matchRank: number, textMatchRank: number }}
  */
 function scanBufferForExpression(contents, syntaxQuery, fileNameLower, summary, cachedParticipants) {
     const lines = decodeLinePart(contents).split(/\r?\n|\r(?!\n)/);
@@ -1028,6 +1041,7 @@ function scanBufferForExpression(contents, syntaxQuery, fileNameLower, summary, 
         newParticipants: Boolean(scanner.participantAcc),
         filtersMatched: evalRes.state === 'true',
         matchRank: scaleExpressionResultRank(evalRes, syntaxQuery),
+        textMatchRank: scaleExpressionTextRank(evalRes, syntaxQuery),
     };
 }
 
@@ -2467,6 +2481,7 @@ export async function getChatInfo(pathToFile, additionalData = {}, withMetadata 
                 });
                 chatData.filters_matched = evalRes.state === 'true';
                 chatData.match_rank = scaleExpressionResultRank(evalRes, syntaxQuery);
+                chatData.text_match_rank = scaleExpressionTextRank(evalRes, syntaxQuery);
                 chatData.match = chatData.match_rank > 0;
             } else {
                 const filtersMatched = matchesSummarySyntax(emptySummary, syntaxQuery)
@@ -2484,11 +2499,15 @@ export async function getChatInfo(pathToFile, additionalData = {}, withMetadata 
      * @param {ChatInfoCacheEntry} summary File summary
      * @param {number} matchRank Rank of the best match the matcher found, 0 if none
      * @param {boolean} [filtersMatched=true] Whether syntax filters matched
+     * @param {number} [textMatchRank=0] Positive message-text match rank for boolean expressions
      * @returns {ChatInfo}
      */
-    const applySummary = (summary, matchRank, filtersMatched = true) => {
+    const applySummary = (summary, matchRank, filtersMatched = true, textMatchRank = 0) => {
         if (syntaxQuery) {
             chatData.filters_matched = Boolean(filtersMatched);
+            if (syntaxQuery.hasExpressions) {
+                chatData.text_match_rank = filtersMatched ? textMatchRank : 0;
+            }
         }
         // A file without a final non-empty line is treated like an empty chat
         if (summary.hasLastLine) {
@@ -2564,7 +2583,7 @@ export async function getChatInfo(pathToFile, additionalData = {}, withMetadata 
                 return applySummary(cached, 0, false);
             }
             if (stage2.state === 'true' && !needsMetadata) {
-                return applySummary(cached, scaleExpressionResultRank(stage2, syntaxQuery), true);
+                return applySummary(cached, scaleExpressionResultRank(stage2, syntaxQuery), true, scaleExpressionTextRank(stage2, syntaxQuery));
             }
         } else if (!matchesSummarySyntax(cached, syntaxQuery)) {
             return applySummary(cached, 0, false);
@@ -2585,7 +2604,7 @@ export async function getChatInfo(pathToFile, additionalData = {}, withMetadata 
                 textLeafRanks: new Map(),
                 messagesScanned: true,
             });
-            return applySummary(cached, scaleExpressionResultRank(evalRes, syntaxQuery), evalRes.state === 'true');
+            return applySummary(cached, scaleExpressionResultRank(evalRes, syntaxQuery), evalRes.state === 'true', scaleExpressionTextRank(evalRes, syntaxQuery));
         }
         return applySummary(cached, 1, true);
     }
@@ -2604,7 +2623,7 @@ export async function getChatInfo(pathToFile, additionalData = {}, withMetadata 
                     return applySummary(cached, 0, false);
                 }
                 if (stage25.state === 'true') {
-                    return applySummary(cached, scaleExpressionResultRank(stage25, syntaxQuery), true);
+                    return applySummary(cached, scaleExpressionResultRank(stage25, syntaxQuery), true, scaleExpressionTextRank(stage25, syntaxQuery));
                 }
             }
 
@@ -2624,7 +2643,7 @@ export async function getChatInfo(pathToFile, additionalData = {}, withMetadata 
                 if (scan.newParticipants && scan.participants) {
                     setCachedParticipants(pathToFile, stats, scan.participants);
                 }
-                return applySummary(cached, scan.matchRank, scan.filtersMatched);
+                return applySummary(cached, scan.matchRank, scan.filtersMatched, scan.textMatchRank);
             }
         } else {
             const cachedParticipants = syntaxQuery.needsParticipants ? getCachedParticipants(pathToFile, stats) : null;
@@ -2925,7 +2944,7 @@ export async function getChatInfo(pathToFile, additionalData = {}, withMetadata 
                         textLeafRanks: exprScanner.leafRanks,
                         messagesScanned: true,
                     });
-                    finish(res, applySummary(cached, scaleExpressionResultRank(evalRes, syntaxQuery), evalRes.state === 'true'));
+                    finish(res, applySummary(cached, scaleExpressionResultRank(evalRes, syntaxQuery), evalRes.state === 'true', scaleExpressionTextRank(evalRes, syntaxQuery)));
                 } else if (syntaxQuery) {
                     finish(res, applySummary(cached, excluded ? 0 : (textQuery ? matchRank : 1), !excluded));
                 } else {
@@ -2956,7 +2975,7 @@ export async function getChatInfo(pathToFile, additionalData = {}, withMetadata 
                     textLeafRanks: exprScanner.leafRanks,
                     messagesScanned: true,
                 });
-                finish(res, applySummary(summary, scaleExpressionResultRank(evalRes, syntaxQuery), evalRes.state === 'true'));
+                finish(res, applySummary(summary, scaleExpressionResultRank(evalRes, syntaxQuery), evalRes.state === 'true', scaleExpressionTextRank(evalRes, syntaxQuery)));
                 return;
             }
             if (syntaxQuery) {
@@ -3701,8 +3720,12 @@ router.post('/search', validateAvatarUrlMiddleware, async function (request, res
                 }
 
                 // Without a text query, every chat passing the syntax filters is included. Empty chats only match text by their name.
-                const messageRank = (textQuery || syntaxQuery?.hasExpressions) ? (chatInfo.match_rank ?? 0) : maxRank;
-                const rank = syntaxQuery?.hasExpressions ? messageRank : Math.max(messageRank, rankName(chatInfo.file_id ?? ''));
+                const messageRank = syntaxQuery?.hasExpressions
+                    ? (chatInfo.text_match_rank ?? 0)
+                    : (textQuery ? (chatInfo.match_rank ?? 0) : maxRank);
+                const rank = syntaxQuery?.hasExpressions
+                    ? (chatInfo.match_rank ?? 0)
+                    : Math.max(messageRank, rankName(chatInfo.file_id ?? ''));
                 if (rank === 0) {
                     continue;
                 }
@@ -4070,8 +4093,12 @@ router.post('/tags/bulk', validateAvatarUrlMiddleware, async function (request, 
                 if (syntaxQuery && !info.filters_matched) {
                     continue;
                 }
-                const messageRank = (textQuery || syntaxQuery?.hasExpressions) ? (info.match_rank ?? 0) : maxRank;
-                const rank = syntaxQuery?.hasExpressions ? messageRank : Math.max(messageRank, rankName(info.file_id ?? ''));
+                const messageRank = syntaxQuery?.hasExpressions
+                    ? (info.text_match_rank ?? 0)
+                    : (textQuery ? (info.match_rank ?? 0) : maxRank);
+                const rank = syntaxQuery?.hasExpressions
+                    ? (info.match_rank ?? 0)
+                    : Math.max(messageRank, rankName(info.file_id ?? ''));
                 if (rank === 0) {
                     continue;
                 }

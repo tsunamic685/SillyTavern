@@ -38,7 +38,7 @@ const FILTER_ALIASES = Object.freeze({
 
 export const MAX_CHAT_TAG_LENGTH = 64;
 export const MAX_CHAT_TAGS_PER_CHAT = 100;
-export const MAX_EXPR_RANK = 5;
+export const MAX_EXPR_RANK = 3;
 const MAX_EXPR_DEPTH = 64;
 const MAX_EXPR_TOKENS = 512;
 
@@ -126,6 +126,7 @@ export function matchesWordStart(haystackLower, needleLower) {
  * @property {'text'} type
  * @property {string} text Unquoted text value
  * @property {boolean} [quoted] Whether the original token was quoted
+ * @property {boolean} [grouped] Whether the text atom was explicitly wrapped in parentheses
  * @property {number} [leafId] Unique ID assigned when compiling text queries
  */
 
@@ -145,7 +146,8 @@ export function matchesWordStart(haystackLower, needleLower) {
  * 3-valued partial evaluation result for boolean expression ASTs.
  * @typedef {object} ExprEvalResult
  * @property {'true'|'false'|'unknown'} state Evaluation truth state
- * @property {number} rank Normalized match rank (`0` when false/unknown, `1..5` when true)
+ * @property {number} rank Normalized match rank (`0` when false/unknown, `1..MAX_EXPR_RANK` when true)
+ * @property {number} textRank Normalized positive message text match rank (`0` when satisfied without positive message text)
  */
 
 /**
@@ -779,7 +781,11 @@ function tokenizeChatSearchQuery(input, now, tz) {
             const isNorPrefixParen = prevType === 'OP_NOR' && isPrefixPosition(prevPrevType);
             hasParen = true;
             parenStack.push(isNorPrefixParen ? 'nor' : 'group');
-            pushToken({ type: 'LPAREN' });
+            if (isNorPrefixParen && !invalid) {
+                tokens[tokens.length - 1] = { type: 'NOR_LPAREN' };
+            } else {
+                pushToken({ type: 'LPAREN' });
+            }
             i++;
             continue;
         }
@@ -849,10 +855,17 @@ function tokenizeChatSearchQuery(input, now, tz) {
                 } else {
                     const start = i;
                     let internalParenDepth = 0;
-                    while (i < input.length && !isUnquotedDelimiter(i)) {
-                        if (input[i] === '(') {
+                    while (i < input.length) {
+                        const valCh = input[i];
+                        if (/\s/.test(valCh)) {
+                            break;
+                        }
+                        if (internalParenDepth === 0 && parenStack.length > 0 && parenStack[parenStack.length - 1] === 'nor' && valCh === ',') {
+                            break;
+                        }
+                        if (valCh === '(') {
                             internalParenDepth++;
-                        } else if (input[i] === ')') {
+                        } else if (valCh === ')') {
                             if (internalParenDepth === 0) {
                                 break;
                             }
@@ -865,6 +878,7 @@ function tokenizeChatSearchQuery(input, now, tz) {
 
                 const built = buildParsedFilter(canonical, rawValue, negated, exact, now, tz);
                 if (built.empty) {
+                    pushToken({ type: 'EMPTY_FILTER' });
                     continue;
                 }
                 if (built.invalid) {
@@ -928,7 +942,27 @@ function tokenizeChatSearchQuery(input, now, tz) {
 
         // 4. Unquoted word or uppercase boolean keyword (`AND`, `OR`, `NOT`, `NOR`, `XOR`)
         const start = i;
-        while (i < input.length && !isUnquotedDelimiter(i)) {
+        const startsWithWordChar = WORD_CHAR_REGEX.test(ch);
+        let internalParenDepth = 0;
+        while (i < input.length) {
+            const wordCh = input[i];
+            if (/\s/.test(wordCh)) {
+                break;
+            }
+            if (internalParenDepth === 0 && parenStack.length > 0 && parenStack[parenStack.length - 1] === 'nor' && wordCh === ',') {
+                break;
+            }
+            if (wordCh === '(') {
+                internalParenDepth++;
+            } else if (wordCh === ')') {
+                if (internalParenDepth === 0) {
+                    if (parenStack.length > 0 || startsWithWordChar) {
+                        break;
+                    }
+                } else {
+                    internalParenDepth--;
+                }
+            }
             i++;
         }
         const word = input.slice(start, i);
@@ -1001,6 +1035,7 @@ function parseExpressionTokens(tokens) {
         if (!left || failed) {
             return null;
         }
+        let prevInfixOp = null;
         while (peek() && (peek().type === 'OP_OR' || peek().type === 'OP_NOR')) {
             const opType = consume().type;
             const right = parseXor(depth + 1);
@@ -1009,11 +1044,12 @@ function parseExpressionTokens(tokens) {
                 return null;
             }
             const nodeType = opType === 'OP_OR' ? 'or' : 'nor';
-            if (left.type === nodeType) {
+            if (prevInfixOp === opType && left.type === nodeType) {
                 left.children.push(right);
             } else {
                 left = { type: nodeType, children: [left, right] };
             }
+            prevInfixOp = opType;
         }
         return left;
     };
@@ -1068,11 +1104,11 @@ function parseExpressionTokens(tokens) {
             if (peek().type === 'OP_AND') {
                 explicitAnd = true;
                 consume();
-                if (!canStartUnary(peek()) && !(peek()?.type === 'OP_NOR' && tokens[pos + 1]?.type === 'LPAREN')) {
+                if (!canStartUnary(peek())) {
                     failed = true;
                     return null;
                 }
-            } else if (!canStartUnary(peek()) && !(peek()?.type === 'OP_NOR' && tokens[pos + 1]?.type === 'LPAREN')) {
+            } else if (!canStartUnary(peek())) {
                 break;
             }
 
@@ -1083,7 +1119,7 @@ function parseExpressionTokens(tokens) {
             }
 
             const prev = children[children.length - 1];
-            if (!explicitAnd && prev.type === 'text' && !prev.quoted && next.type === 'text' && !next.quoted) {
+            if (!explicitAnd && prev.type === 'text' && !prev.quoted && !prev.grouped && next.type === 'text' && !next.quoted && !next.grouped) {
                 prev.text = `${prev.text} ${next.text}`;
             } else {
                 children.push(next);
@@ -1175,13 +1211,6 @@ function parseExpressionTokens(tokens) {
             return parseNorArgs(depth + 1);
         }
 
-        // Prefix `NOR (a, b)` with whitespace before `(`
-        if (tok.type === 'OP_NOR' && tokens[pos + 1]?.type === 'LPAREN') {
-            consume();
-            consume();
-            return parseNorArgs(depth + 1);
-        }
-
         if (tok.type === 'LPAREN') {
             consume();
             if (!peek() || peek().type === 'RPAREN') {
@@ -1194,6 +1223,9 @@ function parseExpressionTokens(tokens) {
                 return null;
             }
             consume();
+            if (inner.type === 'text') {
+                return { ...inner, grouped: true };
+            }
             return inner;
         }
 
@@ -1900,9 +1932,10 @@ export function matchesBranchFilters(mainChat, parsed) {
 }
 
 /**
- * Normalizes a text query rank onto the shared expression rank scale (`0..MAX_EXPR_RANK`),
- * so exact single-word matches (3/3), exact multi-word phrases (5/5), and exact metadata matches
- * all sit at the same top tier (`MAX_EXPR_RANK = 5`).
+ * Normalizes a text query rank onto the shared 3-tier expression rank scale (`0..MAX_EXPR_RANK`):
+ * `3` = whole-word / whole-phrase / adjacent prefix-end match, `2` = word-start prefix match, `1` = substring match.
+ * Aligns single-word (`maxRank = 3`) and multi-word (`maxRank = 5`) queries so non-adjacent whole-word phrases
+ * (`rawRank = 3`) sit at the same top tier as single whole words (`rawRank = 3`) and metadata filters.
  * @param {number} rawRank Raw rank from `rankText` / `rankMessage`
  * @param {number} maxRank Text query's maximum rank (`1`, `3`, or `5`)
  * @returns {number}
@@ -1914,25 +1947,17 @@ export function normalizeExpressionTextRank(rawRank, maxRank) {
     if (maxRank <= 1) {
         return MAX_EXPR_RANK;
     }
-    if (maxRank === MAX_EXPR_RANK) {
-        return Math.min(MAX_EXPR_RANK, rawRank);
+    if (rawRank >= 3) {
+        return MAX_EXPR_RANK;
     }
-    if (maxRank === 3) {
-        if (rawRank >= 3) {
-            return MAX_EXPR_RANK;
-        }
-        if (rawRank === 2) {
-            return 3;
-        }
-        return 1;
-    }
-    return Math.max(1, Math.min(MAX_EXPR_RANK, Math.round((rawRank / maxRank) * MAX_EXPR_RANK)));
+    return rawRank;
 }
 
 /**
- * Extracts positive `from:` speaker needles if `node` is a bare `from:` filter or a pure `OR` of `from:` filters.
+ * Extracts positive `from:` speaker needles from a bare `from:` filter, a pure `OR` of speaker-bearing clauses,
+ * or a nested `AND` containing at least one positive `from:` clause.
  * Used to propagate speaker scoping from `AND` siblings (e.g. `from:Alice AND (dragon OR wyvern)`,
- * `(from:Alice OR from:Bob) AND dragon`).
+ * `(from:Alice OR from:Bob) AND dragon`, `(from:Alice AND tag:Favorite) AND dragon`).
  * @param {ChatSearchExpr} node AST node
  * @returns {string[]|null}
  */
@@ -1952,6 +1977,17 @@ function extractPositiveSpeakers(node) {
             collected.push(...sub);
         }
         return collected;
+    }
+    if (node.type === 'and' && node.children.length > 0) {
+        /** @type {string[]} */
+        const collected = [];
+        for (const child of node.children) {
+            const sub = extractPositiveSpeakers(child);
+            if (sub) {
+                collected.push(...sub);
+            }
+        }
+        return collected.length > 0 ? collected : null;
     }
     return null;
 }
@@ -2009,7 +2045,7 @@ export function analyzeChatSearchExpression(rootExpr, createTextQueryFn) {
             const id = nextLeafId++;
             node.leafId = id;
             const textQuery = createTextQueryFn(node.text);
-            const effectiveScope = !inNegation && speakerScope && speakerScope.length > 0 ? [...speakerScope] : null;
+            const effectiveScope = speakerScope && speakerScope.length > 0 ? [...speakerScope] : null;
             if (!inNegation && textQuery) {
                 hasPositiveText = true;
             }
@@ -2047,18 +2083,16 @@ export function analyzeChatSearchExpression(rootExpr, createTextQueryFn) {
         }
         if (node.type === 'and') {
             let effectiveScope = speakerScope;
-            if (!inNegation) {
-                /** @type {string[]} */
-                const directSpeakers = [];
-                for (const child of node.children) {
-                    const extracted = extractPositiveSpeakers(child);
-                    if (extracted) {
-                        directSpeakers.push(...extracted);
-                    }
+            /** @type {string[]} */
+            const directSpeakers = [];
+            for (const child of node.children) {
+                const extracted = extractPositiveSpeakers(child);
+                if (extracted) {
+                    directSpeakers.push(...extracted);
                 }
-                if (directSpeakers.length > 0) {
-                    effectiveScope = speakerScope ? [...new Set([...speakerScope, ...directSpeakers])] : [...new Set(directSpeakers)];
-                }
+            }
+            if (directSpeakers.length > 0) {
+                effectiveScope = speakerScope ? [...new Set([...speakerScope, ...directSpeakers])] : [...new Set(directSpeakers)];
             }
             for (const child of node.children) {
                 visit(child, inNegation, effectiveScope);
@@ -2154,9 +2188,9 @@ function matchesSingleParticipantFilter(node, participants, personaRegistry) {
     return false;
 }
 
-const EVAL_FALSE = Object.freeze({ state: /** @type {'false'} */ ('false'), rank: 0 });
-const EVAL_UNKNOWN = Object.freeze({ state: /** @type {'unknown'} */ ('unknown'), rank: 0 });
-const EVAL_TRUE_MAX = Object.freeze({ state: /** @type {'true'} */ ('true'), rank: MAX_EXPR_RANK });
+const EVAL_FALSE = Object.freeze({ state: /** @type {'false'} */ ('false'), rank: 0, textRank: 0 });
+const EVAL_UNKNOWN = Object.freeze({ state: /** @type {'unknown'} */ ('unknown'), rank: 0, textRank: 0 });
+const EVAL_TRUE_MAX = Object.freeze({ state: /** @type {'true'} */ ('true'), rank: MAX_EXPR_RANK, textRank: 0 });
 
 /**
  * Evaluates a boolean expression AST using 3-valued Kleene logic (`true` / `false` / `unknown`)
@@ -2227,8 +2261,9 @@ export function evaluateChatSearchExpression(rootExpr, ctx) {
                 return EVAL_UNKNOWN;
             }
             const msgRaw = ctx.textLeafRanks?.get(node.leafId) ?? 0;
-            const bestNorm = normalizeExpressionTextRank(Math.max(nameRaw, msgRaw), leaf.textQuery.maxRank);
-            return bestNorm > 0 ? { state: 'true', rank: bestNorm } : EVAL_FALSE;
+            const msgNorm = normalizeExpressionTextRank(msgRaw, leaf.textQuery.maxRank);
+            const bestNorm = Math.max(nameNorm, msgNorm);
+            return bestNorm > 0 ? { state: 'true', rank: bestNorm, textRank: msgNorm } : EVAL_FALSE;
         }
 
         if (node.type === 'not') {
@@ -2245,6 +2280,7 @@ export function evaluateChatSearchExpression(rootExpr, ctx) {
         if (node.type === 'and') {
             let hasUnknown = false;
             let minRank = MAX_EXPR_RANK;
+            let minTextRank = Infinity;
             for (const child of node.children) {
                 const res = evalNode(child, inNegation);
                 if (res.state === 'false') {
@@ -2252,24 +2288,33 @@ export function evaluateChatSearchExpression(rootExpr, ctx) {
                 }
                 if (res.state === 'unknown') {
                     hasUnknown = true;
-                } else if (res.rank < minRank) {
-                    minRank = res.rank;
+                } else {
+                    if (res.rank < minRank) {
+                        minRank = res.rank;
+                    }
+                    if (res.textRank > 0 && res.textRank < minTextRank) {
+                        minTextRank = res.textRank;
+                    }
                 }
             }
-            return hasUnknown ? EVAL_UNKNOWN : { state: 'true', rank: minRank };
+            return hasUnknown ? EVAL_UNKNOWN : { state: 'true', rank: minRank, textRank: Number.isFinite(minTextRank) ? minTextRank : 0 };
         }
 
         if (node.type === 'or') {
             let hasUnknown = false;
             let bestRank = 0;
+            let bestTextRank = 0;
             for (const child of node.children) {
                 const res = evalNode(child, inNegation);
                 if (res.state === 'true') {
                     if (res.rank >= MAX_EXPR_RANK) {
-                        return EVAL_TRUE_MAX;
+                        return res;
                     }
                     if (res.rank > bestRank) {
                         bestRank = res.rank;
+                    }
+                    if (res.textRank > bestTextRank) {
+                        bestTextRank = res.textRank;
                     }
                 } else if (res.state === 'unknown') {
                     hasUnknown = true;
@@ -2278,7 +2323,7 @@ export function evaluateChatSearchExpression(rootExpr, ctx) {
             if (hasUnknown) {
                 return EVAL_UNKNOWN;
             }
-            return bestRank > 0 ? { state: 'true', rank: bestRank } : EVAL_FALSE;
+            return bestRank > 0 ? { state: 'true', rank: bestRank, textRank: bestTextRank } : EVAL_FALSE;
         }
 
         if (node.type === 'nor') {
