@@ -221,6 +221,11 @@ backups:
   common:
     # Number of backups to keep for each chat and settings file
     numberOfBackups: 50
+    # Gzip timestamped chat and settings backups from before this server run.
+    # Starts after startup maintenance and pauses one second between files.
+    # Replaces originals only after verification. Requires hard links. Restarts resume the scan.
+    # Independent of compression for new backups. Skips chats when backups.chat.enabled is false.
+    compressOldBackups: false
   settings:
     # Gzip-compress new settings backups. Identical consecutive backups are skipped.
     compress: true
