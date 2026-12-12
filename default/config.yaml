@@ -221,6 +221,9 @@ backups:
   common:
     # Number of backups to keep for each chat and settings file
     numberOfBackups: 50
+  settings:
+    # Gzip-compress new settings backups. Identical consecutive backups are skipped.
+    compress: true
   chat:
     # Enable automatic chat backups
     enabled: true

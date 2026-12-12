@@ -1,15 +1,18 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { promisify } from 'node:util';
+import zlib from 'node:zlib';
 import express from 'express';
 import mime from 'mime-types';
-import { getSettingsBackupFilePrefix } from './settings.js';
 import { CHAT_BACKUPS_PREFIX } from './chats.js';
 import { deleteChatBackup, deleteMergedChatBackupFile } from '../chat-backups.js';
-import { isCorruptMergedBackupsName, parseMergedBackupsName } from '../merged-chat-backups.js';
+import { ZLIB_CORRUPTION_CODES, isCorruptMergedBackupsName, parseMergedBackupsName } from '../merged-chat-backups.js';
+import { deleteSettingsBackup, isSettingsSnapshotName } from '../settings-backups.js';
 import { isPathUnderParent, tryParse } from '../util.js';
 import { SETTINGS_FILE } from '../constants.js';
 
+const gunzip = promisify(zlib.gunzip);
 const sha256 = str => crypto.createHash('sha256').update(str).digest('hex');
 
 /**
@@ -521,10 +524,9 @@ export class DataMaidService {
         const result = [];
 
         try {
-            const prefix = getSettingsBackupFilePrefix(this.handle);
             const backups = await fs.promises.readdir(this.directories.backups, { withFileTypes: true });
             for (const file of backups) {
-                if (file.isFile() && file.name.startsWith(prefix)) {
+                if (file.isFile() && isSettingsSnapshotName(file.name, this.handle)) {
                     result.push(path.join(this.directories.backups, file.name));
                 }
             }
@@ -770,6 +772,21 @@ router.get('/view', async (req, res) => {
         }
 
         const fileBuffer = await fs.promises.readFile(pathToFile);
+        const shouldDecompress = req.query.decompress === '1' || req.query.decompress === 'true';
+        if (shouldDecompress && (pathToFile.endsWith('.json.gz') || pathToFile.endsWith('.jsonl.gz'))) {
+            try {
+                const decompressed = await gunzip(fileBuffer);
+                const contentType = pathToFile.endsWith('.json.gz') ? 'application/json; charset=utf-8' : 'text/plain; charset=utf-8';
+                res.setHeader('Content-Type', contentType);
+                return res.send(decompressed);
+            } catch (error) {
+                if (ZLIB_CORRUPTION_CODES.has(error?.code)) {
+                    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+                    return res.status(400).send(`Failed to decompress gzip file: ${error.message}`);
+                }
+                throw error;
+            }
+        }
         const mimeType = mime.lookup(pathToFile) || 'text/plain';
         res.setHeader('Content-Type', mimeType);
         return res.send(fileBuffer);
@@ -840,6 +857,10 @@ router.post('/delete', async (req, res) => {
                     }
                     console.warn('[Data Maid] Could not delete chat backup:', baseName, error.message);
                 }
+                continue;
+            }
+            if (fileDir === backupsDir && isSettingsSnapshotName(baseName, req.user.profile.handle)) {
+                await deleteSettingsBackup(req.user.directories.backups, req.user.profile.handle, baseName);
                 continue;
             }
 

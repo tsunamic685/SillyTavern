@@ -278,11 +278,14 @@ class DataMaidDialog {
     /**
      * Constructs the URL for viewing an item by its hash.
      * @param {string} hash Hash of the item to view
+     * @param {object} [options] Optional query parameters
+     * @param {boolean} [options.decompress=false] Decompress gzipped text/JSON backups for inline preview
      * @returns {string} URL to view the item
      * @private
      */
-    getViewUrl(hash) {
-        return `/api/data-maid/view?hash=${encodeURIComponent(hash)}&token=${encodeURIComponent(this.token)}`;
+    getViewUrl(hash, { decompress = false } = {}) {
+        const suffix = decompress ? '&decompress=1' : '';
+        return `/api/data-maid/view?hash=${encodeURIComponent(hash)}&token=${encodeURIComponent(this.token)}${suffix}`;
     }
 
     /**
@@ -313,8 +316,8 @@ class DataMaidDialog {
      * @private
      */
     async view(prop, hash, name) {
-        const url = this.getViewUrl(hash);
         const isImage = ['images', 'avatarThumbnails', 'backgroundThumbnails'].includes(prop);
+        const url = this.getViewUrl(hash, { decompress: !isImage });
         const element = isImage
             ? await this.getViewElement(url, name)
             : await this.getTextViewElement(url);
