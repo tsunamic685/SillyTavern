@@ -4834,7 +4834,45 @@ h5 {
 }
 
 #select_chat_popup #select_chat_cross {
+    order: 3;
     margin-left: auto;
+}
+
+#select_chat_popup .select_chat_limit_control {
+    order: 2;
+    gap: 4px;
+    padding: 4px 7px;
+    cursor: pointer;
+}
+
+#select_chat_popup .select_chat_limit_label {
+    font-size: calc(var(--mainFontSize) * 0.9);
+    white-space: nowrap;
+}
+
+#select_chat_popup .select_chat_limit_select {
+    appearance: none;
+    -webkit-appearance: none;
+    background: transparent;
+    border: none;
+    color: inherit;
+    font: inherit;
+    padding: 0;
+    margin: 0;
+    width: auto;
+    min-width: 0;
+    cursor: pointer;
+    outline: none;
+}
+
+#select_chat_popup .select_chat_limit_chevron {
+    pointer-events: none;
+    opacity: 0.8;
+}
+
+#select_chat_popup .select_chat_limit_select option {
+    background-color: var(--SmartThemeBlurTintColor);
+    color: var(--SmartThemeBodyColor);
 }
 
 #select_chat_popup #select_chat_search {
@@ -5618,13 +5656,15 @@ h5 {
     margin-right: 0;
 }
 
-/* Crisp single-line child header & 1-line preview for grouped branches/checkpoints */
-.select_chat_tree_node.is-child-node #select_chat_name_wrapper {
+/* Crisp single-line header for grouped branches/checkpoints and compact flat rows */
+.select_chat_tree_node.is-child-node #select_chat_name_wrapper,
+#select_chat_div.compact-chat-rows .select_chat_tree.is-flat-view #select_chat_name_wrapper {
     flex-wrap: nowrap;
     gap: 8px;
 }
 
-.select_chat_tree_node.is-child-node #select_chat_name_wrapper > div:first-child {
+.select_chat_tree_node.is-child-node #select_chat_name_wrapper > div:first-child,
+#select_chat_div.compact-chat-rows .select_chat_tree.is-flat-view #select_chat_name_wrapper > div:first-child {
     flex: 1 1 auto;
     min-width: 0;
     flex-wrap: nowrap;
@@ -5632,13 +5672,15 @@ h5 {
     gap: 4px;
 }
 
-.select_chat_tree_node.is-child-node #select_chat_name_wrapper > div:last-child {
+.select_chat_tree_node.is-child-node #select_chat_name_wrapper > div:last-child,
+#select_chat_div.compact-chat-rows .select_chat_tree.is-flat-view #select_chat_name_wrapper > div:last-child {
     flex-shrink: 0;
     flex-wrap: nowrap;
     gap: 8px;
 }
 
-.select_chat_tree_node.is-child-node .select_chat_block_filename {
+.select_chat_tree_node.is-child-node .select_chat_block_filename,
+#select_chat_div.compact-chat-rows .select_chat_tree.is-flat-view .select_chat_block_filename {
     flex: 0 1 auto;
     min-width: 0;
     overflow: hidden;
@@ -5652,12 +5694,15 @@ h5 {
     max-width: 140px;
 }
 
-.select_chat_tree_node.is-child-node .renameChatButton {
+.select_chat_tree_node.is-child-node .renameChatButton,
+#select_chat_div.compact-chat-rows .select_chat_tree.is-flat-view .renameChatButton {
     flex-shrink: 0;
 }
 
 .select_chat_tree_node.is-child-node .select_chat_info,
-.select_chat_tree_node.is-child-node .select_chat_actions {
+.select_chat_tree_node.is-child-node .select_chat_actions,
+#select_chat_div.compact-chat-rows .select_chat_tree.is-flat-view .select_chat_info,
+#select_chat_div.compact-chat-rows .select_chat_tree.is-flat-view .select_chat_actions {
     flex-wrap: nowrap;
     flex-shrink: 0;
     white-space: nowrap;

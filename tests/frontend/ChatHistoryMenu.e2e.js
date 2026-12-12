@@ -206,6 +206,17 @@ test.describe('Chat history', () => {
         await expect(page.locator('#select_chat_div .select_chat_block')).toHaveCount(mockChats.length);
         await expect(page.locator('#select_chat_div .select_chat_block_filename').first()).toHaveText('Main Story - Branch #1 - Checkpoint #1');
 
+        // Compact mode in Flat view hides previews and keeps flat rows single-line
+        const flatCompactBtn = page.locator('#select_chat_div .select_chat_tree_compact_toggle');
+        const firstFlatPreview = page.locator('#select_chat_div .select_chat_tree.is-flat-view .select_chat_block_mes').first();
+        await expect(firstFlatPreview).toBeVisible();
+        await flatCompactBtn.click();
+        await expect(firstFlatPreview).toBeHidden();
+        const compactRowHeight = await page.locator('#select_chat_div .select_chat_tree.is-flat-view .select_chat_block').first().evaluate(el => el.getBoundingClientRect().height);
+        expect(compactRowHeight).toBeLessThan(40);
+        await flatCompactBtn.click();
+        await expect(firstFlatPreview).toBeVisible();
+
         await page.locator('#select_chat_div .select_chat_kind_filter_btn[data-kind-filter="all"]').click();
         await expect(page.locator('#select_chat_div .select_chat_tree')).not.toHaveClass(/is-flat-view/);
         await expect(page.locator('#select_chat_div .select_chat_tree_expand_all')).toBeVisible();
@@ -281,6 +292,8 @@ test.describe('Chat history', () => {
         await page.locator('#user-settings-button').click();
         const settingCheckbox = page.locator('#enhanced_chat_history');
         await expect(settingCheckbox).toBeVisible();
+        await expect(page.locator('label[for="enhanced_chat_history"]')).toContainText('Experimental');
+        await expect(page.locator('label[for="enhanced_chat_history"] .fa-flask')).toBeVisible();
         await expect(settingCheckbox).toBeChecked();
         await settingCheckbox.uncheck();
         await expect(settingCheckbox).not.toBeChecked();
