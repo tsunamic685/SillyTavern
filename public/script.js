@@ -10041,7 +10041,9 @@ export async function displayPastChats(hightlightNames = [], { onFirstRender = n
         }
     });
 
+    $('#select_chat_popup').removeClass('dragover');
     $('#select_chat_cross').off('.chatHistoryTree').on('click.chatHistoryTree', () => {
+        $('#select_chat_popup').removeClass('dragover');
         enhancedTreeState.cleanupObserver?.();
         activeChatHistoryView = null;
     });
@@ -15398,13 +15400,16 @@ jQuery(async function () {
         await processDroppedFiles(files);
     }, { noAnimation: true });
 
-    chatDragDropHandler = new DragAndDropHandler('#select_chat_popup', async (_, event) => {
+    chatDragDropHandler = new DragAndDropHandler('#select_chat_popup', async (files, event) => {
+        if (!files.length) {
+            return;
+        }
         const importFile = document.getElementById('chat_import_file');
         if (importFile instanceof HTMLInputElement) {
             importFile.files = event.originalEvent.dataTransfer.files;
             $(importFile).trigger('change');
         }
-    });
+    }, { noAnimation: true, filesOnly: true });
 
     $('#charListGridToggle').on('click', async () => {
         doCharListDisplaySwitch();

@@ -4840,14 +4840,9 @@ h5 {
 
 #select_chat_popup .select_chat_limit_control {
     order: 2;
-    gap: 4px;
+    gap: 5px;
     padding: 4px 7px;
     cursor: pointer;
-}
-
-#select_chat_popup .select_chat_limit_label {
-    font-size: calc(var(--mainFontSize) * 0.9);
-    white-space: nowrap;
 }
 
 #select_chat_popup .select_chat_limit_select {
