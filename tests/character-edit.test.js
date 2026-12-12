@@ -115,6 +115,17 @@ describe.each([false, true])('character edits (avatar upload: %s)', withUpload =
         expect(fs.existsSync(thumbnailPath)).toBe(!withUpload);
         expect(response.headers.get('Clear-Site-Data')).toBe(withUpload ? '"cache"' : null);
     });
+
+    test('skips Jimp PNG decoding when editing a PNG card without cropping', async () => {
+        const readSpy = jest.spyOn(Jimp, 'read');
+        const fromBufferSpy = jest.spyOn(Jimp, 'fromBuffer');
+
+        const response = await editCharacter(withUpload);
+
+        expect(response.status).toBe(200);
+        expect(readSpy).not.toHaveBeenCalled();
+        expect(fromBufferSpy).not.toHaveBeenCalled();
+    });
 });
 
 describe('character rename', () => {

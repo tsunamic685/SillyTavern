@@ -73,6 +73,7 @@ import { checkForNewContent } from './endpoints/content-manager.js';
 import { init as settingsInit } from './endpoints/settings.js';
 import { redirectDeprecatedEndpoints, ServerStartup, setupPrivateEndpoints } from './server-startup.js';
 import { diskCache } from './endpoints/characters.js';
+import { disposeChatInfoDiskCache, initChatInfoDiskCache } from './endpoints/chats.js';
 import { scheduleChatBackupMaintenance, setChatBackupsExiting, waitForChatBackups } from './chat-backups.js';
 import { migrateFlatSecrets } from './endpoints/secrets.js';
 import { migrateGroupChatsMetadataFormat } from './endpoints/groups.js';
@@ -304,6 +305,7 @@ async function preSetupTasks() {
     await migrateGroupChatsMetadataFormat(directories);
     await checkForNewContent(directories);
     await diskCache.verify(directories);
+    await initChatInfoDiskCache();
     migrateFlatSecrets(directories);
     cleanUploads();
     migrateAccessLog();
@@ -326,6 +328,7 @@ async function preSetupTasks() {
             await cleanupPlugins();
         }
         diskCache.dispose();
+        await disposeChatInfoDiskCache();
         // Backups are written in the background
         await Promise.race([waitForChatBackups(), new Promise(resolve => setTimeout(resolve, 3000))]);
         setWindowTitle(consoleTitle);
