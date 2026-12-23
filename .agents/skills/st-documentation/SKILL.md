@@ -5,6 +5,8 @@ description: Update the SillyTavern documentation site (the SillyTavern-Docs rep
 
 # SillyTavern documentation
 
+Changes that only this fork has go into its [wiki](https://github.com/tsunamic685/SillyTavern/wiki), not on this site. The rest of this skill is about upstream's documentation, for work the person explicitly wants there.
+
 The site [docs.sillytavern.app](https://docs.sillytavern.app/) is built from [SillyTavern-Docs](https://github.com/SillyTavern/SillyTavern-Docs) with Retype. It is a separate repository, so docs are a separate pull request. Its target branch is `main`.
 
 ## When docs are needed

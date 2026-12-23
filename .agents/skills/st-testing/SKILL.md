@@ -88,8 +88,6 @@ The helper file really is spelled `frontent-test-utils.js`.
 - A change in styling or a label does not need one.
 - Do not add tests for the sake of the number, and do not rework the test setup on the side.
 
-Tests of any kind do not count towards the size limit of a pull request.
-
 ## Report
 
 Say which commands you ran and what came out. If browser tests were not run, or something failed before your change as well, write that down.

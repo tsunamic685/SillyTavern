@@ -1,6 +1,6 @@
 # Backend guide
 
-For the Node.js server: `src/`, `server.js`, `plugins.js` and `default/config.yaml`. Read the [root guide](../AGENTS.md) first.
+For the Node.js server: `src/`, `server.js`, `plugins.js` and `default/config.yaml`. Read the [root guide](../AGENTS.md) first. This fork differs from upstream on purpose; its [review guidelines](../AGENTS.md#review-guidelines) and [compatibility rules](../AGENTS.md#compatibility) apply here too.
 
 It is an Express 4 app in plain ES modules, running on Node.js 20 and newer, on Windows, Linux, macOS, Android (Termux) and Docker.
 
@@ -21,7 +21,7 @@ It is an Express 4 app in plain ES modules, running on Node.js 20 and newer, on 
 ## Routes
 
 - Add routes to the router of the matching file in `endpoints/`. Almost all are `POST` with a JSON body.
-- A route is public API. Extensions and scripts call it. Keep the path, the request fields and the response shape. If a route has to move, add a redirect in `redirectDeprecatedEndpoints()`.
+- Extensions and scripts call routes too. Change a path, request field or response shape only on purpose, and say so in the pull request. Adding optional fields is always fine.
 - Check the input and answer `400` for bad requests. Log the cause on the server, and send the client no stack traces or file paths.
 - Send a response on every path, exactly once. For streams, stop the upstream request when the client disconnects.
 - Do not parse provider answers differently in the interface. Where you can, turn them into one common field on one side.
@@ -47,7 +47,7 @@ For provider and generation code, also read [st-generation](../.agents/skills/st
 
 ## Configuration
 
-New options go into `default/config.yaml` with a comment and a default that keeps the current behaviour. Read them with `getConfigValue(key, default, type)`. To rename one, add it to `keyMigrationMap` in `config-init.js`. The options are documented in `Administration/config-yaml.md` in the docs repository.
+New options go into `default/config.yaml` with a comment and a sensible default. Name it in the pull request if the default changes the current behaviour. Read them with `getConfigValue(key, default, type)`. To rename one, add it to `keyMigrationMap` in `config-init.js`. Options that only this fork has are documented in its wiki.
 
 ## Security
 
@@ -57,7 +57,7 @@ New options go into `default/config.yaml` with a comment and a default that keep
 
 ## Dependencies
 
-Check Node.js itself, `util.js` and the installed packages first. A new package needs a reason and an issue. No native modules that have to compile, because they break installs on phones and Windows.
+Check Node.js itself, `util.js` and the installed packages first. A new package needs a reason. No native modules that have to compile, because they break installs on phones and Windows.
 
 ## Server plugin or core?
 

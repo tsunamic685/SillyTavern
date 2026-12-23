@@ -7,7 +7,7 @@ description: Work with SillyTavern macros, the {{...}} placeholders in prompts, 
 
 ## Before you change the macro system
 
-The macro system follows one plan, kept by its maintainer, and the parts depend on each other. New syntax, new flags, changes to evaluation, and new core macros need an agreed issue before any code. Describe the problem and an example of what you would like to write.
+The parts of the macro system depend on each other. Agree on new syntax, new flags and changes to evaluation with the person you work for before you write code. Describe the problem and an example of what you would like to write. New core macros are fine in this fork.
 
 You do not need to ask for:
 

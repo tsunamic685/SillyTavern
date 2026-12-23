@@ -1,6 +1,6 @@
 # Frontend guide
 
-For everything the browser runs. Read the [root guide](../AGENTS.md) first. Built-in extensions have [their own guide](scripts/extensions/AGENTS.md).
+For everything the browser runs. Read the [root guide](../AGENTS.md) first. This fork differs from upstream on purpose; its [review guidelines](../AGENTS.md#review-guidelines) and [compatibility rules](../AGENTS.md#compatibility) apply here too. Built-in extensions have [their own guide](scripts/extensions/AGENTS.md).
 
 The frontend is plain ES modules with jQuery. There is no framework and no build step for our own code. Do not add one.
 
@@ -54,7 +54,7 @@ A message shows one swipe at a time. The visible swipe exists twice: on the mess
 
 ## `Generate()`
 
-`Generate()` in `script.js` is more than 1300 lines and runs every kind of generation for every API. It is fragile. Read [st-generation](../.agents/skills/st-generation/SKILL.md) before touching it, keep your change as small as you can, and prefer an existing event or a separate function that it calls.
+`Generate()` in `script.js` is more than 1300 lines and runs every kind of generation for every API. It is fragile. Read [st-generation](../.agents/skills/st-generation/SKILL.md) before touching it. Moving parts of it into separate, tested functions is welcome.
 
 ## Events
 
@@ -98,13 +98,13 @@ Before you add a toggle, ask whether a good default, or a slash command for the 
 A new feature in the interface should also answer:
 
 - Can STscript do it? See [st-stscript](../.agents/skills/st-stscript/SKILL.md).
-- Would a macro be useful for its state? Ask about it in the issue; see [st-macros](../.agents/skills/st-macros/SKILL.md).
+- Would a macro be useful for its state? See [st-macros](../.agents/skills/st-macros/SKILL.md).
 - Does an extension need an event or a context function?
 
-New context functions go into a named group, like `chatInput` or `swipe` in `scripts/st-context.js`, and not directly onto the context. Export only what others need. Once it is in, it stays.
+New context functions go into a named group, like `chatInput` or `swipe` in `scripts/st-context.js`, and not directly onto the context. Export only what others need.
 
 ## Speed
 
 Chats have thousands of messages, World Info books thousands of entries, and users run hundreds of regex scripts. Do not add work for every message, entry or streamed token without testing it at that size. Avoid repeated DOM queries and forced layout in loops, and use the debounced save functions.
 
-Regex scripts run through `getRegexedString()` in `scripts/extensions/regex/engine.js`, at display, in prompts, on edits, on World Info and on reasoning. Changing when it runs, its order, or its input breaks setups people have built over years. Treat that as a breaking change.
+Regex scripts run through `getRegexedString()` in `scripts/extensions/regex/engine.js`, at display, in prompts, on edits, on World Info and on reasoning. Changing when it runs, its order, or its input can break setups people have built over years. Do it only on purpose, and say so in the pull request.
