@@ -26,6 +26,11 @@ export const CHARACTER_FILTER_STATES = {
 };
 
 /**
+ * Types of which only one item can be active at a time. A required item makes the "one of" items of its type redundant.
+ */
+export const CHARACTER_FILTER_SINGLETON_TYPES = [CHARACTER_FILTER_TYPES.CHARACTER, CHARACTER_FILTER_TYPES.PERSONA];
+
+/**
  * One item of an entry's character filter.
  * @typedef {object} CharacterFilterItem
  * @property {string} type One of CHARACTER_FILTER_TYPES
@@ -241,8 +246,9 @@ export function evaluateCharacterFilter(filter, { character = '', tags = [], per
         }
     };
 
-    const oneOfItems = filter.filter(item => item.state === CHARACTER_FILTER_STATES.ONE_OF);
     const requiredItems = filter.filter(item => item.state === CHARACTER_FILTER_STATES.REQUIRED);
+    const isRedundant = (item) => CHARACTER_FILTER_SINGLETON_TYPES.includes(item.type) && requiredItems.some(required => required.type === item.type);
+    const oneOfItems = filter.filter(item => item.state === CHARACTER_FILTER_STATES.ONE_OF && !isRedundant(item));
     const excludedItems = filter.filter(item => item.state === CHARACTER_FILTER_STATES.EXCLUDED);
 
     if (excludedItems.some(matchesItem)) {

@@ -409,7 +409,9 @@ function getProfileAdditionalParameters(profile) {
     if (!saved.trim()) return { additional_parameters: {} };
     try {
         const parsed = JSON.parse(saved);
-        return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? { additional_parameters: parsed } : {};
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+        const expanded = Object.entries(parsed).map(([field, value]) => [field, typeof value === 'string' ? substituteParams(value) : value]);
+        return { additional_parameters: Object.fromEntries(expanded) };
     } catch {
         return {};
     }

@@ -23,7 +23,7 @@ import { renderTemplateAsync } from './templates.js';
 import { t } from './i18n.js';
 import { accountStorage } from './util/AccountStorage.js';
 import { getOrCreatePersonaDescriptor, setPersonaDescription, user_avatar } from './personas.js';
-import { CHARACTER_FILTER_STATES, CHARACTER_FILTER_TYPES, dropLastCharacterFilterGroup, evaluateCharacterFilter, isCharacterFilterExcluding, migrateCharacterFilter, setLegacyCharacterFilterExclude, setLegacyCharacterFilterItems } from './world-info-character-filter.js';
+import { CHARACTER_FILTER_SINGLETON_TYPES, CHARACTER_FILTER_STATES, CHARACTER_FILTER_TYPES, dropLastCharacterFilterGroup, evaluateCharacterFilter, isCharacterFilterExcluding, migrateCharacterFilter, setLegacyCharacterFilterExclude, setLegacyCharacterFilterItems } from './world-info-character-filter.js';
 
 export const world_info_insertion_strategy = {
     evenly: 0,
@@ -3201,9 +3201,6 @@ const CHARACTER_FILTER_STATE_INDICATORS = {
     [CHARACTER_FILTER_STATES.REQUIRED]: { icon: '✓', cls: 'cf_state_required' },
     [CHARACTER_FILTER_STATES.EXCLUDED]: { icon: '✗', cls: 'cf_state_excluded' },
 };
-
-/** Types of which only one item can be active at a time, so that a required item makes the others redundant */
-const CHARACTER_FILTER_SINGLETON_TYPES = [CHARACTER_FILTER_TYPES.CHARACTER, CHARACTER_FILTER_TYPES.PERSONA];
 
 /**
  * Helper to initialize character filter select2 with custom templates.

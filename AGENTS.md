@@ -37,6 +37,7 @@ Do **not** report, or ask to revert, any of these on their own:
 - An internal function, export, id or class that was renamed, moved or removed, when everything in this repository that used it was updated.
 - Refactored or removed old code that behaves the same, or the size of a pull request.
 - A missing issue, upstream discussion or documentation pull request.
+- In a merge from upstream: upstream's own text without translation markers.
 
 **Do** report:
 

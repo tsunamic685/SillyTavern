@@ -146,6 +146,15 @@ describe('evaluateCharacterFilter', () => {
         expect(evaluateCharacterFilter([item(CHARACTER, 'Alice', REQUIRED), item(TAG, 't9', REQUIRED)], current)).toEqual({ pass: false, reason: 'required item not matched' });
     });
 
+    test('a required character or persona makes the "one of" items of its type redundant', () => {
+        const filter = [item(CHARACTER, 'Alice', REQUIRED), item(CHARACTER, 'Bob', ONE_OF)];
+        expect(evaluateCharacterFilter(filter, current).pass).toBe(true);
+        expect(evaluateCharacterFilter(filter, { ...current, character: 'Bob' }).pass).toBe(false);
+        // Items of other types still count
+        expect(evaluateCharacterFilter([...filter, item(TAG, 't9', ONE_OF)], current).pass).toBe(false);
+        expect(evaluateCharacterFilter([item(TAG, 't1', REQUIRED), item(TAG, 't9', ONE_OF)], current).pass).toBe(false);
+    });
+
     test('an excluded match wins over everything else', () => {
         const filter = [item(CHARACTER, 'Alice', REQUIRED), item(TAG, 't1', ONE_OF), item(PERSONA, 'me.png', EXCLUDED)];
         expect(evaluateCharacterFilter(filter, current)).toEqual({ pass: false, reason: 'excluded item matched' });
