@@ -1,5 +1,5 @@
 import { describe, expect, test } from '@jest/globals';
-import { CHARACTER_FILTER_STATES, CHARACTER_FILTER_TYPES, evaluateCharacterFilter, migrateCharacterFilter } from '../public/scripts/world-info-character-filter.js';
+import { CHARACTER_FILTER_STATES, CHARACTER_FILTER_TYPES, dropLastCharacterFilterGroup, evaluateCharacterFilter, isCharacterFilterExcluding, migrateCharacterFilter, setLegacyCharacterFilterExclude, setLegacyCharacterFilterItems } from '../public/scripts/world-info-character-filter.js';
 
 const { ONE_OF, REQUIRED, EXCLUDED } = CHARACTER_FILTER_STATES;
 const { CHARACTER, TAG, PERSONA } = CHARACTER_FILTER_TYPES;
@@ -8,13 +8,13 @@ const item = (type, name, state) => ({ type, name, state });
 describe('migrateCharacterFilter', () => {
     test('legacy include list of names keeps "any of these characters"', () => {
         const entry = { uid: 1, characterFilter: { isExclude: false, names: ['Alice', 'Bob'], tags: [] } };
-        expect(migrateCharacterFilter(entry)).toBe(true);
+        migrateCharacterFilter(entry);
         expect(entry.characterFilter).toEqual([item(CHARACTER, 'Alice', ONE_OF), item(CHARACTER, 'Bob', ONE_OF)]);
     });
 
     test('legacy exclude list turns every name and tag into an excluded item', () => {
         const entry = { uid: 2, characterFilter: { isExclude: true, names: ['Alice'], tags: ['t1'] } };
-        expect(migrateCharacterFilter(entry)).toBe(true);
+        migrateCharacterFilter(entry);
         expect(entry.characterFilter).toEqual([item(CHARACTER, 'Alice', EXCLUDED), item(TAG, 't1', EXCLUDED)]);
     });
 
@@ -28,9 +28,25 @@ describe('migrateCharacterFilter', () => {
         expect(evaluateCharacterFilter(entry.characterFilter, { character: 'Carol', tags: ['t1'] }).pass).toBe(false);
     });
 
+    test('legacy names plus tags need one of the names and one of the tags, however many there are', () => {
+        for (const names of [['Alice'], ['Alice', 'Bob']]) {
+            for (const tags of [['t1'], ['t1', 't2']]) {
+                const entry = { uid: 7, characterFilter: { isExclude: false, names, tags } };
+                migrateCharacterFilter(entry);
+                for (const character of ['Alice', 'Bob', 'Carol']) {
+                    for (const currentTags of [[], ['t1'], ['t2'], ['t1', 't2'], ['t3']]) {
+                        const pass = names.includes(character) && tags.some(tag => currentTags.includes(tag));
+                        const result = evaluateCharacterFilter(entry.characterFilter, { character, tags: currentTags });
+                        expect({ names, tags, character, currentTags, pass: result.pass }).toEqual({ names, tags, character, currentTags, pass });
+                    }
+                }
+            }
+        }
+    });
+
     test('a missing filter becomes an empty one, and the intermediate boolean format gets a state', () => {
         const none = { uid: 4 };
-        expect(migrateCharacterFilter(none)).toBe(true);
+        migrateCharacterFilter(none);
         expect(none.characterFilter).toEqual([]);
 
         const intermediate = { uid: 5, characterFilter: [{ type: CHARACTER, name: 'Alice', exclude: true }, { type: TAG, name: 't1' }] };
@@ -41,8 +57,74 @@ describe('migrateCharacterFilter', () => {
     test('an entry already in the current format is left alone', () => {
         const filter = [item(PERSONA, 'me.png', REQUIRED)];
         const entry = { uid: 6, characterFilter: structuredClone(filter) };
-        expect(migrateCharacterFilter(entry)).toBe(false);
+        migrateCharacterFilter(entry);
         expect(entry.characterFilter).toEqual(filter);
+    });
+});
+
+describe('legacy slash command fields', () => {
+    const passes = (entry, character, tags = []) => evaluateCharacterFilter(entry.characterFilter, { character, tags }).pass;
+
+    test('new names and tags of an excluding filter are excluded', () => {
+        const entry = { characterFilter: [item(CHARACTER, 'Alice', EXCLUDED)] };
+        setLegacyCharacterFilterItems(entry, CHARACTER, ['Bob']);
+        setLegacyCharacterFilterItems(entry, TAG, ['t1']);
+        expect(entry).toEqual({ characterFilter: [item(CHARACTER, 'Bob', EXCLUDED), item(TAG, 't1', EXCLUDED)] });
+    });
+
+    test('exclude is remembered while the filter is empty', () => {
+        const entry = { characterFilter: [] };
+        setLegacyCharacterFilterExclude(entry, true);
+        expect(isCharacterFilterExcluding(entry)).toBe(true);
+        setLegacyCharacterFilterItems(entry, CHARACTER, ['Alice']);
+        expect(entry).toEqual({ characterFilter: [item(CHARACTER, 'Alice', EXCLUDED)] });
+
+        setLegacyCharacterFilterItems(entry, CHARACTER, []);
+        expect(isCharacterFilterExcluding(entry)).toBe(true);
+        setLegacyCharacterFilterExclude(entry, false);
+        expect(entry).toEqual({ characterFilter: [] });
+        expect(isCharacterFilterExcluding(entry)).toBe(false);
+    });
+
+    test('names and tags must both match, in whichever order they are set', () => {
+        const names = { [CHARACTER]: ['Alice', 'Bob'], [TAG]: ['t1', 't2'] };
+        for (const order of [[CHARACTER, TAG], [TAG, CHARACTER]]) {
+            const entry = { characterFilter: [] };
+            order.forEach(type => setLegacyCharacterFilterItems(entry, type, names[type]));
+            expect(passes(entry, 'Bob', ['t2'])).toBe(true);
+            expect(passes(entry, 'Bob')).toBe(false);
+            expect(passes(entry, 'Carol', ['t2'])).toBe(false);
+        }
+    });
+
+    test('tags that are alternatives to other items stay so', () => {
+        const entry = { characterFilter: [item(CHARACTER, 'Alice', ONE_OF), item(TAG, 't1', ONE_OF)] };
+        const before = structuredClone(entry);
+        setLegacyCharacterFilterExclude(entry, false);
+        expect(entry).toEqual(before);
+        setLegacyCharacterFilterItems(entry, CHARACTER, ['Bob']);
+        expect(passes(entry, 'Bob')).toBe(true);
+        expect(passes(entry, 'Carol', ['t1'])).toBe(true);
+    });
+
+    test('a group is dropped only when nothing else is left', () => {
+        const tag = { ...item(TAG, 't1', ONE_OF), group: 'tag' };
+        const mixed = [item(CHARACTER, 'Alice', ONE_OF), { ...tag }];
+        dropLastCharacterFilterGroup(mixed);
+        expect(mixed[1]).toEqual(tag);
+
+        const entry = { characterFilter: mixed };
+        setLegacyCharacterFilterItems(entry, CHARACTER, []);
+        expect(entry.characterFilter).toEqual([item(TAG, 't1', ONE_OF)]);
+    });
+
+    test('items of other types keep their state, and turning exclude off keeps required items', () => {
+        const entry = { characterFilter: [item(PERSONA, 'me.png', REQUIRED), item(TAG, 't1', EXCLUDED)] };
+        setLegacyCharacterFilterItems(entry, CHARACTER, ['Alice']);
+        expect(entry.characterFilter).toEqual([item(PERSONA, 'me.png', REQUIRED), item(TAG, 't1', EXCLUDED), item(CHARACTER, 'Alice', ONE_OF)]);
+        setLegacyCharacterFilterExclude(entry, false);
+        expect(entry.characterFilter[0].state).toBe(REQUIRED);
+        expect(entry.characterFilter[1].state).toBe(ONE_OF);
     });
 });
 

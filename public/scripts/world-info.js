@@ -1,7 +1,7 @@
 import { Fuse } from '../lib.js';
 
 import { saveSettings, substituteParams, getRequestHeaders, chat_metadata, this_chid, characters, saveCharacterDebounced, menu_type, eventSource, event_types, getExtensionPromptByName, saveMetadata, getCurrentChatId, extension_prompt_roles, create_save, createOrEditCharacter, name1, getOneCharacter, select_selected_character } from '../script.js';
-import { download, debounce, initScrollHeight, resetScrollHeight, parseJsonFile, extractDataFromPng, getFileBuffer, getCharaFilename, getSortableDelay, escapeRegex, PAGINATION_TEMPLATE, navigation_option, waitUntilCondition, isTrueBoolean, setValueByPath, flashHighlight, select2ModifyOptions, getSelect2OptionId, dynamicSelect2DataViaAjax, highlightRegex, select2ChoiceClickSubscribe, isFalseBoolean, getSanitizedFilename, checkOverwriteExistingData, getStringHash, parseStringArray, cancelDebounce, findChar, onlyUnique, equalsIgnoreCaseAndAccents, uuidv4, normalizeArray, getUniqueName, logSlashCommandWarn, addLongPressEvent, escapeHtml, setInfoBlock, clearInfoBlock } from './utils.js';
+import { download, debounce, initScrollHeight, resetScrollHeight, parseJsonFile, extractDataFromPng, getFileBuffer, getCharaFilename, getSortableDelay, escapeRegex, PAGINATION_TEMPLATE, navigation_option, waitUntilCondition, isTrueBoolean, setValueByPath, flashHighlight, select2ModifyOptions, getSelect2OptionId, dynamicSelect2DataViaAjax, highlightRegex, select2ChoiceClickSubscribe, isFalseBoolean, getSanitizedFilename, checkOverwriteExistingData, getStringHash, parseStringArray, findChar, onlyUnique, equalsIgnoreCaseAndAccents, uuidv4, normalizeArray, getUniqueName, logSlashCommandWarn, addLongPressEvent, escapeHtml, setInfoBlock, clearInfoBlock } from './utils.js';
 import { extension_settings, getContext } from './extensions.js';
 import { NOTE_MODULE_NAME, metadata_keys, shouldWIAddPrompt } from './authors-note.js';
 import { isMobile } from './RossAscends-mods.js';
@@ -23,7 +23,7 @@ import { renderTemplateAsync } from './templates.js';
 import { t } from './i18n.js';
 import { accountStorage } from './util/AccountStorage.js';
 import { getOrCreatePersonaDescriptor, setPersonaDescription, user_avatar } from './personas.js';
-import { CHARACTER_FILTER_STATES, CHARACTER_FILTER_TYPES, evaluateCharacterFilter, migrateCharacterFilter } from './world-info-character-filter.js';
+import { CHARACTER_FILTER_STATES, CHARACTER_FILTER_TYPES, dropLastCharacterFilterGroup, evaluateCharacterFilter, isCharacterFilterExcluding, migrateCharacterFilter, setLegacyCharacterFilterExclude, setLegacyCharacterFilterItems } from './world-info-character-filter.js';
 
 export const world_info_insertion_strategy = {
     evenly: 0,
@@ -90,7 +90,34 @@ export let world_info_use_group_scoring = false;
 export let world_info_character_strategy = world_info_insertion_strategy.character_first;
 export let world_info_budget_cap = 0;
 export let world_info_max_recursion_steps = 0;
-const saveWorldDebounced = debounce(async (name, data) => await _save(name, data), debounce_timeout.relaxed);
+/**
+ * Saves that wait for more edits. Every book has its own, so that saving one never drops the edits of another.
+ * @type {Map<string, {timer: ReturnType<typeof setTimeout>, data: any}>}
+ */
+const pendingWorldSaves = new Map();
+
+/**
+ * Saves a book after a delay that starts again with every call for the same book.
+ * @param {string} name Name of the book
+ * @param {any} data Data of the book
+ */
+function saveWorldDebounced(name, data) {
+    cancelPendingWorldSave(name);
+    const timer = setTimeout(() => _save(name, data), debounce_timeout.relaxed);
+    pendingWorldSaves.set(name, { timer, data });
+}
+
+/**
+ * Cancels the waiting save of a book.
+ * @param {string} name Name of the book
+ * @returns {any} Data that was waiting to be saved, if any
+ */
+function cancelPendingWorldSave(name) {
+    const pending = pendingWorldSaves.get(name);
+    clearTimeout(pending?.timer);
+    pendingWorldSaves.delete(name);
+    return pending?.data;
+}
 const saveSettingsDebounced = debounce(() => {
     Object.assign(world_info, { globalSelect: selected_world_info });
     saveSettings();
@@ -1344,8 +1371,7 @@ function registerWorldInfoSlashCommands() {
                 break;
             case 'characterFilterExclude':
                 toastr.warning(t`[WI] characterFilterExclude is deprecated. Use characterFilter instead.`);
-                // Return true if all items are excluded (backwards compat approximation)
-                fieldValue = filterItems.length > 0 && filterItems.every(f => f.state === CHARACTER_FILTER_STATES.EXCLUDED);
+                fieldValue = isCharacterFilterExcluding({ ...entry, characterFilter: filterItems });
                 break;
             default:
                 fieldValue = entry[field] ?? newWorldInfoEntryDefinition[field]?.default;
@@ -1435,8 +1461,8 @@ function registerWorldInfoSlashCommands() {
             return '';
         }
 
-        // Init a default value for the field if it does not exist
-        if (!Object.hasOwn(entry, field)) {
+        // Init a default value for the field if it does not exist. Deprecated fields are stored in another one
+        if (!Object.hasOwn(entry, field) && !newWorldInfoEntryDefinition[field].deprecated) {
             entry[field] = newWorldInfoEntryDefinition[field].default;
         }
 
@@ -1465,6 +1491,7 @@ function registerWorldInfoSlashCommands() {
                     toastr.warning(t`characterFilter must be valid JSON`);
                     return '';
                 }
+                delete entry.characterFilterExclude;
                 warnCharacterFilterSingletonConflicts(entry.characterFilter);
                 setWIOriginalDataValue(data, uid, 'character_filter', entry.characterFilter);
                 break;
@@ -1477,11 +1504,7 @@ function registerWorldInfoSlashCommands() {
                     .map((name) => getCharaFilename(null, { manualAvatarKey: findChar({ name, allowAvatar: true, preferCurrentChar: false, quiet: true })?.avatar }))
                     .filter(Boolean)
                     .filter(onlyUnique);
-                // Remove existing character items, then add new ones with default oneOf state
-                entry.characterFilter = entry.characterFilter.filter(f => f.type !== CHARACTER_FILTER_TYPES.CHARACTER);
-                for (const charName of resolvedNames) {
-                    entry.characterFilter.push({ type: CHARACTER_FILTER_TYPES.CHARACTER, name: charName, state: CHARACTER_FILTER_STATES.ONE_OF });
-                }
+                setLegacyCharacterFilterItems(entry, CHARACTER_FILTER_TYPES.CHARACTER, resolvedNames);
                 setWIOriginalDataValue(data, uid, 'character_filter', entry.characterFilter);
                 break;
             }
@@ -1490,23 +1513,14 @@ function registerWorldInfoSlashCommands() {
                 ensureCharacterFilterArray(entry);
                 tagNames = parseStringArray(value);
                 const tagIds = tags.filter((tag) => tagNames.includes(tag.name)).map((tag) => tag.id);
-                // Remove existing tag items, then add new ones with default oneOf state
-                entry.characterFilter = entry.characterFilter.filter(f => f.type !== CHARACTER_FILTER_TYPES.TAG);
-                for (const tagId of tagIds) {
-                    entry.characterFilter.push({ type: CHARACTER_FILTER_TYPES.TAG, name: tagId, state: CHARACTER_FILTER_STATES.ONE_OF });
-                }
+                setLegacyCharacterFilterItems(entry, CHARACTER_FILTER_TYPES.TAG, tagIds);
                 setWIOriginalDataValue(data, uid, 'character_filter', entry.characterFilter);
                 break;
             }
             case 'characterFilterExclude': {
                 toastr.warning(t`[WI] characterFilterExclude is deprecated. Use characterFilter instead.`);
                 ensureCharacterFilterArray(entry);
-                const excludeValue = isTrueBoolean(value);
-                // Set state on all existing filter items (backwards compat: global toggle)
-                const targetState = excludeValue ? CHARACTER_FILTER_STATES.EXCLUDED : CHARACTER_FILTER_STATES.ONE_OF;
-                for (const item of entry.characterFilter) {
-                    item.state = targetState;
-                }
+                setLegacyCharacterFilterExclude(entry, isTrueBoolean(value));
                 setWIOriginalDataValue(data, uid, 'character_filter', entry.characterFilter);
                 break;
             }
@@ -2138,7 +2152,7 @@ export async function loadWorldInfo(name) {
 
     if (response.ok) {
         const data = await response.json();
-        migrateWorldInfoData(name, data);
+        migrateWorldInfoData(data);
         worldInfoCache.set(name, data);
         return data;
     }
@@ -2218,25 +2232,12 @@ function addMissingWorldInfoFields(data) {
 }
 
 /**
- * Adds missing fields to WI entries that are present in the entry template, but not in the data.
- * Additionally verify that array/object fields are of the expected type.
- * @param {string} name - The name of the world to migrate
- * @param {any[]} data WI entries
+ * Converts entries from older formats after loading a book.
+ * The result is not saved here. The file keeps its format until the next edit.
+ * @param {{entries?: Record<string, object>}} data Data of the book
  */
-function migrateWorldInfoData(name, data) {
-    let migrated = false;
-
-    // Migrate characterFilter format for all entries on load
-    if (data?.entries) {
-        for (const entry of Object.values(data.entries)) {
-            if (migrateCharacterFilter(entry))
-                migrated = true;
-        }
-    }
-
-    if (migrated) {
-        saveWorldInfo(name, data);
-    }
+function migrateWorldInfoData(data) {
+    Object.values(data?.entries ?? {}).forEach(migrateCharacterFilter);
 }
 
 /**
@@ -3201,6 +3202,9 @@ const CHARACTER_FILTER_STATE_INDICATORS = {
     [CHARACTER_FILTER_STATES.EXCLUDED]: { icon: '✗', cls: 'cf_state_excluded' },
 };
 
+/** Types of which only one item can be active at a time, so that a required item makes the others redundant */
+const CHARACTER_FILTER_SINGLETON_TYPES = [CHARACTER_FILTER_TYPES.CHARACTER, CHARACTER_FILTER_TYPES.PERSONA];
+
 /**
  * Helper to initialize character filter select2 with custom templates.
  * @param {JQuery<HTMLElement>} characterFilter - The select element for character filter.
@@ -3254,6 +3258,9 @@ function initCharacterFilterSelect2Helper(characterFilter, wiData) {
             templateResult,
             templateSelection,
         });
+    } else {
+        // The native select has no selected items to click, so their states get buttons below it
+        characterFilter.after('<div class="character_filter_states flex-container flexFlowColumn flexNoGap"></div>');
     }
 }
 
@@ -3355,7 +3362,7 @@ function handleCharacterFilterChangeHelper({ characterFilter, data, entry, name 
             data.entries[uid].characterFilter = [];
         } else {
             const existingFilter = Array.isArray(data.entries[uid].characterFilter) ? data.entries[uid].characterFilter : [];
-            /** @type {Array<{type: string, name: string, state: string}>} */
+            /** @type {import('./world-info-character-filter.js').CharacterFilterItem[]} */
             const newFilter = [];
 
             selected.each((_, el) => {
@@ -3364,15 +3371,20 @@ function handleCharacterFilterChangeHelper({ characterFilter, data, entry, name 
                 const itemName = el.value;
                 // Preserve filter state from existing filter
                 const existing = existingFilter.find(f => f.type === type && f.name === itemName);
+                // A new item joins the group that the other items of its type are in
+                const group = (existing ?? existingFilter.find(f => f.type === type && f.group))?.group;
                 newFilter.push({
                     type,
                     name: itemName,
                     state: existing?.state ?? CHARACTER_FILTER_STATES.ONE_OF,
+                    ...(group ? { group } : {}),
                 });
             });
 
+            dropLastCharacterFilterGroup(newFilter);
             data.entries[uid].characterFilter = newFilter;
         }
+        delete data.entries[uid].characterFilterExclude;
         setWIOriginalDataValue(data, uid, 'character_filter', data.entries[uid].characterFilter);
         await saveWorldInfo(name, data);
         // Update visual state indicators after select2 re-renders
@@ -3386,8 +3398,7 @@ function handleCharacterFilterChangeHelper({ characterFilter, data, entry, name 
  * @param {Array<{type: string, name: string, state: string}>} filterItems - The character filter array.
  */
 function warnCharacterFilterSingletonConflicts(filterItems) {
-    const SINGLETON_TYPES = [CHARACTER_FILTER_TYPES.CHARACTER, CHARACTER_FILTER_TYPES.PERSONA];
-    for (const type of SINGLETON_TYPES) {
+    for (const type of CHARACTER_FILTER_SINGLETON_TYPES) {
         const requiredCount = filterItems.filter(f => f.type === type && f.state === CHARACTER_FILTER_STATES.REQUIRED).length;
         if (requiredCount > 1) {
             toastr.warning(t`Only one ${type} can be active at a time. Multiple required ${type}s will make this filter impossible to match.`);
@@ -3417,9 +3428,68 @@ function getFilterItemForChoice(filterItems, element) {
 }
 
 /**
- * Updates the visual filter state styling on rendered select2 choice elements.
+ * Switches a filter item to the next state: one of → required → excluded → one of.
+ * @param {import('./world-info-character-filter.js').CharacterFilterItem[]} filter - The character filter array.
+ * @param {import('./world-info-character-filter.js').CharacterFilterItem} item - The item of the filter to change.
+ */
+function cycleCharacterFilterState(filter, item) {
+    const nextIndex = (CHARACTER_FILTER_STATE_CYCLE.indexOf(item.state) + 1) % CHARACTER_FILTER_STATE_CYCLE.length;
+    const newState = CHARACTER_FILTER_STATE_CYCLE[nextIndex];
+
+    // Warn about singleton type conflicts when setting to REQUIRED
+    if (newState === CHARACTER_FILTER_STATES.REQUIRED && CHARACTER_FILTER_SINGLETON_TYPES.includes(item.type)) {
+        const othersOfType = filter.filter(f => f.type === item.type && f !== item);
+        const otherRequired = othersOfType.find(f => f.state === CHARACTER_FILTER_STATES.REQUIRED);
+        if (otherRequired) {
+            toastr.warning(t`Only one ${item.type} can be active at a time. Multiple required ${item.type}s will make this filter impossible to match.`);
+        } else if (othersOfType.length > 0) {
+            toastr.info(t`Only one ${item.type} can be active at a time. Other ${item.type} items become redundant when one is required.`);
+        }
+    }
+
+    item.state = newState;
+}
+
+/**
+ * Shows a button for the state of every filter item. Used where select2 is not available.
  * @param {JQuery<HTMLElement>} characterFilterSelect - The select element.
- * @param {Array<{type: string, name: string, state: string}>} entryFilter - The character filter array.
+ * @param {import('./world-info-character-filter.js').CharacterFilterItem[]} filterItems - The character filter array.
+ * @param {(item: import('./world-info-character-filter.js').CharacterFilterItem) => {title: string, isRedundant: boolean, isGrouped: boolean}} describe - Gets the tooltip of an item, whether it has no effect, and whether it is in a separate group.
+ */
+function renderCharacterFilterStateButtons(characterFilterSelect, filterItems, describe) {
+    const list = characterFilterSelect.next('.character_filter_states');
+    if (!list.length) return;
+
+    const labels = {
+        [CHARACTER_FILTER_STATES.ONE_OF]: t`One of`,
+        [CHARACTER_FILTER_STATES.REQUIRED]: t`Required`,
+        [CHARACTER_FILTER_STATES.EXCLUDED]: t`Excluded`,
+    };
+    const options = /** @type {HTMLOptionElement[]} */ (characterFilterSelect.find('option').toArray());
+    const focusedIndex = list.children().index(document.activeElement);
+
+    list.empty().append(filterItems.map(item => {
+        const { title, isRedundant, isGrouped } = describe(item);
+        const option = options.find(o => o.getAttribute('data-type') === item.type && o.value === item.name);
+        const indicator = CHARACTER_FILTER_STATE_INDICATORS[item.state];
+        return $('<div class="menu_button character_filter_state_button"></div>')
+            .attr({ title, 'data-filter-type': item.type, 'data-filter-value': item.name })
+            .toggleClass('character_filter_redundant', isRedundant)
+            .toggleClass('character_filter_grouped', isGrouped)
+            .append($('<i></i>').addClass(CHARACTER_FILTER_TYPE_ICONS[item.type]))
+            .append($('<span class="character_filter_state_name"></span>').text(option?.textContent ?? item.name))
+            .append($('<span class="cf_state_indicator"></span>').addClass(indicator.cls).text(`${indicator.icon} ${labels[item.state]}`));
+    }));
+
+    if (focusedIndex >= 0) {
+        list.children().eq(focusedIndex).attr('tabindex', 0).trigger('focus');
+    }
+}
+
+/**
+ * Updates how the state of every selected filter item is shown.
+ * @param {JQuery<HTMLElement>} characterFilterSelect - The select element.
+ * @param {import('./world-info-character-filter.js').CharacterFilterItem[]} entryFilter - The character filter array.
  */
 function updateCharacterFilterStateStyles(characterFilterSelect, entryFilter) {
     const filterItems = Array.isArray(entryFilter) ? entryFilter : [];
@@ -3430,20 +3500,28 @@ function updateCharacterFilterStateStyles(characterFilterSelect, entryFilter) {
         [CHARACTER_FILTER_STATES.EXCLUDED]: t`Excluded (NOT): Must not match`,
     };
 
-    // Singleton types: only one can be active at a time, so having a required item makes others redundant
-    const SINGLETON_TYPES = [CHARACTER_FILTER_TYPES.CHARACTER, CHARACTER_FILTER_TYPES.PERSONA];
     const hasRequiredSingleton = new Set(
-        SINGLETON_TYPES.filter(type => filterItems.some(f => f.type === type && f.state === CHARACTER_FILTER_STATES.REQUIRED)),
+        CHARACTER_FILTER_SINGLETON_TYPES.filter(type => filterItems.some(f => f.type === type && f.state === CHARACTER_FILTER_STATES.REQUIRED)),
     );
+
+    const describe = (item) => {
+        const isRedundant = hasRequiredSingleton.has(item.type) && item.state !== CHARACTER_FILTER_STATES.REQUIRED;
+        const isGrouped = Boolean(item.group) && item.state === CHARACTER_FILTER_STATES.ONE_OF;
+        let title = tooltips[item.state];
+        if (isGrouped) title = t`One of (OR), separate group: At least one item of this group must match`;
+        if (isRedundant) title = t`Redundant: another ${item.type} is already required (only one can be active)`;
+        return { title, isRedundant, isGrouped };
+    };
+
+    renderCharacterFilterStateButtons(characterFilterSelect, filterItems, describe);
 
     container.find('.select2-selection__choice').each(function () {
         const display = $(this).find('.select2-selection__choice__display');
         const filterItem = getFilterItemForChoice(filterItems, display);
         const state = filterItem?.state ?? CHARACTER_FILTER_STATES.ONE_OF;
-        const type = filterItem?.type;
 
         // Remove all state classes, then add the current one
-        $(this).removeClass('character_filter_oneOf character_filter_required character_filter_excluded character_filter_redundant character_filter_missing');
+        $(this).removeClass('character_filter_oneOf character_filter_required character_filter_excluded character_filter_missing');
         $(this).addClass(`character_filter_${state}`);
 
         // An item whose character, tag or persona no longer exists stays in the filter, shown as missing
@@ -3451,14 +3529,10 @@ function updateCharacterFilterStateStyles(characterFilterSelect, entryFilter) {
             .some(option => option.getAttribute('data-type') === filterItem.type && /** @type {HTMLOptionElement} */(option).value === filterItem.name);
         $(this).toggleClass('character_filter_missing', Boolean(isMissing));
 
-        // Mark non-required items of singleton types as redundant when a required item of the same type exists
-        const isRedundant = type && hasRequiredSingleton.has(type) && state !== CHARACTER_FILTER_STATES.REQUIRED;
-        if (isRedundant) {
-            $(this).addClass('character_filter_redundant');
-            $(this).attr('title', t`Redundant: another ${type} is already required (only one can be active)`);
-        } else {
-            $(this).attr('title', tooltips[state] ?? '');
-        }
+        const { title, isRedundant, isGrouped } = describe(filterItem ?? { state });
+        $(this).toggleClass('character_filter_redundant', isRedundant);
+        $(this).toggleClass('character_filter_grouped', isGrouped);
+        $(this).attr('title', title);
     });
 }
 
@@ -3937,33 +4011,21 @@ export async function getWorldEntry(name, data, entry) {
         handleCharacterFilterChangeHelper({ characterFilter, data, entry, name });
 
         // Click-to-toggle filter state on individual character filter choices (oneOf → required → excluded → oneOf)
-        const SINGLETON_TYPES = [CHARACTER_FILTER_TYPES.CHARACTER, CHARACTER_FILTER_TYPES.PERSONA];
-        select2ChoiceClickSubscribe(characterFilter, async (target) => {
+        const cycleFilterItem = async (findItem) => {
             const uid = characterFilter.data('uid');
             const filter = Array.isArray(data.entries[uid].characterFilter) ? data.entries[uid].characterFilter : [];
-            const item = getFilterItemForChoice(filter, $(target));
+            const item = findItem(filter);
             if (item) {
-                const currentIndex = CHARACTER_FILTER_STATE_CYCLE.indexOf(item.state);
-                const nextIndex = (currentIndex + 1) % CHARACTER_FILTER_STATE_CYCLE.length;
-                const newState = CHARACTER_FILTER_STATE_CYCLE[nextIndex];
-
-                // Warn about singleton type conflicts when setting to REQUIRED
-                if (newState === CHARACTER_FILTER_STATES.REQUIRED && SINGLETON_TYPES.includes(item.type)) {
-                    const othersOfType = filter.filter(f => f.type === item.type && f !== item);
-                    const otherRequired = othersOfType.find(f => f.state === CHARACTER_FILTER_STATES.REQUIRED);
-                    if (otherRequired) {
-                        toastr.warning(t`Only one ${item.type} can be active at a time. Multiple required ${item.type}s will make this filter impossible to match.`);
-                    } else if (othersOfType.length > 0) {
-                        toastr.info(t`Only one ${item.type} can be active at a time. Other ${item.type} items become redundant when one is required.`);
-                    }
-                }
-
-                item.state = newState;
-                updateCharacterFilterStateStyles(characterFilter, data.entries[uid].characterFilter);
-                setWIOriginalDataValue(data, uid, 'character_filter', data.entries[uid].characterFilter);
+                cycleCharacterFilterState(filter, item);
+                updateCharacterFilterStateStyles(characterFilter, filter);
+                setWIOriginalDataValue(data, uid, 'character_filter', filter);
                 await saveWorldInfo(name, data);
             }
-        }, { closeDrawer: true });
+        };
+        select2ChoiceClickSubscribe(characterFilter, (target) => cycleFilterItem(filter => getFilterItemForChoice(filter, $(target))), { closeDrawer: true });
+        characterFilter.next('.character_filter_states').on('click', '.character_filter_state_button', function () {
+            cycleFilterItem(filter => filter.find(f => f.type === this.getAttribute('data-filter-type') && f.name === this.getAttribute('data-filter-value')));
+        });
 
         // Apply initial filter state styles after select2 renders
         setTimeout(() => updateCharacterFilterStateStyles(characterFilter, entry.characterFilter), 0);
@@ -4455,7 +4517,7 @@ export function createWorldInfoEntry(_name, data) {
 
 async function _save(name, data) {
     // Prevent double saving if both immediate and debounced save are called
-    cancelDebounce(saveWorldDebounced);
+    cancelPendingWorldSave(name);
 
     await fetch('/api/worldinfo/edit', {
         method: 'POST',
@@ -4653,13 +4715,27 @@ export async function deleteWorldInfo(worldInfoName) {
         return false;
     }
 
-    const response = await fetch('/api/worldinfo/delete', {
-        method: 'POST',
-        headers: getRequestHeaders(),
-        body: JSON.stringify({ name: worldInfoName }),
-    });
+    // A waiting save would create the file again
+    const unsavedData = cancelPendingWorldSave(worldInfoName);
+    let deleted = false;
 
-    if (!response.ok) {
+    try {
+        const response = await fetch('/api/worldinfo/delete', {
+            method: 'POST',
+            headers: getRequestHeaders(),
+            body: JSON.stringify({ name: worldInfoName }),
+        });
+        deleted = response.ok;
+    } finally {
+        if (deleted) {
+            // Edits made during the request
+            cancelPendingWorldSave(worldInfoName);
+        } else if (unsavedData && !pendingWorldSaves.has(worldInfoName)) {
+            saveWorldDebounced(worldInfoName, unsavedData);
+        }
+    }
+
+    if (!deleted) {
         return false;
     }
 

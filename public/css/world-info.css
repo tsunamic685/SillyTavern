@@ -351,6 +351,43 @@ select.keyselect+span.select2-container .select2-selection--multiple {
     font-style: italic;
 }
 
+/* "one of" items that must match in addition to the other "one of" items */
+.world_entry .character_filter_state_button.character_filter_grouped,
+.world_entry .select2-container .select2-selection--multiple .select2-selection__choice.character_filter_grouped {
+    border-color: var(--grey5050a);
+    border-style: dotted;
+}
+
+/* Character filter on mobile: one button per selected item, below the native select. The names must not widen the column */
+.world_entry .character_filter_states {
+    width: 0;
+    min-width: 100%;
+}
+
+.world_entry .character_filter_state_button {
+    display: flex;
+    align-items: center;
+    gap: 0.5em;
+    width: 100%;
+    box-sizing: border-box;
+    margin: 2px 0;
+}
+
+.world_entry .character_filter_state_button.character_filter_redundant {
+    opacity: 0.5;
+}
+
+.world_entry .character_filter_state_name {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.world_entry .character_filter_state_button .cf_state_indicator {
+    flex-shrink: 0;
+}
+
 /* items made redundant by a required character or persona */
 .world_entry .select2-container .select2-selection--multiple .select2-selection__choice.character_filter_redundant {
     opacity: 0.33;

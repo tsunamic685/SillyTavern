@@ -23,6 +23,7 @@ These are decisions, not mistakes. The full list is on the [Changes page of the 
 - **Local backends**: llama.cpp and KoboldCpp have their own support, samplers and tokenizers under Chat Completion.
 - **Reasoning effort** is sent as selected, or as the nearest level the model supports, also for models where upstream omits or lowers it.
 - **World Info** entries with scan depth `0` skip only the chat messages. Recursion, injections and additional matching sources can still trigger them.
+- **World Info character filter**: "one of" items can have a `group`, and one item of every group must match. Loading a book from an older version does not rewrite its file.
 - **Dropped connections** while streaming end with an error for the client, not as if the reply were complete.
 
 ## Review guidelines
