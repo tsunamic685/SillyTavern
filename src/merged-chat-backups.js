@@ -808,7 +808,9 @@ function buildChatSummary(lineCount, lastLine, mtimeMs) {
         // Handled like a line without known fields
     }
     if (message && (message.name || message.character_name || message.chat_metadata)) {
-        const mes = String(message.mes || summary.mes);
+        // A single line is the header, unless it is a message from a file without one
+        const isEmpty = lineCount === 1 && message.mes === undefined;
+        const mes = isEmpty ? '[The chat is empty]' : String(message.mes || summary.mes);
         summary.chat_items = lineCount - 1;
         summary.mes = mes.length > MAX_PREVIEW_LENGTH ? `...${mes.slice(-MAX_PREVIEW_LENGTH)}` : mes;
         summary.last_mes = message.send_date || new Date(Math.round(mtimeMs)).toISOString();

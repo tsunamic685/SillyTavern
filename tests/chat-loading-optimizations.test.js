@@ -77,13 +77,12 @@ function writeChatFile(filePath, messages, mtimeMs = null) {
 }
 
 describe('chat loading backend optimizations', () => {
-    test('/api/chats/get and /api/chats/group/get stream valid JSON arrays asynchronously and skip blank/corrupted lines', async () => {
+    test('/api/chats/get and /api/chats/group/get stream valid JSON arrays asynchronously, skip blank lines and refuse corrupted ones', async () => {
         const charChatPath = path.join(directories.chats, 'Alice', 'GoodChat.jsonl');
         fs.mkdirSync(path.dirname(charChatPath), { recursive: true });
         fs.writeFileSync(charChatPath, [
             JSON.stringify({ user_name: 'User', character_name: 'Alice', chat_metadata: {} }),
             '',
-            '{not valid json',
             JSON.stringify({ name: 'Alice', is_user: false, mes: 'Hello there!' }),
             '   ',
             JSON.stringify({ name: 'User', is_user: true, mes: 'Hi!' }),
@@ -99,6 +98,16 @@ describe('chat loading backend optimizations', () => {
         expect(charData).toHaveLength(3);
         expect(charData[1].mes).toBe('Hello there!');
         expect(charData[2].mes).toBe('Hi!');
+
+        // Leaving out the line would lose it at the next save
+        const corruptedChatPath = path.join(directories.chats, 'Alice', 'CorruptedChat.jsonl');
+        fs.writeFileSync(corruptedChatPath, `${fs.readFileSync(charChatPath, 'utf8')}\n{not valid json`, 'utf8');
+        const corruptedRes = await fetch(`${baseUrl}/api/chats/get`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ avatar_url: 'Alice.png', file_name: 'CorruptedChat' }),
+        });
+        expect(corruptedRes.status).toBe(500);
 
         const missingRes = await fetch(`${baseUrl}/api/chats/get`, {
             method: 'POST',
