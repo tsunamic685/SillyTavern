@@ -13,6 +13,9 @@ export const router = express.Router();
 /** Number of backup files read at the same time when listing backups */
 const LIST_CONCURRENCY = 8;
 
+/** File name extensions of plain and compressed chat backups */
+const CHAT_BACKUP_EXTENSION_REGEX = /\.jsonl(\.gz)?$/;
+
 router.post('/chat/get', async (request, response) => {
     try {
         // The newest backups first. With a limit, only that many are read, starting at the offset.
@@ -82,7 +85,11 @@ router.post('/chat/delete', async (request, response) => {
         const { name } = request.body;
         const filePath = path.join(request.user.directories.backups, sanitize(name));
 
-        if (!path.parse(filePath).base.startsWith(CHAT_BACKUPS_PREFIX)) {
+        // Only ever delete a file that is unambiguously a chat backup:
+        // `chat_` prefix AND `.jsonl` extension (`.jsonl.gz` if compressed). This makes it impossible to remove
+        // settings snapshots or unrelated files that merely start with the prefix.
+        const baseName = path.basename(filePath);
+        if (!baseName.startsWith(CHAT_BACKUPS_PREFIX) || !CHAT_BACKUP_EXTENSION_REGEX.test(baseName)) {
             console.warn('Attempt to delete non-chat backup file:', name);
             return response.sendStatus(400);
         }
@@ -100,7 +107,8 @@ router.post('/chat/download', async (request, response) => {
         const { name } = request.body;
         const filePath = path.join(request.user.directories.backups, sanitize(name));
 
-        if (!path.parse(filePath).base.startsWith(CHAT_BACKUPS_PREFIX)) {
+        const baseName = path.basename(filePath);
+        if (!baseName.startsWith(CHAT_BACKUPS_PREFIX) || !CHAT_BACKUP_EXTENSION_REGEX.test(baseName)) {
             console.warn('Attempt to download non-chat backup file:', name);
             return response.sendStatus(400);
         }
