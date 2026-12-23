@@ -12599,7 +12599,9 @@ export async function saveChatConditional({ newChat = false } = {}) {
     const chatId = getCurrentChatId();
     const characterId = this_chid;
     const groupId = selected_group;
-    const isSameChat = () => getCurrentChatId() === chatId && this_chid === characterId && selected_group === groupId;
+    const isLoadStarted = watchChatLoads();
+    // Renaming the open chat changes its name without a load, unlike opening another chat.
+    const isSameChat = () => this_chid === characterId && selected_group === groupId && (getCurrentChatId() === chatId || !isLoadStarted());
     try {
         // A chat that fails to load ends the wait, since nothing is saved after that.
         await waitUntilCondition(() => !isChatSaving || chatLoadFailed, DEFAULT_SAVE_EDIT_TIMEOUT, 100);
@@ -12644,7 +12646,7 @@ export async function saveChatConditional({ newChat = false } = {}) {
         // Save token and prompts cache to IndexedDB storage, but not under another chat or while a chat loads
         if (isSameChat() && !isChatLoading) {
             saveTokenCache();
-            saveItemizedPrompts(chatId);
+            saveItemizedPrompts(getCurrentChatId());
         }
     } catch (error) {
         console.error('Error saving chat', error);
