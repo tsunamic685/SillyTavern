@@ -1684,16 +1684,18 @@ export function cancelDebouncedChatSave() {
  * @param {boolean} [options.clearData=false] Optionally clear the chat array's contents.
  */
 export async function clearChat({ clearData = false } = {}) {
+    // Closing the editor needs the message, so this has to come before the chat is emptied
+    closeMessageEditor();
     // Before any wait, so that a clear that finishes late can't empty a chat that was opened in the meantime.
     // A load of the chat before that is still running is out of date from here on, and must not fill the chat.
     if (clearData) {
         chat.length = 0;
+        this_edit_mes_id = undefined;
         isChatLoading = true;
         chatLoadCount++;
     }
     cancelDebouncedChatSave();
     cancelDebouncedMetadataSave();
-    closeMessageEditor();
     extension_prompts = {};
     if (is_delete_mode) {
         $('#dialogue_del_mes_cancel').trigger('click');
